@@ -13,7 +13,7 @@ v6cast is being built in four stages (see the technical plan in the issue tracke
 |-------|-------|--------|
 | 1 | Network engine: wire format, QUIC over IPv6, group-token auth, IPv6 discovery, telemetry | Code done; the real Fedora–Windows test is not done yet |
 | 2A | Media pipeline on Linux: capture, scaling, H.264 encode/decode, rendering, conditional audio | Code done and tested in a container; live capture not yet tested on a real session |
-| 2B | Media pipeline on Windows, NVIDIA and Intel | Not started |
+| 2B | Hardware H.264 and capture on Windows (NVIDIA, Intel, AMD) | Deferred: no Windows GPU hardware to test on; software encoding is used on Windows. See [Windows hardware acceleration](docs/windows-hardware-acceleration.md) |
 | 3 | Runtime: connects the network engine to the media pipeline | Not implemented |
 | 4 | Graphical interface | Not implemented |
 
@@ -193,7 +193,8 @@ timestamps were strictly increasing. Play the files with `mpv`.
 - Done in code and tested in the container: presets, scaler, codec abstraction, VA-API
   encode and decode, renderer, capture and audio planning.
 - Not yet tested: live capture on a real Wayland session, and the hardware encoder on
-  real hardware through the host. Windows, NVIDIA and Intel are Stage 2B.
+  real hardware through the host. Windows, NVIDIA, Intel and AMD hardware is Stage 2B, which is
+  deferred; see [Windows hardware acceleration](docs/windows-hardware-acceleration.md).
 
 ## Isolated build environment
 
@@ -286,6 +287,8 @@ The menu names depend on the router, so follow its own documentation.
   late.
 - **No overlay fallback.** If IPv6 is not reachable end to end, v6cast does not connect.
   There is no relay or alternative transport.
+- **No Windows hardware encoding.** Windows uses the software encoder (openh264) only. The
+  Stage 2B status and how to resume it are in [Windows hardware acceleration](docs/windows-hardware-acceleration.md).
 - **No application yet.** Stage 2B and stages 3 and 4 (Windows and other GPUs, runtime,
   interface) are not implemented. The Windows firewall example refers to a binary that does not exist yet.
 
