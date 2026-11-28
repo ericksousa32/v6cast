@@ -1,4 +1,29 @@
 //! v6cast-runtime: connects the network engine to the media pipeline.
+//!
+//! A **host** captures a monitor or window, encodes it once and sends the same
+//! stream to every viewer; a **viewer** receives, decodes and shows it.
+//! Windows is a viewer only in this stage (no Windows capture yet).
+//!
+//! ```text
+//! host:   capture -> pacer -> encoder -> fragmenter -> FanOut -> QUIC datagrams
+//!                     ^          ^                        |
+//!                     |    keyframe scheduler <-----------+  (keyframe wanted,
+//!                     |          ^                            viewer requests)
+//! viewer: QUIC datagrams -> telemetry -> reassembler -> decoder -> renderer
+//!         control stream: StreamConfig (host -> viewer),
+//!                         KeyframeRequest, TelemetryReport (viewer -> host)
+//! ```
+//!
+//! Threads: networking runs on tokio, as in `v6cast-net`. Capture, encode,
+//! decode and audio run on their own threads with bounded channels, as in
+//! `v6cast-media`; nothing blocking runs on the async executor, and every
+//! thread is owned and joined on shutdown.
+//!
+//! Every decision that depends on time reads a [`Clock`], so the logic is
+//! tested with a [`ManualClock`] and without a GPU or a real network.
+//!
+//! Built so far: [`config`] (host and viewer settings), [`error`] and
+//! [`clock`]. The pipeline above arrives slice by slice (Etapa 3 plan).
 
 #![forbid(unsafe_code)]
 
