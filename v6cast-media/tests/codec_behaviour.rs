@@ -578,6 +578,15 @@ fn sides_under_16_pixels_are_an_error_not_a_panic() {
 /// VA-API encoder: automatic selection picks openh264, and asking for hardware
 /// only is refused before any VA object is created. This test is safe by
 /// construction: it never opens a VA-API encoder below the minimum.
+///
+/// It is the alarm for that size guard: if the guard in `VaapiEncoder::new` or
+/// `BackendCaps::can_encode` is removed or loosened, this test fails. It fails
+/// at the first assertion, before any frame is encoded, but by then a VA-API
+/// encoder has already been opened at 200x100 on the GPU. So do not run it to
+/// try out a change to the guard; check it first with the unit tests that
+/// need no GPU: `hardware_size_limits_route_small_streams_to_software` (codec)
+/// and `the_encoder_refuses_small_streams_and_short_intervals_up_front`
+/// (vaapi).
 #[cfg(all(target_os = "linux", feature = "vaapi"))]
 #[test]
 fn a_small_window_does_not_fault_the_gpu() {
