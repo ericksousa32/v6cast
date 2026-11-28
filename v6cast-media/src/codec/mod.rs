@@ -352,7 +352,6 @@ pub fn open_encoder(
 }
 
 /// Opens a decoder. See the module docs for the selection order.
-/// Opens a decoder. See the module docs for the selection order.
 ///
 /// A hardware decoder is not opened here but at the first SPS, once the
 /// stream size is known (see [`FallbackDecoder`]).
