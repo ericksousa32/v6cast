@@ -25,6 +25,10 @@ pub const DEFAULT_KEYFRAME_SPACING: Duration = Duration::from_millis(500);
 pub const MAX_KEYFRAME_INTERVAL: Duration = Duration::from_secs(10);
 /// How often a viewer sends a telemetry report.
 pub const DEFAULT_TELEMETRY_INTERVAL: Duration = Duration::from_secs(1);
+/// Longest accepted telemetry interval. Beyond a minute the host's bitrate
+/// control has nothing to work with, and timers built as `now + interval`
+/// stay far from `Instant` overflow.
+pub const MAX_TELEMETRY_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Settings of a host (the peer that captures and sends).
 #[derive(Debug, Clone)]
@@ -103,6 +107,12 @@ impl ViewerConfig {
         }
         if self.telemetry_interval.is_zero() {
             return Err(ConfigError::ZeroDuration("telemetry interval"));
+        }
+        if self.telemetry_interval > MAX_TELEMETRY_INTERVAL {
+            return Err(ConfigError::TelemetryIntervalTooLong {
+                interval: self.telemetry_interval,
+                max: MAX_TELEMETRY_INTERVAL,
+            });
         }
         Ok(())
     }

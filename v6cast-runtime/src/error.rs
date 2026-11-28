@@ -19,6 +19,13 @@ pub enum ConfigError {
     KeyframeIntervalBelowSpacing { interval_ms: u128, spacing_ms: u128 },
     #[error("keyframe interval {interval_ms} ms is longer than {max_ms} ms; late joiners would wait too long")]
     KeyframeIntervalTooLong { interval_ms: u128, max_ms: u128 },
+    /// Durations are printed exactly (`60.000000001s`), so a value just over
+    /// the limit does not read as equal to it.
+    #[error("telemetry interval {interval:?} is longer than {max:?}")]
+    TelemetryIntervalTooLong {
+        interval: std::time::Duration,
+        max: std::time::Duration,
+    },
     #[error("host address {0} cannot be connected to (unspecified or multicast)")]
     UnusableHostAddress(std::net::Ipv6Addr),
     #[error("host port is 0")]
