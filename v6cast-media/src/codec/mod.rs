@@ -237,8 +237,9 @@ pub struct BackendCaps {
     pub decode: bool,
     /// Largest encode size, when the backend reports one.
     pub max_resolution: Option<Resolution>,
-    /// Smallest encode size the backend is trusted with (see
-    /// [`VAAPI_MIN_ENCODE_RESOLUTION`]). Smaller streams go to software.
+    /// Smallest stream size the backend is trusted with, for encode and
+    /// decode (see [`VAAPI_MIN_ENCODE_RESOLUTION`]). Smaller streams go to
+    /// software.
     pub min_resolution: Option<Resolution>,
 }
 
@@ -250,9 +251,20 @@ pub struct BackendCaps {
 /// the same GPU (RX 9060 XT) without a kernel event, as did every preset size.
 /// The minimum is therefore the smallest size known to work, on both sides,
 /// not a measured limit: nobody should search for the real one on a live GPU.
+/// The VA-API decoder gets the same minimum: only streams of these sizes are
+/// known to be safe on the device.
 pub const VAAPI_MIN_ENCODE_RESOLUTION: Resolution = Resolution::new(320, 192);
 
 impl BackendCaps {
+    /// Whether a stream of size `r` (from its SPS) may go to this decoder. The
+    /// maximum is not checked here: the decoder reports large sizes itself.
+    fn can_decode(&self, r: Resolution) -> bool {
+        self.decode
+            && self
+                .min_resolution
+                .is_none_or(|m| r.width >= m.width && r.height >= m.height)
+    }
+
     fn can_encode(&self, r: Resolution) -> bool {
         self.encode
             && self
@@ -340,22 +352,57 @@ pub fn open_encoder(
 }
 
 /// Opens a decoder. See the module docs for the selection order.
+/// Opens a decoder. See the module docs for the selection order.
+///
+/// A hardware decoder is not opened here but at the first SPS, once the
+/// stream size is known (see [`FallbackDecoder`]).
 pub fn open_decoder(preference: BackendPreference) -> Result<FallbackDecoder, CodecError> {
     if preference != BackendPreference::SoftwareOnly {
-        for caps in hardware_caps().into_iter().filter(|c| c.decode) {
-            match open_hardware_decoder(caps.backend) {
-                Ok(dec) => {
-                    let allow = preference == BackendPreference::Auto;
-                    return Ok(FallbackDecoder::new(dec, allow));
-                }
-                Err(e) => tracing::warn!("{} decoder unavailable: {e}", caps.backend),
-            }
+        if let Some(caps) = hardware_caps().into_iter().find(|c| c.decode) {
+            let backend = caps.backend;
+            let hardware = HardwareDecoder {
+                caps,
+                open: Box::new(move || open_hardware_decoder(backend)),
+                required: preference == BackendPreference::HardwareOnly,
+            };
+            return Ok(FallbackDecoder::sized(hardware));
         }
         if preference == BackendPreference::HardwareOnly {
             return Err(CodecError::Unavailable("hardware decoder"));
         }
     }
     Ok(FallbackDecoder::new(software_decoder()?, false))
+}
+
+/// Which decoder a stream gets, from its SPS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DecoderChoice {
+    Hardware,
+    Software,
+    /// Hardware only was asked for, and the stream may not go to it.
+    Refuse,
+}
+
+/// The decoder for a stream of `size` (`None`: its SPS cannot be read). An
+/// unknown size counts as too small: the hardware decoder only gets streams
+/// known to be at or above its minimum.
+fn choose_decoder(caps: &BackendCaps, size: Option<Resolution>, required: bool) -> DecoderChoice {
+    match size {
+        Some(r) if caps.can_decode(r) => DecoderChoice::Hardware,
+        _ if required => DecoderChoice::Refuse,
+        _ => DecoderChoice::Software,
+    }
+}
+
+/// Opens a hardware decoder.
+type DecoderOpener = Box<dyn FnMut() -> Result<Box<dyn VideoDecoder>, CodecError> + Send>;
+
+/// A hardware decoder that is opened once a stream fits it.
+struct HardwareDecoder {
+    caps: BackendCaps,
+    open: DecoderOpener,
+    /// Hardware only: refuse streams it may not take instead of using software.
+    required: bool,
 }
 
 /// An encoder that replaces a failing hardware backend with openh264.
@@ -422,25 +469,109 @@ impl VideoEncoder for FallbackEncoder {
     }
 }
 
-/// A decoder that replaces a failing hardware backend with openh264.
+/// A decoder that picks its backend from the stream and replaces a failing
+/// hardware backend with openh264.
 ///
-/// After the switch, pictures resume at the next IDR; the caller should send a
-/// keyframe request, which [`FallbackDecoder::take_keyframe_request`] reports.
+/// From [`open_decoder`], the backend is chosen at each SPS that changes the
+/// stream size: the hardware decoder for streams at or above its minimum size
+/// ([`VAAPI_MIN_ENCODE_RESOLUTION`] for VA-API), openh264 below it or when the
+/// SPS cannot be read. The hardware decoder is only opened once a stream fits
+/// it, so no VA object exists for a small stream. With
+/// [`BackendPreference::HardwareOnly`], such a stream is an error instead.
+/// Access units before the first SPS give `Ok(None)`: nothing can be decoded
+/// without one.
+///
+/// After a switch caused by a hardware failure, or a switch on an SPS that is
+/// not followed by an IDR, pictures resume at the next IDR; the caller should
+/// send a keyframe request, which [`FallbackDecoder::take_keyframe_request`]
+/// reports.
 pub struct FallbackDecoder {
-    inner: Box<dyn VideoDecoder>,
+    /// `None` until the first SPS.
+    inner: Option<Box<dyn VideoDecoder>>,
+    /// `None` for a fixed decoder, software only, or after a hardware failure.
+    hardware: Option<HardwareDecoder>,
+    /// Stream size of the last SPS, `None` when it could not be read.
+    size: Option<Option<Resolution>>,
     can_fall_back: bool,
     fell_back: bool,
     wants_keyframe: bool,
 }
 
 impl FallbackDecoder {
+    /// Wraps `inner` as it is, whatever the stream size.
     pub fn new(inner: Box<dyn VideoDecoder>, can_fall_back: bool) -> Self {
         Self {
-            inner,
+            inner: Some(inner),
+            hardware: None,
+            size: None,
             can_fall_back,
             fell_back: false,
             wants_keyframe: false,
         }
+    }
+
+    /// Chooses between `hardware` and openh264 per stream size.
+    fn sized(hardware: HardwareDecoder) -> Self {
+        Self {
+            inner: None,
+            can_fall_back: !hardware.required,
+            hardware: Some(hardware),
+            size: None,
+            fell_back: false,
+            wants_keyframe: false,
+        }
+    }
+
+    /// Picks the decoder for a stream of `size`, the SPS in `access_unit`.
+    fn select(&mut self, size: Option<Resolution>, access_unit: &[u8]) -> Result<(), CodecError> {
+        if self.size == Some(size) && self.inner.is_some() {
+            return Ok(());
+        }
+        self.size = Some(size);
+        let Some(hardware) = self.hardware.as_mut() else {
+            if self.inner.is_none() {
+                self.inner = Some(software_decoder()?);
+            }
+            return Ok(());
+        };
+        let backend = match choose_decoder(&hardware.caps, size, hardware.required) {
+            DecoderChoice::Refuse => {
+                self.inner = None;
+                return Err(CodecError::Unavailable(
+                    "hardware decoder for a stream below its minimum size or with an unreadable SPS",
+                ));
+            }
+            DecoderChoice::Hardware => hardware.caps.backend,
+            DecoderChoice::Software => Backend::Software,
+        };
+        if self.inner.as_ref().map(|d| d.backend()) == Some(backend) {
+            return Ok(());
+        }
+        let switching = self.inner.is_some();
+        let next = if backend == Backend::Software {
+            match size {
+                Some(r) => tracing::debug!("{r} stream: software decoder"),
+                None => tracing::warn!("unreadable SPS: software decoder"),
+            }
+            software_decoder()?
+        } else {
+            match (hardware.open)() {
+                Ok(dec) => dec,
+                Err(e) if !hardware.required => {
+                    tracing::warn!("{backend} decoder unavailable ({e}); using software");
+                    self.hardware = None;
+                    software_decoder()?
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        self.inner = Some(next);
+        // The new decoder starts at this access unit; without an IDR in it,
+        // it has to wait for one.
+        if switching && !h264::is_idr(access_unit) {
+            self.wants_keyframe = true;
+        }
+        Ok(())
     }
 
     pub fn fell_back(&self) -> bool {
@@ -454,22 +585,36 @@ impl FallbackDecoder {
 }
 
 impl VideoDecoder for FallbackDecoder {
+    /// The backend of the current stream; before the first SPS, the backend
+    /// that streams at or above the hardware minimum will get.
     fn backend(&self) -> Backend {
-        self.inner.backend()
+        match (&self.inner, &self.hardware) {
+            (Some(inner), _) => inner.backend(),
+            (None, Some(hardware)) => hardware.caps.backend,
+            (None, None) => Backend::Software,
+        }
     }
 
     fn decode(&mut self, access_unit: &[u8]) -> Result<Option<YuvFrame>, CodecError> {
-        match self.inner.decode(access_unit) {
+        // The last SPS of the access unit is the one in force for its slices.
+        if let Some(sps) = h264::sps_payloads(access_unit).last() {
+            self.select(h264::sps_resolution(sps), access_unit)?;
+        }
+        let Some(inner) = self.inner.as_mut() else {
+            return Ok(None);
+        };
+        match inner.decode(access_unit) {
             Err(CodecError::Backend { backend, message })
                 if self.can_fall_back && backend != Backend::Software =>
             {
                 tracing::warn!("{backend} decoder failed ({message}); switching to software");
-                self.inner = software_decoder()?;
+                let inner = self.inner.insert(software_decoder()?);
+                self.hardware = None;
                 self.can_fall_back = false;
                 self.fell_back = true;
                 self.wants_keyframe = true;
                 // Works if this access unit is an IDR; otherwise waits for one.
-                self.inner.decode(access_unit).or(Ok(None))
+                inner.decode(access_unit).or(Ok(None))
             }
             other => other,
         }
@@ -661,6 +806,210 @@ mod tests {
         assert_eq!(dec.backend(), Backend::Software);
         assert!(dec.take_keyframe_request());
         assert!(!dec.take_keyframe_request());
+    }
+
+    /// Stand-in for a hardware decoder: records the SPS sizes it is given
+    /// and never touches a device.
+    struct FakeHardwareDecoder {
+        seen: std::sync::Arc<std::sync::Mutex<Vec<Option<Resolution>>>>,
+    }
+
+    impl VideoDecoder for FakeHardwareDecoder {
+        fn backend(&self) -> Backend {
+            Backend::Vaapi
+        }
+        fn decode(&mut self, au: &[u8]) -> Result<Option<YuvFrame>, CodecError> {
+            let mut seen = self.seen.lock().unwrap();
+            seen.extend(
+                h264::sps_payloads(au)
+                    .iter()
+                    .map(|s| h264::sps_resolution(s)),
+            );
+            Ok(None)
+        }
+    }
+
+    struct FakeHardware {
+        opened: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        seen: std::sync::Arc<std::sync::Mutex<Vec<Option<Resolution>>>>,
+    }
+
+    impl FakeHardware {
+        fn opened(&self) -> usize {
+            self.opened.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn seen(&self) -> Vec<Option<Resolution>> {
+            self.seen.lock().unwrap().clone()
+        }
+    }
+
+    /// A size-choosing decoder whose hardware side is a fake with the VA-API
+    /// minimum; `works: false` makes opening it fail.
+    fn sized_decoder(required: bool, works: bool) -> (FallbackDecoder, FakeHardware) {
+        let fake = FakeHardware {
+            opened: Default::default(),
+            seen: Default::default(),
+        };
+        let (opened, seen) = (fake.opened.clone(), fake.seen.clone());
+        let hardware = HardwareDecoder {
+            caps: BackendCaps {
+                backend: Backend::Vaapi,
+                encode: true,
+                decode: true,
+                max_resolution: None,
+                min_resolution: Some(VAAPI_MIN_ENCODE_RESOLUTION),
+            },
+            open: Box::new(move || {
+                opened.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if !works {
+                    return Err(CodecError::Unavailable("fake device"));
+                }
+                Ok(Box::new(FakeHardwareDecoder { seen: seen.clone() }))
+            }),
+            required,
+        };
+        (FallbackDecoder::sized(hardware), fake)
+    }
+
+    /// Three access units of an openh264 stream: IDR (with SPS), P, P.
+    fn stream(w: u32, h: u32) -> Vec<Vec<u8>> {
+        let cfg = config(w, h);
+        let mut enc = open_encoder(&cfg, BackendPreference::SoftwareOnly).unwrap();
+        (0..3)
+            .map(|t| {
+                enc.encode(&YuvFrame::black(cfg.resolution).unwrap(), t)
+                    .unwrap()
+                    .unwrap()
+                    .data
+            })
+            .collect()
+    }
+
+    #[test]
+    fn decoder_choice_follows_the_sps_size() {
+        let caps = BackendCaps {
+            backend: Backend::Vaapi,
+            encode: true,
+            decode: true,
+            max_resolution: None,
+            min_resolution: Some(VAAPI_MIN_ENCODE_RESOLUTION),
+        };
+        let size = |w, h| Some(Resolution::new(w, h));
+        for required in [false, true] {
+            assert_eq!(
+                choose_decoder(&caps, size(320, 192), required),
+                DecoderChoice::Hardware
+            );
+            assert_eq!(
+                choose_decoder(&caps, size(2560, 1440), required),
+                DecoderChoice::Hardware
+            );
+        }
+        for small in [size(200, 100), size(318, 1080), size(1920, 190), None] {
+            assert_eq!(
+                choose_decoder(&caps, small, false),
+                DecoderChoice::Software,
+                "{small:?}"
+            );
+            assert_eq!(
+                choose_decoder(&caps, small, true),
+                DecoderChoice::Refuse,
+                "{small:?}"
+            );
+        }
+        let no_decode = BackendCaps {
+            decode: false,
+            ..caps
+        };
+        assert_eq!(
+            choose_decoder(&no_decode, size(1920, 1080), false),
+            DecoderChoice::Software
+        );
+    }
+
+    #[test]
+    fn small_streams_never_open_the_hardware_decoder() {
+        let (mut dec, fake) = sized_decoder(false, true);
+        assert_eq!(dec.backend(), Backend::Vaapi, "the backend big streams get");
+        for au in stream(200, 100) {
+            assert!(dec.decode(&au).unwrap().is_some(), "decoded in software");
+        }
+        assert_eq!(dec.backend(), Backend::Software);
+        assert_eq!(fake.opened(), 0);
+        assert!(!dec.fell_back() && !dec.take_keyframe_request());
+    }
+
+    #[test]
+    fn the_decoder_follows_size_changes_between_sequences() {
+        let (mut dec, fake) = sized_decoder(false, true);
+        let big = Some(Resolution::new(640, 368));
+        let edge = Some(Resolution::new(320, 192));
+        for au in stream(640, 368) {
+            assert!(
+                dec.decode(&au).unwrap().is_none(),
+                "the fake outputs nothing"
+            );
+        }
+        assert_eq!((dec.backend(), fake.opened()), (Backend::Vaapi, 1));
+        // The window shrinks: a new sequence below the minimum goes to software,
+        // and the hardware decoder never sees its SPS.
+        for au in stream(318, 192) {
+            assert!(dec.decode(&au).unwrap().is_some());
+        }
+        assert_eq!(dec.backend(), Backend::Software);
+        // Back to a size the hardware takes: opened again, at the boundary too.
+        for au in stream(320, 192) {
+            dec.decode(&au).unwrap();
+        }
+        assert_eq!((dec.backend(), fake.opened()), (Backend::Vaapi, 2));
+        assert_eq!(fake.seen(), vec![big, edge]);
+        // Each switch came with an IDR, so no keyframe request is needed.
+        assert!(!dec.take_keyframe_request());
+    }
+
+    #[test]
+    fn unreadable_or_missing_sps_never_reaches_the_hardware_decoder() {
+        // Before any SPS: nothing opened, nothing decoded.
+        let (mut dec, fake) = sized_decoder(false, true);
+        let p_frame = stream(640, 368).remove(1);
+        assert!(dec.decode(&p_frame).unwrap().is_none());
+        assert_eq!(fake.opened(), 0);
+        // A truncated SPS: software, and the hardware is not opened.
+        let broken = [0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x1e, 0, 0, 0, 1, 0x65, 0x88];
+        let _ = dec.decode(&broken);
+        assert_eq!((dec.backend(), fake.opened()), (Backend::Software, 0));
+        // Hardware only: an error instead, for small and unreadable streams.
+        let (mut dec, fake) = sized_decoder(true, true);
+        assert!(matches!(
+            dec.decode(&broken),
+            Err(CodecError::Unavailable(_))
+        ));
+        let small = stream(200, 100);
+        assert!(matches!(
+            dec.decode(&small[0]),
+            Err(CodecError::Unavailable(_))
+        ));
+        assert!(
+            dec.decode(&small[1]).unwrap().is_none(),
+            "no decoder after a refusal"
+        );
+        assert_eq!(fake.opened(), 0);
+        assert!(fake.seen().is_empty());
+    }
+
+    #[test]
+    fn a_hardware_decoder_that_cannot_open_leaves_software() {
+        let (mut dec, fake) = sized_decoder(false, false);
+        for au in stream(640, 368) {
+            assert!(dec.decode(&au).unwrap().is_some());
+        }
+        assert_eq!((dec.backend(), fake.opened()), (Backend::Software, 1));
+        // It is not retried for the next sequence.
+        dec.decode(&stream(1280, 720)[0]).unwrap();
+        assert_eq!(fake.opened(), 1);
+        // Hardware only: the open error is returned.
+        let (mut dec, _fake) = sized_decoder(true, false);
+        assert!(dec.decode(&stream(640, 368)[0]).is_err());
     }
 
     #[test]

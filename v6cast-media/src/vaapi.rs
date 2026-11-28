@@ -55,7 +55,7 @@ use cros_codecs::video_frame::generic_dma_video_frame::GenericDmaVideoFrame;
 use cros_codecs::video_frame::{VideoFrame, UV_PLANE, Y_PLANE};
 use cros_codecs::{BlockingMode, Fourcc, FrameLayout, PlaneLayout, Resolution as CrosResolution};
 
-use crate::codec::h264::{is_idr, level_for, repair_vaapi_stream};
+use crate::codec::h264::{is_idr, level_for, repair_vaapi_stream, sps_payloads, sps_resolution};
 use crate::codec::{
     keyframe_still_pending, Backend, BackendCaps, CodecError, EncodedFrame, EncoderConfig,
     H264Profile, VideoDecoder, VideoEncoder, VAAPI_MIN_ENCODE_RESOLUTION,
@@ -763,12 +763,38 @@ fn read_nv12(
     Ok(out)
 }
 
+/// Checks every SPS of an access unit against the VA-API minimum size.
+fn admit_to_decoder(access_unit: &[u8]) -> Result<(), CodecError> {
+    let min = VAAPI_MIN_ENCODE_RESOLUTION;
+    for sps in sps_payloads(access_unit) {
+        match sps_resolution(sps) {
+            Some(r) if r.width >= min.width && r.height >= min.height => {}
+            Some(_) => {
+                return Err(CodecError::Unavailable(
+                    "VA-API decoder for streams below 320x192",
+                ))
+            }
+            None => {
+                return Err(CodecError::Unavailable(
+                    "VA-API decoder for a stream whose SPS cannot be read",
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
 impl VideoDecoder for VaapiDecoder {
     fn backend(&self) -> Backend {
         Backend::Vaapi
     }
 
+    /// Refuses, before the worker sees it, an access unit whose SPS is below
+    /// [`VAAPI_MIN_ENCODE_RESOLUTION`] or cannot be read. Access units without
+    /// SPS follow the last SPS that was accepted. [`crate::open_decoder`]
+    /// sends such streams to openh264 and never gets here with them.
     fn decode(&mut self, access_unit: &[u8]) -> Result<Option<YuvFrame>, CodecError> {
+        admit_to_decoder(access_unit)?;
         self.jobs
             .send(access_unit.to_vec())
             .map_err(|_| worker_gone())?;
@@ -864,6 +890,36 @@ mod tests {
         // And right after an IDR, a failed frame does not lift the wait.
         let mut enc = fake_encoder(vec![Fake::Echo, Fake::Fail]);
         assert_eq!(idr_frames(&mut enc, 4, &[1]), vec![0, 3]);
+    }
+
+    #[test]
+    fn the_vaapi_decoder_refuses_small_or_unreadable_sps() {
+        // Pure check, no device: openh264 streams of each kind.
+        let first_au = |w, h| {
+            let config = EncoderConfig::new(
+                Resolution::new(w, h),
+                VideoProfile::new(Preset::P720, FrameRate::Fps30),
+            );
+            let mut enc = SoftwareEncoder::new(&config).unwrap();
+            let frame = YuvFrame::black(config.resolution).unwrap();
+            let idr = enc.encode(&frame, 0).unwrap().unwrap().data;
+            let p = enc.encode(&frame, 1).unwrap().unwrap().data;
+            (idr, p)
+        };
+        for (w, h) in [(320, 192), (640, 368), (1920, 1080)] {
+            let (idr, p) = first_au(w, h);
+            assert!(admit_to_decoder(&idr).is_ok(), "{w}x{h}");
+            assert!(admit_to_decoder(&p).is_ok(), "{w}x{h} P frame, no SPS");
+        }
+        for (w, h) in [(200, 100), (318, 192), (320, 190), (16, 16)] {
+            let (idr, _) = first_au(w, h);
+            assert!(
+                matches!(admit_to_decoder(&idr), Err(CodecError::Unavailable(_))),
+                "{w}x{h}"
+            );
+        }
+        let truncated = [0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x1e];
+        assert!(admit_to_decoder(&truncated).is_err());
     }
 
     fn hardware() -> bool {
@@ -973,6 +1029,23 @@ mod tests {
                     assert_eq!(n, 4, "{r}: openh264 decoded {n}/4");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn vaapi_sps_reports_the_encoded_size() {
+        // The decoder size check reads this SPS; sizes from the known-safe set.
+        if !hardware() {
+            return;
+        }
+        for (w, h) in [(320, 192), (640, 368), (1920, 1080)] {
+            let r = Resolution::new(w, h);
+            let config = EncoderConfig::new(r, VideoProfile::new(Preset::P1080, FrameRate::Fps30));
+            let mut enc = VaapiEncoder::new(&config).unwrap();
+            let au = enc.encode(&pattern(r, 0), 0).unwrap().unwrap();
+            let sps = sps_payloads(&au.data);
+            assert_eq!(sps.len(), 1, "{r}");
+            assert_eq!(sps_resolution(sps[0]), Some(r), "{r}");
         }
     }
 

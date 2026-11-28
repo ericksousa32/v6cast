@@ -32,6 +32,119 @@ pub fn is_idr(annex_b: &[u8]) -> bool {
     nal_unit_types(annex_b).contains(&NAL_IDR)
 }
 
+/// Payloads (after the one-byte NAL header) of the SPS NAL units in an Annex B
+/// buffer. A payload runs to the next start code, so it may end with the zero
+/// byte of a following 4-byte start code, which the SPS parser never reaches.
+pub fn sps_payloads(annex_b: &[u8]) -> Vec<&[u8]> {
+    let mut starts = Vec::new();
+    let mut i = 0;
+    while i + 3 <= annex_b.len() {
+        if annex_b[i] == 0 && annex_b[i + 1] == 0 && annex_b[i + 2] == 1 {
+            starts.push(i + 3);
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    starts
+        .iter()
+        .enumerate()
+        .filter(|(_, &h)| annex_b.get(h).is_some_and(|b| b & 0x1f == NAL_SPS))
+        .map(|(n, &h)| {
+            let end = starts.get(n + 1).map_or(annex_b.len(), |next| next - 3);
+            &annex_b[h + 1..end.max(h + 1)]
+        })
+        .collect()
+}
+
+/// Picture size an SPS describes (H.264 7.3.2.1.1 and 7.4.2.1.1): the coded
+/// size in macroblocks minus the frame cropping. `payload` starts after the
+/// NAL header. `None` when the SPS is truncated, malformed or uses syntax this
+/// reader does not follow; the result is then unknown, not zero.
+pub fn sps_resolution(payload: &[u8]) -> Option<Resolution> {
+    let profile_idc = *payload.first()?;
+    // constraint flags and level_idc are bytes 1 and 2.
+    let mut r = BitReader::new(payload.get(3..)?);
+    r.ue()?; // seq_parameter_set_id
+    let mut chroma_format_idc = 1;
+    let mut separate_colour_plane = false;
+    if matches!(
+        profile_idc,
+        100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
+    ) {
+        chroma_format_idc = r.ue()?;
+        if chroma_format_idc > 3 {
+            return None;
+        }
+        if chroma_format_idc == 3 {
+            separate_colour_plane = r.bit()? == 1;
+        }
+        r.ue()?; // bit_depth_luma_minus8
+        r.ue()?; // bit_depth_chroma_minus8
+        r.bit()?; // qpprime_y_zero_transform_bypass_flag
+        if r.bit()? == 1 {
+            // seq_scaling_matrix_present_flag
+            let lists = if chroma_format_idc == 3 { 12 } else { 8 };
+            for i in 0..lists {
+                if r.bit()? == 1 {
+                    r.skip_scaling_list(if i < 6 { 16 } else { 64 })?;
+                }
+            }
+        }
+    }
+    r.ue()?; // log2_max_frame_num_minus4
+    match r.ue()? {
+        // pic_order_cnt_type
+        0 => {
+            r.ue()?; // log2_max_pic_order_cnt_lsb_minus4
+        }
+        1 => {
+            r.bit()?; // delta_pic_order_always_zero_flag
+            r.se()?; // offset_for_non_ref_pic
+            r.se()?; // offset_for_top_to_bottom_field
+            let cycle = r.ue()?;
+            if cycle > 255 {
+                return None;
+            }
+            for _ in 0..cycle {
+                r.se()?;
+            }
+        }
+        2 => {}
+        _ => return None,
+    }
+    r.ue()?; // max_num_ref_frames
+    r.bit()?; // gaps_in_frame_num_value_allowed_flag
+    let width_mbs = u64::from(r.ue()?) + 1;
+    let height_map_units = u64::from(r.ue()?) + 1;
+    let frame_mbs_only = r.bit()? == 1;
+    if !frame_mbs_only {
+        r.bit()?; // mb_adaptive_frame_field_flag
+    }
+    r.bit()?; // direct_8x8_inference_flag
+    let frame_height_mbs = height_map_units * if frame_mbs_only { 1 } else { 2 };
+    let (mut width, mut height) = (width_mbs * 16, frame_height_mbs * 16);
+    if r.bit()? == 1 {
+        // frame_cropping_flag. ChromaArrayType 0 (monochrome or separate
+        // planes) crops in luma samples, 4:2:0 in 2x2, 4:2:2 in 2x1.
+        let (sub_w, sub_h) = match (chroma_format_idc, separate_colour_plane) {
+            (0, _) | (3, true) => (1, 1),
+            (1, _) => (2, 2),
+            (2, _) => (2, 1),
+            _ => (1, 1),
+        };
+        let unit_x = sub_w;
+        let unit_y = sub_h * if frame_mbs_only { 1 } else { 2 };
+        let (left, right) = (u64::from(r.ue()?), u64::from(r.ue()?));
+        let (top, bottom) = (u64::from(r.ue()?), u64::from(r.ue()?));
+        width = width.checked_sub(unit_x * (left + right))?;
+        height = height.checked_sub(unit_y * (top + bottom))?;
+    }
+    let width = u32::try_from(width).ok().filter(|w| *w > 0)?;
+    let height = u32::try_from(height).ok().filter(|h| *h > 0)?;
+    Some(Resolution::new(width, height))
+}
+
 /// Reads unsigned Exp-Golomb values from the start of an RBSP, skipping
 /// emulation prevention bytes. `None` when the data runs out.
 struct BitReader<'a> {
@@ -69,6 +182,26 @@ impl<'a> BitReader<'a> {
             self.byte += 1;
         }
         Some(u32::from(v))
+    }
+
+    /// Signed Exp-Golomb.
+    fn se(&mut self) -> Option<i64> {
+        let k = i64::from(self.ue()?);
+        Some(if k % 2 == 1 { (k + 1) / 2 } else { -(k / 2) })
+    }
+
+    /// Skips a `scaling_list()` of `size` entries (7.3.2.1.1.1).
+    fn skip_scaling_list(&mut self, size: usize) -> Option<()> {
+        let (mut last, mut next) = (8i64, 8i64);
+        for _ in 0..size {
+            if next != 0 {
+                next = (last + self.se()? + 256).rem_euclid(256);
+            }
+            if next != 0 {
+                last = next;
+            }
+        }
+        Some(())
     }
 
     fn ue(&mut self) -> Option<u32> {
@@ -225,6 +358,175 @@ mod tests {
         let mut main = vec![0, 0, 0, 1, 0x67, 0x4d, 0x00, 0x28];
         assert_eq!(repair_vaapi_stream(&mut main), 0);
         assert_eq!(repair_vaapi_stream(&mut [0, 0, 1]), 0);
+    }
+
+    /// Writes SPS fields MSB first, for hand-made SPSs.
+    #[derive(Default)]
+    struct BitWriter {
+        bytes: Vec<u8>,
+        len: usize,
+    }
+
+    impl BitWriter {
+        fn bit(&mut self, b: u32) -> &mut Self {
+            if self.len.is_multiple_of(8) {
+                self.bytes.push(0);
+            }
+            if b != 0 {
+                *self.bytes.last_mut().unwrap() |= 0x80 >> (self.len % 8);
+            }
+            self.len += 1;
+            self
+        }
+
+        fn ue(&mut self, v: u32) -> &mut Self {
+            let code = u64::from(v) + 1;
+            let bits = 64 - code.leading_zeros();
+            for _ in 1..bits {
+                self.bit(0);
+            }
+            for i in (0..bits).rev() {
+                self.bit(((code >> i) & 1) as u32);
+            }
+            self
+        }
+
+        fn se(&mut self, v: i32) -> &mut Self {
+            let k = if v > 0 { 2 * v - 1 } else { -2 * v };
+            self.ue(k as u32)
+        }
+
+        /// The SPS payload: profile, constraint byte, level, then the bits
+        /// with a stop bit.
+        fn sps(&mut self, profile_idc: u8) -> Vec<u8> {
+            self.bit(1);
+            let mut out = vec![profile_idc, 0, 40];
+            out.extend(&self.bytes);
+            out
+        }
+    }
+
+    fn openh264_sps(size: Resolution) -> Vec<u8> {
+        use crate::codec::software::SoftwareEncoder;
+        use crate::codec::{EncoderConfig, VideoEncoder};
+        use crate::frame::YuvFrame;
+        use crate::scale::{FrameRate, Preset, VideoProfile};
+        let config = EncoderConfig::new(size, VideoProfile::new(Preset::P720, FrameRate::Fps30));
+        let mut enc = SoftwareEncoder::new(&config).unwrap();
+        let au = enc
+            .encode(&YuvFrame::black(size).unwrap(), 0)
+            .unwrap()
+            .unwrap();
+        let sps = sps_payloads(&au.data);
+        assert_eq!(sps.len(), 1, "{size}: one SPS in the first access unit");
+        sps[0].to_vec()
+    }
+
+    #[test]
+    fn sps_resolution_reads_real_encoder_output() {
+        // Sizes that are and are not multiples of 16, so cropping is covered.
+        for (w, h) in [
+            (16, 16),
+            (200, 100),
+            (318, 190),
+            (320, 192),
+            (640, 368),
+            (1280, 720),
+            (1920, 1080),
+            (2560, 1440),
+        ] {
+            let size = Resolution::new(w, h);
+            assert_eq!(sps_resolution(&openh264_sps(size)), Some(size), "{size}");
+        }
+    }
+
+    #[test]
+    fn sps_resolution_follows_high_profile_and_field_syntax() {
+        // High profile, 4:2:0, a scaling matrix with one 4x4 and one 8x8 list,
+        // POC type 1, interlaced, cropped: 1920x1080 as broadcast sends it.
+        let mut w = BitWriter::default();
+        w.ue(0) // seq_parameter_set_id
+            .ue(1) // chroma_format_idc 4:2:0
+            .ue(0)
+            .ue(0) // bit depths
+            .bit(0) // qpprime_y_zero_transform_bypass_flag
+            .bit(1); // seq_scaling_matrix_present_flag
+        for list in 0..8 {
+            w.bit(u32::from(list == 0 || list == 6));
+            if list == 0 {
+                for _ in 0..16 {
+                    w.se(1);
+                }
+            }
+            if list == 6 {
+                w.se(-8); // next scale 0: the rest of the list is implied
+            }
+        }
+        w.ue(0) // log2_max_frame_num_minus4
+            .ue(1) // pic_order_cnt_type 1
+            .bit(0)
+            .se(-2)
+            .se(3)
+            .ue(2)
+            .se(1)
+            .se(-1) // two offsets in the cycle
+            .ue(4) // max_num_ref_frames
+            .bit(0) // gaps
+            .ue(119) // 120 macroblocks wide
+            .ue(33) // 34 map units = 68 macroblock rows (fields)
+            .bit(0) // frame_mbs_only_flag 0
+            .bit(1) // mb_adaptive_frame_field_flag
+            .bit(1) // direct_8x8_inference_flag
+            .bit(1) // frame_cropping_flag
+            .ue(0)
+            .ue(0)
+            .ue(0)
+            .ue(2); // bottom: 2 * CropUnitY (4) = 8 lines
+        assert_eq!(
+            sps_resolution(&w.sps(100)),
+            Some(Resolution::new(1920, 1080))
+        );
+
+        // Baseline, POC type 2, a 4:2:0 crop on every side.
+        let mut w = BitWriter::default();
+        w.ue(0)
+            .ue(0)
+            .ue(2)
+            .ue(1)
+            .bit(0)
+            .ue(19) // 320
+            .ue(11) // 192
+            .bit(1)
+            .bit(1)
+            .bit(1)
+            .ue(1)
+            .ue(2)
+            .ue(3)
+            .ue(4); // 320 - 2*3, 192 - 2*7
+        assert_eq!(sps_resolution(&w.sps(66)), Some(Resolution::new(314, 178)));
+    }
+
+    #[test]
+    fn unreadable_sps_is_unknown_not_a_size() {
+        let good = openh264_sps(Resolution::new(640, 368));
+        assert_eq!(sps_resolution(&[]), None);
+        assert_eq!(sps_resolution(&good[..4]), None, "truncated");
+        // Cropping larger than the picture.
+        let mut w = BitWriter::default();
+        w.ue(0).ue(0).ue(2).ue(1).bit(0).ue(0).ue(0).bit(1).bit(1);
+        w.bit(1).ue(0).ue(9).ue(0).ue(0); // 16 - 2*9 < 0
+        assert_eq!(sps_resolution(&w.sps(66)), None);
+        // pic_order_cnt_type 3 does not exist.
+        let mut w = BitWriter::default();
+        w.ue(0).ue(0).ue(3);
+        assert_eq!(sps_resolution(&w.sps(66)), None);
+        // Without SPS there is nothing to read.
+        assert!(sps_payloads(&[0, 0, 0, 1, 0x65, 0x88]).is_empty());
+        // The payload runs from after the SPS header to the next start code.
+        let mut au = vec![0, 0, 0, 1, 0x67];
+        au.extend(&good);
+        au.extend([0, 0, 0, 1, 0x68, 0xce]);
+        assert_eq!(sps_payloads(&au)[0][..good.len()], good[..]);
     }
 
     #[test]
