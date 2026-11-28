@@ -5,6 +5,19 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "v6cast: v6cast-runtime crate (skeleton)"
+description = "v6cast: runtime that connects the network engine to the media pipeline"
 
 [dependencies]
+v6cast-protocol = { path = "../v6cast-protocol" }
+v6cast-net = { path = "../v6cast-net" }
+v6cast-media = { path = "../v6cast-media" }
+thiserror = "2.0.21"
+
+[features]
+default = []
+# Passed through to v6cast-media: VA-API hardware H.264 (Linux; libva, libgbm
+# and libdrm development files at build time).
+vaapi = ["v6cast-media/vaapi"]
+# Passed through to v6cast-media: portal + PipeWire capture and audio (Linux;
+# libpipewire-0.3 and clang at build time).
+pipewire = ["v6cast-media/pipewire"]
