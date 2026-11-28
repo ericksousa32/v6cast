@@ -984,6 +984,44 @@ mod tests {
         assert!(!dec.take_keyframe_request());
     }
 
+    /// The SPS and PPS of an access unit, with its IDR slice cut off.
+    fn parameter_sets_only(au: &[u8]) -> Vec<u8> {
+        let idr = (0..au.len().saturating_sub(3))
+            .find(|&i| au[i..i + 3] == [0, 0, 1] && au[i + 3] & 0x1f == h264::NAL_IDR)
+            .expect("an IDR slice");
+        // Drop the leading zero of a 4-byte start code too.
+        let end = if idr > 0 && au[idr - 1] == 0 {
+            idr - 1
+        } else {
+            idr
+        };
+        au[..end].to_vec()
+    }
+
+    #[test]
+    fn a_switch_on_an_sps_without_idr_asks_for_a_keyframe() {
+        let (mut dec, fake) = sized_decoder(false, true);
+        for au in stream(640, 368) {
+            dec.decode(&au).unwrap();
+        }
+        assert_eq!(dec.backend(), Backend::Vaapi);
+        assert!(!dec.take_keyframe_request());
+        // Hardware -> software on an SPS that no IDR follows: the new decoder
+        // cannot start until one comes, so the sender has to be asked.
+        let small = parameter_sets_only(&stream(200, 100)[0]);
+        assert!(!h264::is_idr(&small) && !h264::sps_payloads(&small).is_empty());
+        let _ = dec.decode(&small);
+        assert_eq!(dec.backend(), Backend::Software);
+        assert!(dec.take_keyframe_request(), "hardware -> software");
+        assert!(!dec.take_keyframe_request(), "reported once");
+        // Software -> hardware, the same.
+        let big = parameter_sets_only(&stream(1280, 720)[0]);
+        let _ = dec.decode(&big);
+        assert_eq!((dec.backend(), fake.opened()), (Backend::Vaapi, 2));
+        assert!(dec.take_keyframe_request(), "software -> hardware");
+        assert!(!dec.fell_back(), "a size switch is not a failure");
+    }
+
     #[test]
     fn unreadable_or_missing_sps_never_reaches_the_hardware_decoder() {
         // Before any SPS: nothing opened, nothing decoded.
