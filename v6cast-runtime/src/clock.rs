@@ -197,17 +197,22 @@ mod tests {
     }
 
     #[test]
-    fn a_poisoned_clock_keeps_working() {
-        // An advance that overflows Instant panics with the lock held, which
-        // poisons it. The clock (a test double) must still read and advance,
-        // and the failed advance must not have moved it.
+    fn an_overflowing_advance_panics_and_leaves_the_clock_alone() {
         let clock = ManualClock::new();
         let start = clock.now();
         let overflow = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             clock.advance(Duration::MAX)
         }));
-        assert!(overflow.is_err(), "Instant + Duration::MAX overflows");
-        assert_eq!(clock.now(), start);
+        let message = overflow.expect_err("Instant + Duration::MAX overflows");
+        let message = message
+            .downcast_ref::<String>()
+            .expect("a formatted message");
+        assert!(message.contains("overflows Instant"), "{message}");
+        assert_eq!(clock.now(), start, "the time did not move");
+        assert!(
+            !clock.state.now.is_poisoned(),
+            "the lock was released first"
+        );
         clock.advance(Duration::from_secs(1));
         clock.clone().advance(Duration::from_secs(1));
         assert_eq!(clock.now() - start, Duration::from_secs(2));
@@ -314,8 +319,32 @@ mod tests {
         }
     }
 
+    /// Starts a thread that sleeps until `start + 1 s`, moves the time by
+    /// 100 ms once it waits, and returns how long after `start` it woke (the
+    /// time is then moved on past the deadline so it always ends).
+    fn wake_after_a_partial_advance(clock: &ManualClock, start: Instant) -> Duration {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sleeper = {
+            let clock = clock.clone();
+            std::thread::spawn(move || {
+                clock.sleep_until(start + Duration::from_secs(1));
+                tx.send(clock.now()).unwrap();
+            })
+        };
+        // Let it reach the wait, then a partial advance must not release it.
+        std::thread::sleep(Duration::from_millis(150));
+        clock.advance(Duration::from_millis(100));
+        let early = rx.recv_timeout(Duration::from_millis(100));
+        clock.advance(Duration::from_secs(2));
+        let woke_at = early.unwrap_or_else(|_| rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        sleeper.join().unwrap();
+        woke_at - start
+    }
+
     #[test]
-    fn sleeping_works_after_the_clock_was_poisoned() {
+    fn a_sleeper_waits_for_its_deadline_after_an_overflowing_advance() {
+        // QA's case: before the fix the overflow poisoned the lock and the
+        // first partial advance released the sleeper after 100 ms.
         let clock = ManualClock::new();
         let start = clock.now();
         let overflow = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -323,12 +352,31 @@ mod tests {
         }));
         assert!(overflow.is_err());
         clock.sleep_until(start);
-        let sleeper = {
-            let clock = clock.clone();
-            std::thread::spawn(move || clock.sleep_until(start + Duration::from_secs(1)))
-        };
-        clock.advance(Duration::from_secs(1));
-        sleeper.join().unwrap();
+        let woke = wake_after_a_partial_advance(&clock, start);
+        assert!(
+            woke >= Duration::from_secs(1),
+            "woke after {woke:?}, before 1 s"
+        );
+    }
+
+    #[test]
+    fn a_poisoned_lock_cannot_release_a_sleeper_early() {
+        // Poison the lock directly, as a panic elsewhere could.
+        let clock = ManualClock::new();
+        let start = clock.now();
+        let state = Arc::clone(&clock.state);
+        let poisoner = std::thread::spawn(move || {
+            let _held = state.now.lock().unwrap();
+            panic!("poison the clock");
+        });
+        assert!(poisoner.join().is_err());
+        assert!(clock.state.now.is_poisoned());
+        assert_eq!(clock.now(), start);
+        let woke = wake_after_a_partial_advance(&clock, start);
+        assert!(
+            woke >= Duration::from_secs(1),
+            "woke after {woke:?}, before 1 s"
+        );
     }
 
     #[test]
