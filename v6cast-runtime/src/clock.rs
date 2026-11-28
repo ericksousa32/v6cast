@@ -67,6 +67,11 @@ pub struct ManualClock {
 struct ManualState {
     now: Mutex<Instant>,
     moved: Condvar,
+    /// Threads inside `sleep_until` that had to wait. Counted under the
+    /// lock before the first wait, so once a test sees its sleepers here,
+    /// its next `advance` finds them blocked on the condition variable.
+    #[cfg(test)]
+    sleepers: std::sync::atomic::AtomicUsize,
 }
 
 impl ManualState {
@@ -88,6 +93,8 @@ impl ManualClock {
             state: Arc::new(ManualState {
                 now: Mutex::new(start),
                 moved: Condvar::new(),
+                #[cfg(test)]
+                sleepers: std::sync::atomic::AtomicUsize::new(0),
             }),
         }
     }
@@ -130,6 +137,13 @@ impl Clock for ManualClock {
         // wakeup without checking the deadline again. Every wakeup here
         // rechecks it, poisoned or not.
         let mut now = self.state.lock();
+        if *now >= deadline {
+            return;
+        }
+        #[cfg(test)]
+        self.state
+            .sleepers
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         while *now < deadline {
             now = self
                 .state
@@ -137,12 +151,30 @@ impl Clock for ManualClock {
                 .wait(now)
                 .unwrap_or_else(|e| e.into_inner());
         }
+        #[cfg(test)]
+        self.state
+            .sleepers
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Waits until `n` threads are blocked in `sleep_until` on `clock`.
+    fn wait_for_sleepers(clock: &ManualClock, n: usize) {
+        let give_up = Instant::now() + Duration::from_secs(5);
+        while clock
+            .state
+            .sleepers
+            .load(std::sync::atomic::Ordering::SeqCst)
+            != n
+        {
+            assert!(Instant::now() < give_up, "{n} sleepers never blocked");
+            std::thread::yield_now();
+        }
+    }
 
     #[test]
     fn the_manual_clock_moves_only_when_advanced() {
@@ -277,6 +309,7 @@ mod tests {
             })
         };
         // Not yet: half way there.
+        wait_for_sleepers(&clock, 1);
         clock.advance(Duration::from_millis(500));
         assert!(woke_rx.recv_timeout(Duration::from_millis(50)).is_err());
         // Past the deadline: it wakes and sees the new time.
@@ -301,6 +334,9 @@ mod tests {
                 })
             })
             .collect();
+        // All three wait before the time moves, so the one advance has to
+        // wake both that are due.
+        wait_for_sleepers(&clock, 3);
         clock.advance(Duration::from_millis(250));
         let mut woke = vec![
             rx.recv_timeout(Duration::from_secs(5)).unwrap(),
@@ -308,6 +344,7 @@ mod tests {
         ];
         woke.sort_unstable();
         assert_eq!(woke, vec![100, 200]);
+        wait_for_sleepers(&clock, 1);
         assert!(
             rx.recv_timeout(Duration::from_millis(50)).is_err(),
             "300 ms still waits"
@@ -331,8 +368,8 @@ mod tests {
                 tx.send(clock.now()).unwrap();
             })
         };
-        // Let it reach the wait, then a partial advance must not release it.
-        std::thread::sleep(Duration::from_millis(150));
+        // Once it waits, a partial advance must not release it.
+        wait_for_sleepers(clock, 1);
         clock.advance(Duration::from_millis(100));
         let early = rx.recv_timeout(Duration::from_millis(100));
         clock.advance(Duration::from_secs(2));
