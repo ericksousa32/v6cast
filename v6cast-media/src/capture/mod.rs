@@ -62,6 +62,13 @@ pub struct CaptureRequest {
     /// capture and to [`crate::audio::AudioCapture::start_with_epoch`] so audio
     /// and video timestamps can be compared (lip-sync). `None`: the first frame
     /// is time zero.
+    ///
+    /// Create the epoch right before starting the two captures, not earlier:
+    /// every timestamp counts from it, so time spent before (a settings
+    /// screen, a connection) only inflates them. [`ScreenCapture::start`] also
+    /// waits for the portal dialog, so the time the user takes there is
+    /// counted too; it shifts audio and video alike and does not affect sync.
+    /// Without an audio capture to share it with, leave it `None`.
     pub epoch: Option<MediaEpoch>,
 }
 
@@ -76,7 +83,8 @@ impl CaptureRequest {
     }
 }
 
-/// Shared time origin for the audio and video of one session.
+/// Shared time origin for the audio and video of one session. Create it right
+/// before both captures start (see [`CaptureRequest::epoch`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MediaEpoch(Instant);
 

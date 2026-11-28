@@ -221,7 +221,8 @@ impl AudioCapture {
     }
 
     /// Like [`AudioCapture::start`], with timestamps counted from `epoch`. Give
-    /// the video capture the same epoch (`CaptureRequest::epoch`) for lip-sync.
+    /// the video capture the same epoch (`CaptureRequest::epoch`) for lip-sync,
+    /// and create it right before both captures start.
     pub fn start_with_epoch(
         source: CaptureSource,
         window: Option<&WindowIdentity>,
