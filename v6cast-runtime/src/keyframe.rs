@@ -8,7 +8,10 @@
 //! * requests (a viewer's `KeyframeRequest`, the fan-out's
 //!   `keyframe_wanted`) are merged, and served no sooner than `spacing`
 //!   (500 ms) after the last IDR, so many viewers losing packets cannot fill
-//!   the link with keyframes;
+//!   the link with keyframes. A request that arrives just after an IDR is
+//!   served again once the spacing has passed: without the viewer's last
+//!   frame id the scheduler cannot tell whether it was sent before that IDR
+//!   (the host session can drop such covered requests before they get here);
 //! * every IDR restarts the period, also one the scheduler did not ask for
 //!   (a new encoder, openh264's scene-cut IDR);
 //! * once the encoder has been asked, the IDR is pending until a frame comes
