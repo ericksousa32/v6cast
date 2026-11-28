@@ -4,6 +4,13 @@
 //! schedule, telemetry and reconnect timers) reads a [`Clock`] instead of
 //! calling `Instant::now()`, so tests drive it with a [`ManualClock`] and run
 //! without sleeping.
+//!
+//! Waiting goes through the clock as well: [`Clock::sleep_until`] blocks the
+//! calling thread until the clock reaches a deadline. On the system clock that
+//! is a plain sleep; on a manual clock the thread wakes when a test advances
+//! the time past the deadline. Blocking waits are for the runtime's own
+//! threads (capture, pacing, encode); async timers come with the slices that
+//! need them.
 
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -13,6 +20,10 @@ use v6cast_media::capture::MediaEpoch;
 /// A monotonic time source.
 pub trait Clock: Send + Sync {
     fn now(&self) -> Instant;
+
+    /// Blocks the calling thread until the clock reads `deadline` or later.
+    /// Returns at once when the deadline has passed.
+    fn sleep_until(&self, deadline: Instant);
 
     /// A media epoch at the current time: create it right before the video
     /// and audio captures start (see `CaptureRequest::epoch`).
@@ -31,6 +42,17 @@ pub struct SystemClock;
 impl Clock for SystemClock {
     fn now(&self) -> Instant {
         Instant::now()
+    }
+
+    fn sleep_until(&self, deadline: Instant) {
+        // sleep() can wake early on some platforms; loop until the deadline.
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return;
+            }
+            std::thread::sleep(deadline - now);
+        }
     }
 }
 
@@ -88,6 +110,17 @@ impl Default for ManualClock {
 impl Clock for ManualClock {
     fn now(&self) -> Instant {
         *self.state.lock()
+    }
+
+    /// Waits until [`ManualClock::advance`] moves the time to `deadline` or
+    /// later; never returns if nobody does.
+    fn sleep_until(&self, deadline: Instant) {
+        let now = self.state.lock();
+        let _woken = self
+            .state
+            .moved
+            .wait_while(now, |now| *now < deadline)
+            .unwrap_or_else(|e| e.into_inner());
     }
 }
 
