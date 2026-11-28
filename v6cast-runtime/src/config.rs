@@ -265,6 +265,35 @@ mod tests {
     }
 
     #[test]
+    fn the_telemetry_interval_is_capped_at_a_minute() {
+        let with = |interval: Duration| {
+            let mut viewer = ViewerConfig::new(host_addr(), token(), "v");
+            viewer.telemetry_interval = interval;
+            viewer.validate()
+        };
+        assert_eq!(MAX_TELEMETRY_INTERVAL, Duration::from_secs(60));
+        assert_eq!(with(Duration::from_nanos(1)), Ok(()));
+        assert_eq!(with(Duration::from_secs(60)), Ok(()));
+        let just_over = Duration::from_secs(60) + Duration::from_nanos(1);
+        assert_eq!(
+            with(just_over),
+            Err(ConfigError::TelemetryIntervalTooLong {
+                interval: just_over,
+                max: MAX_TELEMETRY_INTERVAL
+            })
+        );
+        assert!(matches!(
+            with(Duration::MAX),
+            Err(ConfigError::TelemetryIntervalTooLong { .. })
+        ));
+        // Just over the limit does not print as the limit.
+        assert_eq!(
+            with(just_over).unwrap_err().to_string(),
+            "telemetry interval 60.000000001s is longer than 60s"
+        );
+    }
+
+    #[test]
     fn errors_read_well() {
         let e = ConfigError::KeyframeIntervalBelowSpacing {
             interval_ms: 400,
