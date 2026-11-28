@@ -228,6 +228,24 @@ enum EncodeReply {
     Tuned(Result<(), CodecError>),
 }
 
+/// Configurations the VA-API encoder refuses by design, checked before any VA
+/// object exists; `Err` says what is refused. Pure, so it needs no GPU.
+pub(crate) fn encoder_accepts(config: &EncoderConfig) -> Result<(), &'static str> {
+    // Small streams can fault the GPU and abort the process (see
+    // VAAPI_MIN_ENCODE_RESOLUTION).
+    let r = config.resolution;
+    let min = VAAPI_MIN_ENCODE_RESOLUTION;
+    if r.width < min.width || r.height < min.height {
+        return Err("VA-API encoder for streams below 320x192");
+    }
+    // cros-codecs sizes frame_num from the IDR period and needs at least 16
+    // (log2_max_frame_num_minus4 >= 0); shorter periods panic inside it.
+    if config.keyframe_interval_frames() < MIN_KEYFRAME_INTERVAL_FRAMES {
+        return Err("VA-API encoder for keyframe intervals under 16 frames");
+    }
+    Ok(())
+}
+
 /// H.264 encoder on the VA-API device. See the module docs.
 pub struct VaapiEncoder {
     config: EncoderConfig,
@@ -242,22 +260,7 @@ pub struct VaapiEncoder {
 impl VaapiEncoder {
     pub fn new(config: &EncoderConfig) -> Result<Self, CodecError> {
         config.validate()?;
-        // Refused before any VA object exists: small streams can fault the GPU
-        // and abort the process (see VAAPI_MIN_ENCODE_RESOLUTION).
-        let r = config.resolution;
-        let min = VAAPI_MIN_ENCODE_RESOLUTION;
-        if r.width < min.width || r.height < min.height {
-            return Err(CodecError::Unavailable(
-                "VA-API encoder for streams below 320x192",
-            ));
-        }
-        // cros-codecs sizes frame_num from the IDR period and needs at least 16
-        // (log2_max_frame_num_minus4 >= 0); shorter periods panic inside it.
-        if config.keyframe_interval_frames() < MIN_KEYFRAME_INTERVAL_FRAMES {
-            return Err(CodecError::Unavailable(
-                "VA-API encoder for keyframe intervals under 16 frames",
-            ));
-        }
+        encoder_accepts(config).map_err(CodecError::Unavailable)?;
         let cfg = config.clone();
         let worker = spawn_worker("v6cast-vaapi-enc", move |ready, jobs, replies| {
             encoder_worker(cfg, ready, jobs, replies)
@@ -923,6 +926,32 @@ mod tests {
         }
         let truncated = [0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x1e];
         assert!(admit_to_decoder(&truncated).is_err());
+    }
+
+    #[test]
+    fn the_encoder_refuses_small_streams_and_short_intervals_up_front() {
+        // Pure check, no device.
+        let config = |w, h, ms| {
+            let mut c = EncoderConfig::new(
+                Resolution::new(w, h),
+                VideoProfile::new(Preset::P720, FrameRate::Fps30),
+            );
+            c.keyframe_interval = std::time::Duration::from_millis(ms);
+            c
+        };
+        assert_eq!(encoder_accepts(&config(320, 192, 2000)), Ok(()));
+        assert_eq!(encoder_accepts(&config(2560, 1440, 600)), Ok(())); // 18 frames
+        for (w, h) in [(200, 100), (318, 192), (320, 190), (16, 16)] {
+            assert_eq!(
+                encoder_accepts(&config(w, h, 2000)),
+                Err("VA-API encoder for streams below 320x192"),
+                "{w}x{h}"
+            );
+        }
+        assert_eq!(
+            encoder_accepts(&config(1280, 720, 500)), // 15 frames
+            Err("VA-API encoder for keyframe intervals under 16 frames")
+        );
     }
 
     #[test]

@@ -309,6 +309,18 @@ fn open_hardware_encoder(
     }
 }
 
+/// Configurations a hardware encoder refuses by design; `Err` says what.
+fn hardware_encoder_accepts(backend: Backend, config: &EncoderConfig) -> Result<(), &'static str> {
+    match backend {
+        #[cfg(all(target_os = "linux", feature = "vaapi"))]
+        Backend::Vaapi => crate::vaapi::encoder_accepts(config),
+        _ => {
+            let _ = config;
+            Ok(())
+        }
+    }
+}
+
 fn open_hardware_decoder(backend: Backend) -> Result<Box<dyn VideoDecoder>, CodecError> {
     match backend {
         #[cfg(all(target_os = "linux", feature = "vaapi"))]
@@ -334,6 +346,12 @@ pub fn open_encoder(
     if preference != BackendPreference::SoftwareOnly {
         for caps in hardware_caps() {
             if !caps.can_encode(config.resolution) {
+                continue;
+            }
+            // A configuration the backend refuses by design (a keyframe
+            // interval VA-API cannot use) is an intended fallback, not a fault.
+            if let Err(why) = hardware_encoder_accepts(caps.backend, config) {
+                tracing::info!("not using the {why}; trying the next backend");
                 continue;
             }
             match open_hardware_encoder(caps.backend, config) {
