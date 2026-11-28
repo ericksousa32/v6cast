@@ -234,6 +234,8 @@ pub struct VaapiEncoder {
     jobs: Sender<EncodeJob>,
     replies: Receiver<EncodeReply>,
     force_keyframe: bool,
+    /// The last frame that came out was an IDR (see [`VaapiEncoder::encode`]).
+    last_was_idr: bool,
     _thread: JoinHandle<()>,
 }
 
@@ -257,17 +259,26 @@ impl VaapiEncoder {
             ));
         }
         let cfg = config.clone();
-        let (jobs, replies, thread) =
-            spawn_worker("v6cast-vaapi-enc", move |ready, jobs, replies| {
-                encoder_worker(cfg, ready, jobs, replies)
-            })?;
-        Ok(Self {
+        let worker = spawn_worker("v6cast-vaapi-enc", move |ready, jobs, replies| {
+            encoder_worker(cfg, ready, jobs, replies)
+        })?;
+        Ok(Self::with_worker(config, worker))
+    }
+
+    /// The handle around a worker. Tests give it a fake worker, so the
+    /// keyframe logic runs without a GPU.
+    fn with_worker(
+        config: &EncoderConfig,
+        (jobs, replies, thread): Worker<EncodeJob, EncodeReply>,
+    ) -> Self {
+        Self {
             config: config.clone(),
             jobs,
             replies,
             force_keyframe: true,
+            last_was_idr: false,
             _thread: thread,
-        })
+        }
     }
 
     /// One round trip to the worker; keyframe requests are handled by the caller.
@@ -452,9 +463,17 @@ impl VideoEncoder for VaapiEncoder {
                 got: frame.resolution(),
             });
         }
-        let keyframe = std::mem::take(&mut self.force_keyframe);
+        let requested = std::mem::take(&mut self.force_keyframe);
+        // Two IDR access units in a row must carry different idr_pic_id values
+        // (H.264 7.4.3), but Mesa writes the slice header itself and puts 0 in
+        // every IDR. So a request right after an IDR waits one frame: the
+        // next frame is a P frame and the IDR comes after it.
+        let keyframe = requested && !self.last_was_idr;
         let result = self.run_encode(frame, timestamp_us, keyframe);
-        self.force_keyframe = keyframe_still_pending(keyframe, &result);
+        self.force_keyframe = keyframe_still_pending(requested, &result);
+        if let Ok(Some(out)) = &result {
+            self.last_was_idr = out.keyframe;
+        }
         result
     }
 
@@ -762,6 +781,90 @@ mod tests {
     use super::*;
     use crate::codec::software::{SoftwareDecoder, SoftwareEncoder};
     use crate::scale::{fit_preset, Alignment, FrameRate, Preset, VideoProfile};
+
+    /// What the fake encoder worker does with one encode job.
+    #[derive(Clone, Copy)]
+    enum Fake {
+        /// Output a frame, an IDR exactly when the job asks for one (what the
+        /// patched cros-codecs does).
+        Echo,
+        /// Fail, as a driver error would.
+        Fail,
+    }
+
+    /// A VA-API encoder handle on a fake worker: no VA object, no GPU. The
+    /// script is replayed for successive encode jobs, then `Echo` forever.
+    fn fake_encoder(script: Vec<Fake>) -> VaapiEncoder {
+        let r = Resolution::new(640, 368);
+        let config = EncoderConfig::new(r, VideoProfile::new(Preset::P720, FrameRate::Fps60));
+        let worker = spawn_worker("fake-vaapi-enc", move |ready, jobs, replies| {
+            let _ = ready.send(Ok(()));
+            let mut script = script.into_iter();
+            for job in jobs {
+                let reply = match job {
+                    EncodeJob::Encode {
+                        timestamp_us,
+                        keyframe,
+                        ..
+                    } => EncodeReply::Encoded(match script.next().unwrap_or(Fake::Echo) {
+                        Fake::Fail => Err(err("fake driver error")),
+                        Fake::Echo => Ok(Some(EncodedFrame {
+                            data: vec![0, 0, 0, 1, if keyframe { 0x65 } else { 0x41 }],
+                            keyframe,
+                            timestamp_us,
+                        })),
+                    }),
+                    EncodeJob::Tune(_) => EncodeReply::Tuned(Ok(())),
+                };
+                if replies.send(reply).is_err() {
+                    break;
+                }
+            }
+        })
+        .unwrap();
+        VaapiEncoder::with_worker(&config, worker)
+    }
+
+    /// Encodes `frames` frames, calling `request_keyframe` before the frames
+    /// in `requests`; returns which frames came out as IDRs (failed encodes
+    /// count as frames without output).
+    fn idr_frames(enc: &mut VaapiEncoder, frames: u32, requests: &[u32]) -> Vec<u32> {
+        let frame = YuvFrame::black(enc.config().resolution).unwrap();
+        (0..frames)
+            .filter(|t| {
+                if requests.contains(t) {
+                    enc.request_keyframe();
+                }
+                matches!(enc.encode(&frame, u64::from(*t)), Ok(Some(out)) if out.keyframe)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_keyframe_request_right_after_an_idr_waits_one_frame() {
+        // Same requests as QA's consecutive_idrs_are_distinct_pictures: the
+        // request at 5 follows the IDR at 4 and is served at 6 (asked again
+        // there anyway); never two IDRs in a row.
+        let mut enc = fake_encoder(vec![]);
+        let idrs = idr_frames(&mut enc, 12, &[4, 5, 6, 9]);
+        assert_eq!(idrs, vec![0, 4, 6, 9]);
+        // A request on the frame after the first IDR waits as well.
+        let mut enc = fake_encoder(vec![]);
+        assert_eq!(idr_frames(&mut enc, 4, &[1]), vec![0, 2]);
+        // Requests on every frame: an IDR every other frame.
+        let mut enc = fake_encoder(vec![]);
+        assert_eq!(
+            idr_frames(&mut enc, 7, &[0, 1, 2, 3, 4, 5, 6]),
+            vec![0, 2, 4, 6]
+        );
+        // S9 still holds: a failed encode neither serves the request nor counts
+        // as an IDR, so the IDR comes on the next frame that encodes.
+        let mut enc = fake_encoder(vec![Fake::Echo, Fake::Echo, Fake::Fail]);
+        assert_eq!(idr_frames(&mut enc, 5, &[2]), vec![0, 3]);
+        // And right after an IDR, a failed frame does not lift the wait.
+        let mut enc = fake_encoder(vec![Fake::Echo, Fake::Fail]);
+        assert_eq!(idr_frames(&mut enc, 4, &[1]), vec![0, 3]);
+    }
 
     fn hardware() -> bool {
         let caps = probe();

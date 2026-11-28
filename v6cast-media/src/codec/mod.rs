@@ -214,7 +214,9 @@ pub trait VideoEncoder: Send {
         timestamp_us: u64,
     ) -> Result<Option<EncodedFrame>, CodecError>;
     /// The next encoded frame will be an IDR. The request stays pending
-    /// through encodes that fail or produce no IDR.
+    /// through encodes that fail or produce no IDR. VA-API serves a request
+    /// that comes right after an IDR one frame later, so that two IDRs are
+    /// never adjacent (see `VaapiEncoder::encode`).
     fn request_keyframe(&mut self);
     /// Changes the target bitrate. The next frame may be an IDR.
     fn set_bitrate(&mut self, bps: u32) -> Result<(), CodecError>;
