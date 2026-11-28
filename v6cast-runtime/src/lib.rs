@@ -22,15 +22,18 @@
 //! Every decision that depends on time reads a [`Clock`], so the logic is
 //! tested with a [`ManualClock`] and without a GPU or a real network.
 //!
-//! Built so far: [`config`] (host and viewer settings), [`error`] and
-//! [`clock`]. The pipeline above arrives slice by slice (Etapa 3 plan).
+//! Built so far: [`config`] (host and viewer settings), [`error`],
+//! [`clock`] and the host's [`pacer`]. The pipeline above arrives slice by
+//! slice (Etapa 3 plan).
 
 #![forbid(unsafe_code)]
 
 pub mod clock;
 pub mod config;
 pub mod error;
+pub mod pacer;
 
 pub use clock::{Clock, ManualClock, SharedClock, SystemClock};
 pub use config::{HostConfig, ViewerConfig};
 pub use error::{ConfigError, Result, RuntimeError};
+pub use pacer::{FramePacer, PacedFrame, PacerStats, Tick};
