@@ -90,12 +90,16 @@ fn parse_args() -> Result<Args, String> {
     Ok(args)
 }
 
+/// Writes one frame as Y4M. The capture converter writes BT.601 limited range
+/// with each chroma sample the average of a 2x2 block, which is centred
+/// chroma: `C420jpeg` (siting) with `XCOLORRANGE=LIMITED` (range; without it
+/// players read full range and the picture looks washed out).
 fn write_y4m(path: &PathBuf, frame: &YuvFrame, rate: FrameRate) -> std::io::Result<()> {
     let r = frame.resolution();
     let mut f = File::create(path)?;
     writeln!(
         f,
-        "YUV4MPEG2 W{} H{} F{}:1 Ip A1:1 C420jpeg",
+        "YUV4MPEG2 W{} H{} F{}:1 Ip A1:1 C420jpeg XCOLORRANGE=LIMITED",
         r.width,
         r.height,
         rate.fps()
