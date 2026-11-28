@@ -94,9 +94,20 @@ impl ManualClock {
 
     /// Moves the time forward by `by`. Time never goes back, as with
     /// `Instant`.
+    ///
+    /// # Panics
+    ///
+    /// When the new time does not fit in an `Instant`. The time is left
+    /// unchanged and the lock is released before the panic, so the clock and
+    /// its sleepers keep working.
     pub fn advance(&self, by: Duration) {
         let mut now = self.state.lock();
-        *now += by;
+        let Some(next) = now.checked_add(by) else {
+            let at = *now;
+            drop(now);
+            panic!("ManualClock::advance({by:?}) overflows Instant (now {at:?})");
+        };
+        *now = next;
         self.state.moved.notify_all();
     }
 }
@@ -115,12 +126,17 @@ impl Clock for ManualClock {
     /// Waits until [`ManualClock::advance`] moves the time to `deadline` or
     /// later; never returns if nobody does.
     fn sleep_until(&self, deadline: Instant) {
-        let now = self.state.lock();
-        let _woken = self
-            .state
-            .moved
-            .wait_while(now, |now| *now < deadline)
-            .unwrap_or_else(|e| e.into_inner());
+        // Not Condvar::wait_while: on a poisoned lock it returns at the first
+        // wakeup without checking the deadline again. Every wakeup here
+        // rechecks it, poisoned or not.
+        let mut now = self.state.lock();
+        while *now < deadline {
+            now = self
+                .state
+                .moved
+                .wait(now)
+                .unwrap_or_else(|e| e.into_inner());
+        }
     }
 }
 
