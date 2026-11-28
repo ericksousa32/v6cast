@@ -5,7 +5,7 @@
 //! calling `Instant::now()`, so tests drive it with a [`ManualClock`] and run
 //! without sleeping.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use v6cast_media::capture::MediaEpoch;
@@ -37,7 +37,22 @@ impl Clock for SystemClock {
 /// A clock that only moves when told to. Clones share the same time.
 #[derive(Debug, Clone)]
 pub struct ManualClock {
-    now: Arc<Mutex<Instant>>,
+    state: Arc<ManualState>,
+}
+
+/// The shared time, and a condition variable notified whenever it moves.
+#[derive(Debug)]
+struct ManualState {
+    now: Mutex<Instant>,
+    moved: Condvar,
+}
+
+impl ManualState {
+    /// The time, also after a panic while it was locked: an `Instant` is
+    /// always valid, so a poisoned lock is not an error here.
+    fn lock(&self) -> MutexGuard<'_, Instant> {
+        self.now.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 impl ManualClock {
@@ -48,15 +63,19 @@ impl ManualClock {
 
     pub fn starting_at(start: Instant) -> Self {
         Self {
-            now: Arc::new(Mutex::new(start)),
+            state: Arc::new(ManualState {
+                now: Mutex::new(start),
+                moved: Condvar::new(),
+            }),
         }
     }
 
     /// Moves the time forward by `by`. Time never goes back, as with
     /// `Instant`.
     pub fn advance(&self, by: Duration) {
-        let mut now = self.now.lock().unwrap_or_else(|e| e.into_inner());
+        let mut now = self.state.lock();
         *now += by;
+        self.state.moved.notify_all();
     }
 }
 
@@ -68,7 +87,7 @@ impl Default for ManualClock {
 
 impl Clock for ManualClock {
     fn now(&self) -> Instant {
-        *self.now.lock().unwrap_or_else(|e| e.into_inner())
+        *self.state.lock()
     }
 }
 
