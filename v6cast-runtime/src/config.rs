@@ -142,3 +142,129 @@ fn validate_keyframes(interval: Duration, spacing: Duration) -> Result<(), Confi
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn token() -> GroupToken {
+        GroupToken::new([7u8; 16]).unwrap()
+    }
+
+    fn host_addr() -> SocketAddrV6 {
+        "[2001:db8::1]:4433".parse().unwrap()
+    }
+
+    #[test]
+    fn defaults_follow_the_plan_and_are_valid() {
+        let host = HostConfig::new(4433, token(), "host");
+        assert_eq!(host.bind, "[::]:4433".parse().unwrap());
+        assert_eq!(
+            (host.preset, host.frame_rate),
+            (Preset::P1080, FrameRate::Fps60)
+        );
+        assert_eq!(host.source, CaptureSource::Monitor);
+        assert_eq!(host.keyframe_interval, Duration::from_secs(2));
+        assert_eq!(host.keyframe_spacing, Duration::from_millis(500));
+        assert_eq!(host.encoder, BackendPreference::Auto);
+        assert_eq!(host.validate(), Ok(()));
+        // Port 0 lets the system pick one, as tests do.
+        assert_eq!(HostConfig::new(0, token(), "host").validate(), Ok(()));
+
+        let viewer = ViewerConfig::new(host_addr(), token(), "viewer");
+        assert_eq!(viewer.telemetry_interval, Duration::from_secs(1));
+        assert_eq!(viewer.decoder, BackendPreference::Auto);
+        assert_eq!(viewer.validate(), Ok(()));
+        let loopback = ViewerConfig::new("[::1]:4433".parse().unwrap(), token(), "v");
+        assert_eq!(loopback.validate(), Ok(()));
+    }
+
+    #[test]
+    fn peer_names_must_fit_the_protocol() {
+        let mut host = HostConfig::new(4433, token(), "");
+        assert_eq!(host.validate(), Err(ConfigError::EmptyPeerName));
+        host.peer_name = "a".repeat(MAX_PEER_NAME_LEN);
+        assert_eq!(host.validate(), Ok(()));
+        host.peer_name.push('a');
+        assert_eq!(
+            host.validate(),
+            Err(ConfigError::PeerNameTooLong { len: 65, max: 64 })
+        );
+        // The limit is in bytes: 32 two-byte characters fit, 33 do not.
+        let mut viewer = ViewerConfig::new(host_addr(), token(), "é".repeat(32));
+        assert_eq!(viewer.validate(), Ok(()));
+        viewer.peer_name.push('é');
+        assert!(matches!(
+            viewer.validate(),
+            Err(ConfigError::PeerNameTooLong { len: 66, .. })
+        ));
+    }
+
+    #[test]
+    fn keyframe_timing_is_checked() {
+        let with = |interval_ms, spacing_ms| {
+            let mut host = HostConfig::new(4433, token(), "host");
+            host.keyframe_interval = Duration::from_millis(interval_ms);
+            host.keyframe_spacing = Duration::from_millis(spacing_ms);
+            host.validate()
+        };
+        assert_eq!(with(500, 500), Ok(()));
+        assert_eq!(with(10_000, 500), Ok(()));
+        assert_eq!(
+            with(0, 500),
+            Err(ConfigError::ZeroDuration("keyframe interval"))
+        );
+        assert_eq!(
+            with(2000, 0),
+            Err(ConfigError::ZeroDuration("keyframe spacing"))
+        );
+        assert_eq!(
+            with(400, 500),
+            Err(ConfigError::KeyframeIntervalBelowSpacing {
+                interval_ms: 400,
+                spacing_ms: 500
+            })
+        );
+        assert_eq!(
+            with(10_001, 500),
+            Err(ConfigError::KeyframeIntervalTooLong {
+                interval_ms: 10_001,
+                max_ms: 10_000
+            })
+        );
+    }
+
+    #[test]
+    fn a_viewer_needs_a_reachable_host_address() {
+        let with = |addr: &str| ViewerConfig::new(addr.parse().unwrap(), token(), "v").validate();
+        assert_eq!(
+            with("[::]:4433"),
+            Err(ConfigError::UnusableHostAddress(Ipv6Addr::UNSPECIFIED))
+        );
+        assert!(matches!(
+            with("[ff02::1]:4433"),
+            Err(ConfigError::UnusableHostAddress(_))
+        ));
+        assert_eq!(with("[2001:db8::1]:0"), Err(ConfigError::ZeroHostPort));
+        let mut viewer = ViewerConfig::new(host_addr(), token(), "v");
+        viewer.telemetry_interval = Duration::ZERO;
+        assert_eq!(
+            viewer.validate(),
+            Err(ConfigError::ZeroDuration("telemetry interval"))
+        );
+    }
+
+    #[test]
+    fn errors_read_well() {
+        let e = ConfigError::KeyframeIntervalBelowSpacing {
+            interval_ms: 400,
+            spacing_ms: 500,
+        };
+        assert_eq!(
+            e.to_string(),
+            "keyframe interval 400 ms is shorter than the minimum keyframe spacing 500 ms"
+        );
+        let e = crate::RuntimeError::from(ConfigError::ZeroHostPort);
+        assert_eq!(e.to_string(), "invalid configuration: host port is 0");
+    }
+}
