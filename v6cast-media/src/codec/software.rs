@@ -241,6 +241,46 @@ mod tests {
         sum as f64 / a.len() as f64
     }
 
+    #[test]
+    fn the_keyframe_request_survives_failed_and_empty_encodes() {
+        let r = Resolution::new(640, 368);
+        let config = EncoderConfig::new(r, VideoProfile::new(Preset::P720, FrameRate::Fps30));
+        let mut enc = SoftwareEncoder::new(&config).unwrap();
+        for t in 0..3 {
+            let out = enc.encode(&pattern(r, t), u64::from(t)).unwrap().unwrap();
+            assert_eq!(out.keyframe, t == 0, "frame {t}");
+        }
+        enc.request_keyframe();
+        // The step stands in for openh264 and does not call it, so openh264
+        // never sees the request: only the wiring can carry it on.
+        let mut forced = Vec::new();
+        let failed = enc.encode_with(&pattern(r, 3), 3, |_, _, _, force| {
+            forced.push(force);
+            Err(err("fake openh264 error"))
+        });
+        assert!(failed.is_err());
+        let skipped = enc.encode_with(&pattern(r, 4), 4, |_, _, _, force| {
+            forced.push(force);
+            Ok(None)
+        });
+        assert!(skipped.unwrap().is_none());
+        assert_eq!(forced, vec![true, true], "both steps were asked for an IDR");
+        let out = enc.encode(&pattern(r, 5), 5).unwrap().unwrap();
+        assert!(out.keyframe, "the IDR asked for before the failures");
+        // Served: the next frame is a P frame again.
+        let out = enc.encode(&pattern(r, 6), 6).unwrap().unwrap();
+        assert!(!out.keyframe);
+        // A step that fails without a request leaves none behind.
+        assert!(enc
+            .encode_with(&pattern(r, 7), 7, |_, _, _, force| {
+                assert!(!force);
+                Err(err("fake openh264 error"))
+            })
+            .is_err());
+        let out = enc.encode(&pattern(r, 8), 8).unwrap().unwrap();
+        assert!(!out.keyframe);
+    }
+
     fn roundtrip(resolution: Resolution, profile: VideoProfile, frames: u32) {
         let config = EncoderConfig::new(resolution, profile);
         let mut enc = SoftwareEncoder::new(&config).unwrap();

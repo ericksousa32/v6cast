@@ -816,6 +816,8 @@ mod tests {
         Echo,
         /// Fail, as a driver error would.
         Fail,
+        /// No output for the frame.
+        Nothing,
     }
 
     /// A VA-API encoder handle on a fake worker: no VA object, no GPU. The
@@ -834,6 +836,7 @@ mod tests {
                         ..
                     } => EncodeReply::Encoded(match script.next().unwrap_or(Fake::Echo) {
                         Fake::Fail => Err(err("fake driver error")),
+                        Fake::Nothing => Ok(None),
                         Fake::Echo => Ok(Some(EncodedFrame {
                             data: vec![0, 0, 0, 1, if keyframe { 0x65 } else { 0x41 }],
                             keyframe,
@@ -920,6 +923,18 @@ mod tests {
         }
         let truncated = [0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x1e];
         assert!(admit_to_decoder(&truncated).is_err());
+    }
+
+    #[test]
+    fn the_keyframe_request_survives_failed_and_empty_encodes() {
+        // Fake worker, no GPU. Frames 0-2 encode, the request comes at 3,
+        // frames 3 (error), 4 (error) and 5 (no output) do not serve it, 6 does.
+        use Fake::{Echo, Fail, Nothing};
+        let mut enc = fake_encoder(vec![Echo, Echo, Echo, Fail, Fail, Nothing]);
+        assert_eq!(idr_frames(&mut enc, 9, &[3]), vec![0, 6]);
+        // A failure without a request leaves none behind.
+        let mut enc = fake_encoder(vec![Echo, Echo, Fail]);
+        assert_eq!(idr_frames(&mut enc, 6, &[]), vec![0]);
     }
 
     fn hardware() -> bool {
