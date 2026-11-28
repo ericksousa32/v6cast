@@ -4,8 +4,15 @@
 //! schedule, telemetry and reconnect timers) reads a [`Clock`] instead of
 //! calling `Instant::now()`, so tests drive it with a [`ManualClock`] and run
 //! without sleeping.
+//!
+//! Waiting goes through the clock as well: [`Clock::sleep_until`] blocks the
+//! calling thread until the clock reaches a deadline. On the system clock that
+//! is a plain sleep; on a manual clock the thread wakes when a test advances
+//! the time past the deadline. Blocking waits are for the runtime's own
+//! threads (capture, pacing, encode); async timers come with the slices that
+//! need them.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use v6cast_media::capture::MediaEpoch;
@@ -13,6 +20,10 @@ use v6cast_media::capture::MediaEpoch;
 /// A monotonic time source.
 pub trait Clock: Send + Sync {
     fn now(&self) -> Instant;
+
+    /// Blocks the calling thread until the clock reads `deadline` or later.
+    /// Returns at once when the deadline has passed.
+    fn sleep_until(&self, deadline: Instant);
 
     /// A media epoch at the current time: create it right before the video
     /// and audio captures start (see `CaptureRequest::epoch`).
@@ -32,12 +43,43 @@ impl Clock for SystemClock {
     fn now(&self) -> Instant {
         Instant::now()
     }
+
+    fn sleep_until(&self, deadline: Instant) {
+        // sleep() can wake early on some platforms; loop until the deadline.
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return;
+            }
+            std::thread::sleep(deadline - now);
+        }
+    }
 }
 
 /// A clock that only moves when told to. Clones share the same time.
 #[derive(Debug, Clone)]
 pub struct ManualClock {
-    now: Arc<Mutex<Instant>>,
+    state: Arc<ManualState>,
+}
+
+/// The shared time, and a condition variable notified whenever it moves.
+#[derive(Debug)]
+struct ManualState {
+    now: Mutex<Instant>,
+    moved: Condvar,
+    /// Threads inside `sleep_until` that had to wait. Counted under the
+    /// lock before the first wait, so once a test sees its sleepers here,
+    /// its next `advance` finds them blocked on the condition variable.
+    #[cfg(test)]
+    sleepers: std::sync::atomic::AtomicUsize,
+}
+
+impl ManualState {
+    /// The time, also after a panic while it was locked: an `Instant` is
+    /// always valid, so a poisoned lock is not an error here.
+    fn lock(&self) -> MutexGuard<'_, Instant> {
+        self.now.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 impl ManualClock {
@@ -48,15 +90,32 @@ impl ManualClock {
 
     pub fn starting_at(start: Instant) -> Self {
         Self {
-            now: Arc::new(Mutex::new(start)),
+            state: Arc::new(ManualState {
+                now: Mutex::new(start),
+                moved: Condvar::new(),
+                #[cfg(test)]
+                sleepers: std::sync::atomic::AtomicUsize::new(0),
+            }),
         }
     }
 
     /// Moves the time forward by `by`. Time never goes back, as with
     /// `Instant`.
+    ///
+    /// # Panics
+    ///
+    /// When the new time does not fit in an `Instant`. The time is left
+    /// unchanged and the lock is released before the panic, so the clock and
+    /// its sleepers keep working.
     pub fn advance(&self, by: Duration) {
-        let mut now = self.now.lock().unwrap_or_else(|e| e.into_inner());
-        *now += by;
+        let mut now = self.state.lock();
+        let Some(next) = now.checked_add(by) else {
+            let at = *now;
+            drop(now);
+            panic!("ManualClock::advance({by:?}) overflows Instant (now {at:?})");
+        };
+        *now = next;
+        self.state.moved.notify_all();
     }
 }
 
@@ -68,13 +127,54 @@ impl Default for ManualClock {
 
 impl Clock for ManualClock {
     fn now(&self) -> Instant {
-        *self.now.lock().unwrap_or_else(|e| e.into_inner())
+        *self.state.lock()
+    }
+
+    /// Waits until [`ManualClock::advance`] moves the time to `deadline` or
+    /// later; never returns if nobody does.
+    fn sleep_until(&self, deadline: Instant) {
+        // Not Condvar::wait_while: on a poisoned lock it returns at the first
+        // wakeup without checking the deadline again. Every wakeup here
+        // rechecks it, poisoned or not.
+        let mut now = self.state.lock();
+        if *now >= deadline {
+            return;
+        }
+        #[cfg(test)]
+        self.state
+            .sleepers
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        while *now < deadline {
+            now = self
+                .state
+                .moved
+                .wait(now)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        #[cfg(test)]
+        self.state
+            .sleepers
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Waits until `n` threads are blocked in `sleep_until` on `clock`.
+    fn wait_for_sleepers(clock: &ManualClock, n: usize) {
+        let give_up = Instant::now() + Duration::from_secs(5);
+        while clock
+            .state
+            .sleepers
+            .load(std::sync::atomic::Ordering::SeqCst)
+            != n
+        {
+            assert!(Instant::now() < give_up, "{n} sleepers never blocked");
+            std::thread::yield_now();
+        }
+    }
 
     #[test]
     fn the_manual_clock_moves_only_when_advanced() {
@@ -129,17 +229,22 @@ mod tests {
     }
 
     #[test]
-    fn a_poisoned_clock_keeps_working() {
-        // An advance that overflows Instant panics with the lock held, which
-        // poisons it. The clock (a test double) must still read and advance,
-        // and the failed advance must not have moved it.
+    fn an_overflowing_advance_panics_and_leaves_the_clock_alone() {
         let clock = ManualClock::new();
         let start = clock.now();
         let overflow = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             clock.advance(Duration::MAX)
         }));
-        assert!(overflow.is_err(), "Instant + Duration::MAX overflows");
-        assert_eq!(clock.now(), start);
+        let message = overflow.expect_err("Instant + Duration::MAX overflows");
+        let message = message
+            .downcast_ref::<String>()
+            .expect("a formatted message");
+        assert!(message.contains("overflows Instant"), "{message}");
+        assert_eq!(clock.now(), start, "the time did not move");
+        assert!(
+            !clock.state.now.is_poisoned(),
+            "the lock was released first"
+        );
         clock.advance(Duration::from_secs(1));
         clock.clone().advance(Duration::from_secs(1));
         assert_eq!(clock.now() - start, Duration::from_secs(2));
@@ -185,6 +290,139 @@ mod tests {
         send_sync::<SystemClock>();
         send_sync::<SharedClock>();
         send_sync::<dyn Clock>();
+    }
+
+    #[test]
+    fn sleeping_on_the_manual_clock_waits_for_advance() {
+        let clock = ManualClock::new();
+        let start = clock.now();
+        // A deadline that has passed, or is now, returns at once.
+        clock.sleep_until(start);
+        clock.sleep_until(start - Duration::from_secs(1));
+
+        let (woke_tx, woke_rx) = std::sync::mpsc::channel();
+        let sleeper = {
+            let clock = clock.clone();
+            std::thread::spawn(move || {
+                clock.sleep_until(start + Duration::from_secs(1));
+                woke_tx.send(clock.now()).unwrap();
+            })
+        };
+        // Not yet: half way there.
+        wait_for_sleepers(&clock, 1);
+        clock.advance(Duration::from_millis(500));
+        assert!(woke_rx.recv_timeout(Duration::from_millis(50)).is_err());
+        // Past the deadline: it wakes and sees the new time.
+        clock.advance(Duration::from_millis(600));
+        let woke_at = woke_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(woke_at - start, Duration::from_millis(1100));
+        sleeper.join().unwrap();
+    }
+
+    #[test]
+    fn one_advance_wakes_every_sleeper_that_is_due() {
+        let clock = ManualClock::new();
+        let start = clock.now();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sleepers: Vec<_> = [100u64, 200, 300]
+            .into_iter()
+            .map(|ms| {
+                let (clock, tx) = (clock.clone(), tx.clone());
+                std::thread::spawn(move || {
+                    clock.sleep_until(start + Duration::from_millis(ms));
+                    tx.send(ms).unwrap();
+                })
+            })
+            .collect();
+        // All three wait before the time moves, so the one advance has to
+        // wake both that are due.
+        wait_for_sleepers(&clock, 3);
+        clock.advance(Duration::from_millis(250));
+        let mut woke = vec![
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        ];
+        woke.sort_unstable();
+        assert_eq!(woke, vec![100, 200]);
+        wait_for_sleepers(&clock, 1);
+        assert!(
+            rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "300 ms still waits"
+        );
+        clock.advance(Duration::from_millis(50));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), 300);
+        for s in sleepers {
+            s.join().unwrap();
+        }
+    }
+
+    /// Starts a thread that sleeps until `start + 1 s`, moves the time by
+    /// 100 ms once it waits, and returns how long after `start` it woke (the
+    /// time is then moved on past the deadline so it always ends).
+    fn wake_after_a_partial_advance(clock: &ManualClock, start: Instant) -> Duration {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sleeper = {
+            let clock = clock.clone();
+            std::thread::spawn(move || {
+                clock.sleep_until(start + Duration::from_secs(1));
+                tx.send(clock.now()).unwrap();
+            })
+        };
+        // Once it waits, a partial advance must not release it.
+        wait_for_sleepers(clock, 1);
+        clock.advance(Duration::from_millis(100));
+        let early = rx.recv_timeout(Duration::from_millis(100));
+        clock.advance(Duration::from_secs(2));
+        let woke_at = early.unwrap_or_else(|_| rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        sleeper.join().unwrap();
+        woke_at - start
+    }
+
+    #[test]
+    fn a_sleeper_waits_for_its_deadline_after_an_overflowing_advance() {
+        // QA's case: before the fix the overflow poisoned the lock and the
+        // first partial advance released the sleeper after 100 ms.
+        let clock = ManualClock::new();
+        let start = clock.now();
+        let overflow = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            clock.advance(Duration::MAX)
+        }));
+        assert!(overflow.is_err());
+        clock.sleep_until(start);
+        let woke = wake_after_a_partial_advance(&clock, start);
+        assert!(
+            woke >= Duration::from_secs(1),
+            "woke after {woke:?}, before 1 s"
+        );
+    }
+
+    #[test]
+    fn a_poisoned_lock_cannot_release_a_sleeper_early() {
+        // Poison the lock directly, as a panic elsewhere could.
+        let clock = ManualClock::new();
+        let start = clock.now();
+        let state = Arc::clone(&clock.state);
+        let poisoner = std::thread::spawn(move || {
+            let _held = state.now.lock().unwrap();
+            panic!("poison the clock");
+        });
+        assert!(poisoner.join().is_err());
+        assert!(clock.state.now.is_poisoned());
+        assert_eq!(clock.now(), start);
+        let woke = wake_after_a_partial_advance(&clock, start);
+        assert!(
+            woke >= Duration::from_secs(1),
+            "woke after {woke:?}, before 1 s"
+        );
+    }
+
+    #[test]
+    fn the_system_clock_sleeps_until_the_deadline() {
+        let clock = SystemClock;
+        let start = clock.now();
+        clock.sleep_until(start - Duration::from_millis(1));
+        clock.sleep_until(start + Duration::from_millis(5));
+        assert!(clock.now() - start >= Duration::from_millis(5));
     }
 
     #[test]
