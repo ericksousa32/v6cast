@@ -114,6 +114,80 @@ mod tests {
     }
 
     #[test]
+    fn a_new_manual_clock_starts_at_the_current_time() {
+        let before = Instant::now();
+        let clock = ManualClock::new();
+        let default = ManualClock::default();
+        let after = Instant::now();
+        for c in [&clock, &default] {
+            assert!(before <= c.now() && c.now() <= after);
+        }
+        // Independent clocks do not share time.
+        let start = default.now();
+        clock.advance(Duration::from_secs(60));
+        assert_eq!(default.now(), start);
+    }
+
+    #[test]
+    fn a_poisoned_clock_keeps_working() {
+        // An advance that overflows Instant panics with the lock held, which
+        // poisons it. The clock (a test double) must still read and advance,
+        // and the failed advance must not have moved it.
+        let clock = ManualClock::new();
+        let start = clock.now();
+        let overflow = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            clock.advance(Duration::MAX)
+        }));
+        assert!(overflow.is_err(), "Instant + Duration::MAX overflows");
+        assert_eq!(clock.now(), start);
+        clock.advance(Duration::from_secs(1));
+        clock.clone().advance(Duration::from_secs(1));
+        assert_eq!(clock.now() - start, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn concurrent_advances_all_count_and_time_never_goes_back() {
+        let clock = ManualClock::new();
+        let start = clock.now();
+        let (threads, ticks) = (8u32, 2000u32);
+        let went_back = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                let c = clock.clone();
+                s.spawn(move || {
+                    for _ in 0..ticks {
+                        c.advance(Duration::from_micros(1));
+                    }
+                });
+            }
+            s.spawn(|| {
+                let mut last = start;
+                for _ in 0..20_000 {
+                    let now = clock.now();
+                    if now < last {
+                        went_back.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    last = now;
+                }
+            });
+        });
+        assert!(!went_back.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(
+            clock.now() - start,
+            Duration::from_micros(u64::from(threads * ticks))
+        );
+    }
+
+    #[test]
+    fn clocks_cross_threads() {
+        fn send_sync<T: Send + Sync + ?Sized>() {}
+        send_sync::<ManualClock>();
+        send_sync::<SystemClock>();
+        send_sync::<SharedClock>();
+        send_sync::<dyn Clock>();
+    }
+
+    #[test]
     fn the_system_clock_is_monotonic() {
         let clock = SystemClock;
         let a = clock.now();
