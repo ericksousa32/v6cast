@@ -240,6 +240,91 @@ mod tests {
     }
 
     #[test]
+    fn sleeping_on_the_manual_clock_waits_for_advance() {
+        let clock = ManualClock::new();
+        let start = clock.now();
+        // A deadline that has passed, or is now, returns at once.
+        clock.sleep_until(start);
+        clock.sleep_until(start - Duration::from_secs(1));
+
+        let (woke_tx, woke_rx) = std::sync::mpsc::channel();
+        let sleeper = {
+            let clock = clock.clone();
+            std::thread::spawn(move || {
+                clock.sleep_until(start + Duration::from_secs(1));
+                woke_tx.send(clock.now()).unwrap();
+            })
+        };
+        // Not yet: half way there.
+        clock.advance(Duration::from_millis(500));
+        assert!(woke_rx.recv_timeout(Duration::from_millis(50)).is_err());
+        // Past the deadline: it wakes and sees the new time.
+        clock.advance(Duration::from_millis(600));
+        let woke_at = woke_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(woke_at - start, Duration::from_millis(1100));
+        sleeper.join().unwrap();
+    }
+
+    #[test]
+    fn one_advance_wakes_every_sleeper_that_is_due() {
+        let clock = ManualClock::new();
+        let start = clock.now();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sleepers: Vec<_> = [100u64, 200, 300]
+            .into_iter()
+            .map(|ms| {
+                let (clock, tx) = (clock.clone(), tx.clone());
+                std::thread::spawn(move || {
+                    clock.sleep_until(start + Duration::from_millis(ms));
+                    tx.send(ms).unwrap();
+                })
+            })
+            .collect();
+        clock.advance(Duration::from_millis(250));
+        let mut woke = vec![
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        ];
+        woke.sort_unstable();
+        assert_eq!(woke, vec![100, 200]);
+        assert!(
+            rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "300 ms still waits"
+        );
+        clock.advance(Duration::from_millis(50));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), 300);
+        for s in sleepers {
+            s.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn sleeping_works_after_the_clock_was_poisoned() {
+        let clock = ManualClock::new();
+        let start = clock.now();
+        let overflow = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            clock.advance(Duration::MAX)
+        }));
+        assert!(overflow.is_err());
+        clock.sleep_until(start);
+        let sleeper = {
+            let clock = clock.clone();
+            std::thread::spawn(move || clock.sleep_until(start + Duration::from_secs(1)))
+        };
+        clock.advance(Duration::from_secs(1));
+        sleeper.join().unwrap();
+    }
+
+    #[test]
+    fn the_system_clock_sleeps_until_the_deadline() {
+        let clock = SystemClock;
+        let start = clock.now();
+        clock.sleep_until(start - Duration::from_millis(1));
+        clock.sleep_until(start + Duration::from_millis(5));
+        assert!(clock.now() - start >= Duration::from_millis(5));
+    }
+
+    #[test]
     fn the_system_clock_is_monotonic() {
         let clock = SystemClock;
         let a = clock.now();
