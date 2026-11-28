@@ -94,12 +94,31 @@ impl SoftwareEncoder {
         })
     }
 
-    /// One encode call; keyframe requests are handled by the caller.
+    /// Runs one encode `step` with the keyframe request: the step gets
+    /// whether to force an IDR, and the request stays pending unless an IDR
+    /// comes out. Tests pass a failing step here.
+    fn encode_with(
+        &mut self,
+        frame: &YuvFrame,
+        timestamp_us: u64,
+        step: impl FnOnce(&mut Self, &YuvFrame, u64, bool) -> Result<Option<EncodedFrame>, CodecError>,
+    ) -> Result<Option<EncodedFrame>, CodecError> {
+        let requested = std::mem::take(&mut self.force_idr);
+        let result = step(self, frame, timestamp_us, requested);
+        self.force_idr = keyframe_still_pending(requested, &result);
+        result
+    }
+
+    /// One openh264 encode call, an IDR when `force_idr` is set.
     fn encode_frame(
         &mut self,
         frame: &YuvFrame,
         timestamp_us: u64,
+        force_idr: bool,
     ) -> Result<Option<EncodedFrame>, CodecError> {
+        if force_idr {
+            self.encoder.force_intra_frame();
+        }
         let r = frame.resolution();
         let (w, h) = (r.width as usize, r.height as usize);
         let source = YUVSlices::new((frame.y(), frame.u(), frame.v()), (w, h), (w, w / 2, w / 2));
@@ -137,13 +156,7 @@ impl VideoEncoder for SoftwareEncoder {
                 got: frame.resolution(),
             });
         }
-        let requested = std::mem::take(&mut self.force_idr);
-        if requested {
-            self.encoder.force_intra_frame();
-        }
-        let result = self.encode_frame(frame, timestamp_us);
-        self.force_idr = keyframe_still_pending(requested, &result);
-        result
+        self.encode_with(frame, timestamp_us, Self::encode_frame)
     }
 
     fn request_keyframe(&mut self) {
@@ -226,6 +239,46 @@ mod tests {
             .map(|(x, y)| u64::from(x.abs_diff(*y)))
             .sum();
         sum as f64 / a.len() as f64
+    }
+
+    #[test]
+    fn the_keyframe_request_survives_failed_and_empty_encodes() {
+        let r = Resolution::new(640, 368);
+        let config = EncoderConfig::new(r, VideoProfile::new(Preset::P720, FrameRate::Fps30));
+        let mut enc = SoftwareEncoder::new(&config).unwrap();
+        for t in 0..3 {
+            let out = enc.encode(&pattern(r, t), u64::from(t)).unwrap().unwrap();
+            assert_eq!(out.keyframe, t == 0, "frame {t}");
+        }
+        enc.request_keyframe();
+        // The step stands in for openh264 and does not call it, so openh264
+        // never sees the request: only the wiring can carry it on.
+        let mut forced = Vec::new();
+        let failed = enc.encode_with(&pattern(r, 3), 3, |_, _, _, force| {
+            forced.push(force);
+            Err(err("fake openh264 error"))
+        });
+        assert!(failed.is_err());
+        let skipped = enc.encode_with(&pattern(r, 4), 4, |_, _, _, force| {
+            forced.push(force);
+            Ok(None)
+        });
+        assert!(skipped.unwrap().is_none());
+        assert_eq!(forced, vec![true, true], "both steps were asked for an IDR");
+        let out = enc.encode(&pattern(r, 5), 5).unwrap().unwrap();
+        assert!(out.keyframe, "the IDR asked for before the failures");
+        // Served: the next frame is a P frame again.
+        let out = enc.encode(&pattern(r, 6), 6).unwrap().unwrap();
+        assert!(!out.keyframe);
+        // A step that fails without a request leaves none behind.
+        assert!(enc
+            .encode_with(&pattern(r, 7), 7, |_, _, _, force| {
+                assert!(!force);
+                Err(err("fake openh264 error"))
+            })
+            .is_err());
+        let out = enc.encode(&pattern(r, 8), 8).unwrap().unwrap();
+        assert!(!out.keyframe);
     }
 
     fn roundtrip(resolution: Resolution, profile: VideoProfile, frames: u32) {

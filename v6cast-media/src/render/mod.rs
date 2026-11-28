@@ -73,7 +73,8 @@ struct Planes {
 ///
 /// Targets must use a non-sRGB format (for example `Bgra8Unorm` or
 /// `Rgba8Unorm`, not `Bgra8UnormSrgb`). The shader writes gamma-encoded RGB
-/// straight from BT.709 YUV; an sRGB target would encode it a second time and
+/// straight from BT.601 limited-range YUV (Y 16..235, UV 16..240), what the
+/// capture converter writes; an sRGB target would encode it a second time and
 /// the picture would come out washed out. For a surface, pick a non-sRGB entry
 /// of the surface capabilities.
 pub struct Renderer {

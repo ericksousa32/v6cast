@@ -55,7 +55,7 @@ use cros_codecs::video_frame::generic_dma_video_frame::GenericDmaVideoFrame;
 use cros_codecs::video_frame::{VideoFrame, UV_PLANE, Y_PLANE};
 use cros_codecs::{BlockingMode, Fourcc, FrameLayout, PlaneLayout, Resolution as CrosResolution};
 
-use crate::codec::h264::{is_idr, level_for, repair_vaapi_stream};
+use crate::codec::h264::{is_idr, level_for, repair_vaapi_stream, sps_payloads, sps_resolution};
 use crate::codec::{
     keyframe_still_pending, Backend, BackendCaps, CodecError, EncodedFrame, EncoderConfig,
     H264Profile, VideoDecoder, VideoEncoder, VAAPI_MIN_ENCODE_RESOLUTION,
@@ -228,46 +228,60 @@ enum EncodeReply {
     Tuned(Result<(), CodecError>),
 }
 
+/// Configurations the VA-API encoder refuses by design, checked before any VA
+/// object exists; `Err` says what is refused. Pure, so it needs no GPU.
+pub(crate) fn encoder_accepts(config: &EncoderConfig) -> Result<(), &'static str> {
+    // Small streams can fault the GPU and abort the process (see
+    // VAAPI_MIN_ENCODE_RESOLUTION).
+    let r = config.resolution;
+    let min = VAAPI_MIN_ENCODE_RESOLUTION;
+    if r.width < min.width || r.height < min.height {
+        return Err("VA-API encoder for streams below 320x192");
+    }
+    // cros-codecs sizes frame_num from the IDR period and needs at least 16
+    // (log2_max_frame_num_minus4 >= 0); shorter periods panic inside it.
+    if config.keyframe_interval_frames() < MIN_KEYFRAME_INTERVAL_FRAMES {
+        return Err("VA-API encoder for keyframe intervals under 16 frames");
+    }
+    Ok(())
+}
+
 /// H.264 encoder on the VA-API device. See the module docs.
 pub struct VaapiEncoder {
     config: EncoderConfig,
     jobs: Sender<EncodeJob>,
     replies: Receiver<EncodeReply>,
     force_keyframe: bool,
+    /// The last frame that came out was an IDR (see [`VaapiEncoder::encode`]).
+    last_was_idr: bool,
     _thread: JoinHandle<()>,
 }
 
 impl VaapiEncoder {
     pub fn new(config: &EncoderConfig) -> Result<Self, CodecError> {
         config.validate()?;
-        // Refused before any VA object exists: small streams can fault the GPU
-        // and abort the process (see VAAPI_MIN_ENCODE_RESOLUTION).
-        let r = config.resolution;
-        let min = VAAPI_MIN_ENCODE_RESOLUTION;
-        if r.width < min.width || r.height < min.height {
-            return Err(CodecError::Unavailable(
-                "VA-API encoder for streams below 320x192",
-            ));
-        }
-        // cros-codecs sizes frame_num from the IDR period and needs at least 16
-        // (log2_max_frame_num_minus4 >= 0); shorter periods panic inside it.
-        if config.keyframe_interval_frames() < MIN_KEYFRAME_INTERVAL_FRAMES {
-            return Err(CodecError::Unavailable(
-                "VA-API encoder for keyframe intervals under 16 frames",
-            ));
-        }
+        encoder_accepts(config).map_err(CodecError::Unavailable)?;
         let cfg = config.clone();
-        let (jobs, replies, thread) =
-            spawn_worker("v6cast-vaapi-enc", move |ready, jobs, replies| {
-                encoder_worker(cfg, ready, jobs, replies)
-            })?;
-        Ok(Self {
+        let worker = spawn_worker("v6cast-vaapi-enc", move |ready, jobs, replies| {
+            encoder_worker(cfg, ready, jobs, replies)
+        })?;
+        Ok(Self::with_worker(config, worker))
+    }
+
+    /// The handle around a worker. Tests give it a fake worker, so the
+    /// keyframe logic runs without a GPU.
+    fn with_worker(
+        config: &EncoderConfig,
+        (jobs, replies, thread): Worker<EncodeJob, EncodeReply>,
+    ) -> Self {
+        Self {
             config: config.clone(),
             jobs,
             replies,
             force_keyframe: true,
+            last_was_idr: false,
             _thread: thread,
-        })
+        }
     }
 
     /// One round trip to the worker; keyframe requests are handled by the caller.
@@ -452,9 +466,17 @@ impl VideoEncoder for VaapiEncoder {
                 got: frame.resolution(),
             });
         }
-        let keyframe = std::mem::take(&mut self.force_keyframe);
+        let requested = std::mem::take(&mut self.force_keyframe);
+        // Two IDR access units in a row must carry different idr_pic_id values
+        // (H.264 7.4.3), but Mesa writes the slice header itself and puts 0 in
+        // every IDR. So a request right after an IDR waits one frame: the
+        // next frame is a P frame and the IDR comes after it.
+        let keyframe = requested && !self.last_was_idr;
         let result = self.run_encode(frame, timestamp_us, keyframe);
-        self.force_keyframe = keyframe_still_pending(keyframe, &result);
+        self.force_keyframe = keyframe_still_pending(requested, &result);
+        if let Ok(Some(out)) = &result {
+            self.last_was_idr = out.keyframe;
+        }
         result
     }
 
@@ -744,12 +766,38 @@ fn read_nv12(
     Ok(out)
 }
 
+/// Checks every SPS of an access unit against the VA-API minimum size.
+fn admit_to_decoder(access_unit: &[u8]) -> Result<(), CodecError> {
+    let min = VAAPI_MIN_ENCODE_RESOLUTION;
+    for sps in sps_payloads(access_unit) {
+        match sps_resolution(sps) {
+            Some(r) if r.width >= min.width && r.height >= min.height => {}
+            Some(_) => {
+                return Err(CodecError::Unavailable(
+                    "VA-API decoder for streams below 320x192",
+                ))
+            }
+            None => {
+                return Err(CodecError::Unavailable(
+                    "VA-API decoder for a stream whose SPS cannot be read",
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
 impl VideoDecoder for VaapiDecoder {
     fn backend(&self) -> Backend {
         Backend::Vaapi
     }
 
+    /// Refuses, before the worker sees it, an access unit whose SPS is below
+    /// [`VAAPI_MIN_ENCODE_RESOLUTION`] or cannot be read. Access units without
+    /// SPS follow the last SPS that was accepted. [`crate::open_decoder`]
+    /// sends such streams to openh264 and never gets here with them.
     fn decode(&mut self, access_unit: &[u8]) -> Result<Option<YuvFrame>, CodecError> {
+        admit_to_decoder(access_unit)?;
         self.jobs
             .send(access_unit.to_vec())
             .map_err(|_| worker_gone())?;
@@ -762,6 +810,161 @@ mod tests {
     use super::*;
     use crate::codec::software::{SoftwareDecoder, SoftwareEncoder};
     use crate::scale::{fit_preset, Alignment, FrameRate, Preset, VideoProfile};
+
+    /// What the fake encoder worker does with one encode job.
+    #[derive(Clone, Copy)]
+    enum Fake {
+        /// Output a frame, an IDR exactly when the job asks for one (what the
+        /// patched cros-codecs does).
+        Echo,
+        /// Fail, as a driver error would.
+        Fail,
+        /// No output for the frame.
+        Nothing,
+    }
+
+    /// A VA-API encoder handle on a fake worker: no VA object, no GPU. The
+    /// script is replayed for successive encode jobs, then `Echo` forever.
+    fn fake_encoder(script: Vec<Fake>) -> VaapiEncoder {
+        let r = Resolution::new(640, 368);
+        let config = EncoderConfig::new(r, VideoProfile::new(Preset::P720, FrameRate::Fps60));
+        let worker = spawn_worker("fake-vaapi-enc", move |ready, jobs, replies| {
+            let _ = ready.send(Ok(()));
+            let mut script = script.into_iter();
+            for job in jobs {
+                let reply = match job {
+                    EncodeJob::Encode {
+                        timestamp_us,
+                        keyframe,
+                        ..
+                    } => EncodeReply::Encoded(match script.next().unwrap_or(Fake::Echo) {
+                        Fake::Fail => Err(err("fake driver error")),
+                        Fake::Nothing => Ok(None),
+                        Fake::Echo => Ok(Some(EncodedFrame {
+                            data: vec![0, 0, 0, 1, if keyframe { 0x65 } else { 0x41 }],
+                            keyframe,
+                            timestamp_us,
+                        })),
+                    }),
+                    EncodeJob::Tune(_) => EncodeReply::Tuned(Ok(())),
+                };
+                if replies.send(reply).is_err() {
+                    break;
+                }
+            }
+        })
+        .unwrap();
+        VaapiEncoder::with_worker(&config, worker)
+    }
+
+    /// Encodes `frames` frames, calling `request_keyframe` before the frames
+    /// in `requests`; returns which frames came out as IDRs (failed encodes
+    /// count as frames without output).
+    fn idr_frames(enc: &mut VaapiEncoder, frames: u32, requests: &[u32]) -> Vec<u32> {
+        let frame = YuvFrame::black(enc.config().resolution).unwrap();
+        (0..frames)
+            .filter(|t| {
+                if requests.contains(t) {
+                    enc.request_keyframe();
+                }
+                matches!(enc.encode(&frame, u64::from(*t)), Ok(Some(out)) if out.keyframe)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_keyframe_request_right_after_an_idr_waits_one_frame() {
+        // Same requests as QA's consecutive_idrs_are_distinct_pictures: the
+        // request at 5 follows the IDR at 4 and is served at 6 (asked again
+        // there anyway); never two IDRs in a row.
+        let mut enc = fake_encoder(vec![]);
+        let idrs = idr_frames(&mut enc, 12, &[4, 5, 6, 9]);
+        assert_eq!(idrs, vec![0, 4, 6, 9]);
+        // A request on the frame after the first IDR waits as well.
+        let mut enc = fake_encoder(vec![]);
+        assert_eq!(idr_frames(&mut enc, 4, &[1]), vec![0, 2]);
+        // Requests on every frame: an IDR every other frame.
+        let mut enc = fake_encoder(vec![]);
+        assert_eq!(
+            idr_frames(&mut enc, 7, &[0, 1, 2, 3, 4, 5, 6]),
+            vec![0, 2, 4, 6]
+        );
+        // S9 still holds: a failed encode neither serves the request nor counts
+        // as an IDR, so the IDR comes on the next frame that encodes.
+        let mut enc = fake_encoder(vec![Fake::Echo, Fake::Echo, Fake::Fail]);
+        assert_eq!(idr_frames(&mut enc, 5, &[2]), vec![0, 3]);
+        // And right after an IDR, a failed frame does not lift the wait.
+        let mut enc = fake_encoder(vec![Fake::Echo, Fake::Fail]);
+        assert_eq!(idr_frames(&mut enc, 4, &[1]), vec![0, 3]);
+    }
+
+    #[test]
+    fn the_vaapi_decoder_refuses_small_or_unreadable_sps() {
+        // Pure check, no device: openh264 streams of each kind.
+        let first_au = |w, h| {
+            let config = EncoderConfig::new(
+                Resolution::new(w, h),
+                VideoProfile::new(Preset::P720, FrameRate::Fps30),
+            );
+            let mut enc = SoftwareEncoder::new(&config).unwrap();
+            let frame = YuvFrame::black(config.resolution).unwrap();
+            let idr = enc.encode(&frame, 0).unwrap().unwrap().data;
+            let p = enc.encode(&frame, 1).unwrap().unwrap().data;
+            (idr, p)
+        };
+        for (w, h) in [(320, 192), (640, 368), (1920, 1080)] {
+            let (idr, p) = first_au(w, h);
+            assert!(admit_to_decoder(&idr).is_ok(), "{w}x{h}");
+            assert!(admit_to_decoder(&p).is_ok(), "{w}x{h} P frame, no SPS");
+        }
+        for (w, h) in [(200, 100), (318, 192), (320, 190), (16, 16)] {
+            let (idr, _) = first_au(w, h);
+            assert!(
+                matches!(admit_to_decoder(&idr), Err(CodecError::Unavailable(_))),
+                "{w}x{h}"
+            );
+        }
+        let truncated = [0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x1e];
+        assert!(admit_to_decoder(&truncated).is_err());
+    }
+
+    #[test]
+    fn the_encoder_refuses_small_streams_and_short_intervals_up_front() {
+        // Pure check, no device.
+        let config = |w, h, ms| {
+            let mut c = EncoderConfig::new(
+                Resolution::new(w, h),
+                VideoProfile::new(Preset::P720, FrameRate::Fps30),
+            );
+            c.keyframe_interval = std::time::Duration::from_millis(ms);
+            c
+        };
+        assert_eq!(encoder_accepts(&config(320, 192, 2000)), Ok(()));
+        assert_eq!(encoder_accepts(&config(2560, 1440, 600)), Ok(())); // 18 frames
+        for (w, h) in [(200, 100), (318, 192), (320, 190), (16, 16)] {
+            assert_eq!(
+                encoder_accepts(&config(w, h, 2000)),
+                Err("VA-API encoder for streams below 320x192"),
+                "{w}x{h}"
+            );
+        }
+        assert_eq!(
+            encoder_accepts(&config(1280, 720, 500)), // 15 frames
+            Err("VA-API encoder for keyframe intervals under 16 frames")
+        );
+    }
+
+    #[test]
+    fn the_keyframe_request_survives_failed_and_empty_encodes() {
+        // Fake worker, no GPU. Frames 0-2 encode, the request comes at 3,
+        // frames 3 (error), 4 (error) and 5 (no output) do not serve it, 6 does.
+        use Fake::{Echo, Fail, Nothing};
+        let mut enc = fake_encoder(vec![Echo, Echo, Echo, Fail, Fail, Nothing]);
+        assert_eq!(idr_frames(&mut enc, 9, &[3]), vec![0, 6]);
+        // A failure without a request leaves none behind.
+        let mut enc = fake_encoder(vec![Echo, Echo, Fail]);
+        assert_eq!(idr_frames(&mut enc, 6, &[]), vec![0]);
+    }
 
     fn hardware() -> bool {
         let caps = probe();
@@ -870,6 +1073,23 @@ mod tests {
                     assert_eq!(n, 4, "{r}: openh264 decoded {n}/4");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn vaapi_sps_reports_the_encoded_size() {
+        // The decoder size check reads this SPS; sizes from the known-safe set.
+        if !hardware() {
+            return;
+        }
+        for (w, h) in [(320, 192), (640, 368), (1920, 1080)] {
+            let r = Resolution::new(w, h);
+            let config = EncoderConfig::new(r, VideoProfile::new(Preset::P1080, FrameRate::Fps30));
+            let mut enc = VaapiEncoder::new(&config).unwrap();
+            let au = enc.encode(&pattern(r, 0), 0).unwrap().unwrap();
+            let sps = sps_payloads(&au.data);
+            assert_eq!(sps.len(), 1, "{r}");
+            assert_eq!(sps_resolution(sps[0]), Some(r), "{r}");
         }
     }
 

@@ -43,7 +43,9 @@ pub(crate) struct LowDelayH264Delegate {
     /// Encoder config
     config: EncoderConfig,
     /// v6cast patch: `idr_pic_id` of the next IDR. Two IDRs in a row must use
-    /// different values (H.264 7.4.3); upstream always sent 0.
+    /// different values (H.264 7.4.3); upstream always sent 0. Mesa radeonsi
+    /// ignores it and writes 0 in every IDR, so v6cast's `VaapiEncoder` never
+    /// emits two IDRs in a row; this only helps drivers that use the value.
     next_idr_pic_id: u16,
 }
 

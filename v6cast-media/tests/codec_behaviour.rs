@@ -104,7 +104,13 @@ fn idr_on_demand(enc: Which, dec: Which) {
         .filter(|(_, k)| **k)
         .map(|(i, _)| i)
         .collect();
-    assert_eq!(idr, vec![0, 4, 8, 9], "IDR exactly where it was asked for");
+    let expected = match enc {
+        Which::Software => vec![0, 4, 8, 9],
+        // VA-API never emits two IDRs in a row (see
+        // consecutive_idrs_are_distinct_pictures): the request at 9 waits a frame.
+        Which::Vaapi => vec![0, 4, 8, 10],
+    };
+    assert_eq!(idr, expected, "IDR where it was asked for");
 }
 
 fn a_late_joiner_waits_for_an_idr_and_then_decodes(enc: Which, dec: Which) {
@@ -281,11 +287,16 @@ fn the_requested_idr_survives_a_refused_frame(enc: Which, dec: Which) {
     let out = r(640, 368);
     let mut e = open(enc, &config(out, Preset::P720, FrameRate::Fps60));
     let mut d = decoder_for(dec);
-    let au = encode(e.as_mut(), out, 0);
-    decode_good(&mut d, &au, &frame(out, 0), "frame 0");
+    // Two frames first, so the requested IDR does not directly follow the
+    // first one (VA-API would hold it back a frame, see
+    // consecutive_idrs_are_distinct_pictures).
+    for t in 0..2 {
+        let au = encode(e.as_mut(), out, t);
+        decode_good(&mut d, &au, &frame(out, t), &format!("frame {t}"));
+    }
     e.request_keyframe();
-    assert!(e.encode(&YuvFrame::black(r(320, 184)).unwrap(), 1).is_err());
-    let au = encode(e.as_mut(), out, 1);
+    assert!(e.encode(&YuvFrame::black(r(320, 184)).unwrap(), 2).is_err());
+    let au = encode(e.as_mut(), out, 2);
     assert!(au.keyframe, "the IDR that was asked for is still due");
 }
 
@@ -361,6 +372,10 @@ fn a_scene_cut_does_not_cause_an_unrequested_idr(enc: Which, dec: Which) {
 /// (H.264 7.4.3); a decoder may otherwise take the second for a repeat of the
 /// first. Every forced IDR also starts a sequence: SPS and PPS in front, frame
 /// number 0.
+///
+/// openh264 alternates `idr_pic_id` and serves every request at once. Mesa
+/// writes 0 in every VA-API IDR, so the VA-API encoder never emits two IDRs in
+/// a row instead: a request right after an IDR is served one frame later.
 fn consecutive_idrs_are_distinct_pictures(enc: Which, dec: Which) {
     let out = r(640, 368);
     let mut e = open(enc, &config(out, Preset::P720, FrameRate::Fps60));
@@ -380,17 +395,21 @@ fn consecutive_idrs_are_distinct_pictures(enc: Which, dec: Which) {
         decode_good(&mut d, &au, &frame(out, t), &format!("frame {t}"));
     }
     let at: Vec<u32> = ids.iter().map(|(t, _)| *t).collect();
-    assert_eq!(
-        at,
-        vec![0, 4, 5, 6, 9],
-        "IDR exactly where it was asked for"
-    );
+    let expected = match enc {
+        // Exactly where asked.
+        Which::Software => vec![0, 4, 5, 6, 9],
+        // The request at 5 follows the IDR at 4, so it waits for frame 6.
+        Which::Vaapi => vec![0, 4, 6, 9],
+    };
+    assert_eq!(at, expected, "IDR where it was asked for");
     for pair in ids.windows(2) {
-        assert_ne!(
-            pair[0].1, pair[1].1,
-            "the IDRs at frames {} and {} have the same idr_pic_id {}",
-            pair[0].0, pair[1].0, pair[0].1
-        );
+        if pair[1].0 == pair[0].0 + 1 {
+            assert_ne!(
+                pair[0].1, pair[1].1,
+                "the IDRs at frames {} and {} have the same idr_pic_id {}",
+                pair[0].0, pair[1].0, pair[0].1
+            );
+        }
     }
 }
 
@@ -491,11 +510,10 @@ cases!(
         a_lost_frame_heals_at_the_next_idr,
         a_scene_cut_does_not_cause_an_unrequested_idr,
         a_requested_idr_moves_the_next_periodic_one,
+        consecutive_idrs_are_distinct_pictures,
     ],
-    vaapi_encoder_bug: [consecutive_idrs_are_distinct_pictures],
-    vaapi_reason: "known issue: every VA-API IDR carries idr_pic_id 0 (seen with Mesa on an RX 9060 XT), \
-although the vendor patch passes alternating values in the slice parameter, so two IDRs in a row \
-break H.264 7.4.3 on the wire; cros-codecs and openh264 still decode them. Run with --ignored to see it.",
+    vaapi_encoder_bug: [],
+    vaapi_reason: "no known VA-API encoder bug",
     software_encoder_bug: [],
     software_reason: "no known openh264 bug",
 );
@@ -560,6 +578,15 @@ fn sides_under_16_pixels_are_an_error_not_a_panic() {
 /// VA-API encoder: automatic selection picks openh264, and asking for hardware
 /// only is refused before any VA object is created. This test is safe by
 /// construction: it never opens a VA-API encoder below the minimum.
+///
+/// It is the alarm for that size guard: if the guard in `VaapiEncoder::new` or
+/// `BackendCaps::can_encode` is removed or loosened, this test fails. It fails
+/// at the first assertion, before any frame is encoded, but by then a VA-API
+/// encoder has already been opened at 200x100 on the GPU. So do not run it to
+/// try out a change to the guard; check it first with the unit tests that
+/// need no GPU: `hardware_size_limits_route_small_streams_to_software` (codec)
+/// and `the_encoder_refuses_small_streams_and_short_intervals_up_front`
+/// (vaapi).
 #[cfg(all(target_os = "linux", feature = "vaapi"))]
 #[test]
 fn a_small_window_does_not_fault_the_gpu() {

@@ -44,7 +44,11 @@ cros-libva 0.0.12, so there is no newer release to use instead.
   only made the first frame of each period an IDR and sent a plain I frame (no
   parameter sets) for forced keyframes, which late joiners cannot start from.
 - `src/encoder/stateless/h264/predictor.rs`: IDRs alternate `idr_pic_id`
-  between 0 and 1, so two IDRs in a row are distinct pictures (H.264 7.4.3).
+  between 0 and 1 in the slice parameters. Mesa radeonsi ignores the value: it
+  writes the slice header itself and puts 0 in every IDR (measured on an RX
+  9060 XT). What keeps two IDRs in a row distinct (H.264 7.4.3) is
+  `VaapiEncoder::encode`, which never emits two IDRs in a row; the patch stays
+  for drivers that do use the value.
 - `src/lib.rs`: same lint allowance as above.
 - The `test_data` directories and the `test/` and `ci/` folders were removed
   (about 3 MB); they are only used by the crate's own tests.

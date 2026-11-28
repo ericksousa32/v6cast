@@ -90,12 +90,16 @@ fn parse_args() -> Result<Args, String> {
     Ok(args)
 }
 
+/// Writes one frame as Y4M. The capture converter writes BT.601 limited range
+/// with each chroma sample the average of a 2x2 block, which is centred
+/// chroma: `C420jpeg` (siting) with `XCOLORRANGE=LIMITED` (range; without it
+/// players read full range and the picture looks washed out).
 fn write_y4m(path: &PathBuf, frame: &YuvFrame, rate: FrameRate) -> std::io::Result<()> {
     let r = frame.resolution();
     let mut f = File::create(path)?;
     writeln!(
         f,
-        "YUV4MPEG2 W{} H{} F{}:1 Ip A1:1 C420jpeg",
+        "YUV4MPEG2 W{} H{} F{}:1 Ip A1:1 C420jpeg XCOLORRANGE=LIMITED",
         r.width,
         r.height,
         rate.fps()
@@ -119,8 +123,9 @@ fn main() -> ExitCode {
     let mut request =
         CaptureRequest::new(args.source, OutputSize::Preset(args.preset, Alignment::Two));
     request.show_cursor = args.cursor;
-    // One epoch for the session; audio capture would take the same one.
-    request.epoch = Some(v6cast_media::capture::MediaEpoch::now());
+    // No audio here, so no shared epoch: the first frame is time zero. A session
+    // with audio creates one MediaEpoch right before it starts both captures
+    // and gives it to this request and to AudioCapture::start_with_epoch.
 
     println!("Opening the screen sharing dialog ({:?})...", args.source);
     let capture = match ScreenCapture::start(request) {
