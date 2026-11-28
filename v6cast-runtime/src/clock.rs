@@ -71,3 +71,55 @@ impl Clock for ManualClock {
         *self.now.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_manual_clock_moves_only_when_advanced() {
+        let start = Instant::now();
+        let clock = ManualClock::starting_at(start);
+        assert_eq!(clock.now(), start);
+        assert_eq!(clock.now(), start, "reading does not move it");
+        clock.advance(Duration::from_millis(16));
+        clock.advance(Duration::from_micros(667));
+        assert_eq!(clock.now(), start + Duration::from_micros(16_667));
+        clock.advance(Duration::ZERO);
+        assert_eq!(clock.now() - start, Duration::from_micros(16_667));
+    }
+
+    #[test]
+    fn clones_and_shared_handles_see_the_same_time() {
+        let clock = ManualClock::new();
+        let start = clock.now();
+        let shared: SharedClock = Arc::new(clock.clone());
+        let other = clock.clone();
+        other.advance(Duration::from_secs(2));
+        assert_eq!(shared.now() - start, Duration::from_secs(2));
+        assert_eq!(clock.now(), shared.now());
+        // Usable from another thread.
+        let handle = std::thread::spawn({
+            let shared = Arc::clone(&shared);
+            move || shared.now()
+        });
+        assert_eq!(handle.join().unwrap(), clock.now());
+    }
+
+    #[test]
+    fn the_epoch_comes_from_the_clock() {
+        let clock = ManualClock::new();
+        clock.advance(Duration::from_secs(5));
+        assert_eq!(clock.epoch_now().instant(), clock.now());
+    }
+
+    #[test]
+    fn the_system_clock_is_monotonic() {
+        let clock = SystemClock;
+        let a = clock.now();
+        let b = clock.now();
+        assert!(b >= a);
+        let shared: SharedClock = Arc::new(SystemClock);
+        assert!(shared.now() >= a);
+    }
+}
