@@ -186,3 +186,181 @@ impl<F: PacedFrame> FramePacer<F> {
         u64::try_from(micros).unwrap_or(u64::MAX)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Clock, ManualClock};
+
+    fn frame(w: u32, h: u32) -> YuvFrame {
+        YuvFrame::black(Resolution::new(w, h)).unwrap()
+    }
+
+    fn pacer(rate: FrameRate) -> (FramePacer<YuvFrame>, Instant) {
+        let epoch = MediaEpoch::now();
+        (FramePacer::new(epoch, rate), epoch.instant())
+    }
+
+    /// Runs the pacer on time for `seconds`, with one frame pushed at the
+    /// start; returns (index, timestamp, repeated) of every tick.
+    fn still_screen(rate: FrameRate, seconds: u64) -> (Vec<(u64, u64, bool)>, PacerStats) {
+        let (mut p, epoch) = pacer(rate);
+        p.push(frame(64, 64));
+        let end = epoch + Duration::from_secs(seconds);
+        let mut ticks = Vec::new();
+        while p.next_tick_at() < end {
+            let now = p.next_tick_at();
+            let t = p.tick(now).expect("a tick is due");
+            assert_eq!(t.at, now);
+            ticks.push((t.index, t.timestamp_us, t.repeated));
+        }
+        (ticks, p.stats())
+    }
+
+    #[test]
+    fn a_still_screen_gets_every_tick_of_the_cadence() {
+        for (rate, fps) in [(FrameRate::Fps60, 60), (FrameRate::Fps30, 30)] {
+            let (ticks, stats) = still_screen(rate, 10);
+            assert_eq!(ticks.len() as u64, 10 * fps, "{fps} fps");
+            assert!(!ticks[0].2, "the first tick sends the frame");
+            assert!(ticks[1..].iter().all(|t| t.2), "the rest repeat it");
+            assert_eq!(stats.ticks, 10 * fps);
+            assert_eq!(stats.repeated, 10 * fps - 1);
+            assert_eq!((stats.skipped_ticks, stats.dropped_frames), (0, 0));
+            for (n, (index, ts, _)) in ticks.iter().enumerate() {
+                assert_eq!(*index, n as u64);
+                assert_eq!(*ts, n as u64 * 1_000_000 / fps, "{fps} fps tick {n}");
+            }
+            assert!(ticks.windows(2).all(|w| w[1].1 > w[0].1));
+        }
+    }
+
+    #[test]
+    fn ticks_are_exact_and_do_not_drift() {
+        let (p, epoch) = pacer(FrameRate::Fps60);
+        assert_eq!(p.tick_at(3), epoch + Duration::from_millis(50));
+        assert_eq!(p.tick_at(60 * 3600), epoch + Duration::from_secs(3600));
+        assert_eq!(p.timestamp_us(60 * 3600), 3_600_000_000);
+        assert_eq!(p.period(), Duration::from_nanos(16_666_666));
+        assert_eq!(p.next_tick_at(), epoch, "the first tick is at the epoch");
+    }
+
+    #[test]
+    fn the_newest_frame_wins_and_the_last_one_repeats() {
+        let (mut p, epoch) = pacer(FrameRate::Fps30);
+        p.push(frame(64, 64));
+        p.push(frame(64, 64));
+        p.push(frame(96, 64));
+        let t = p.tick(epoch).unwrap();
+        assert_eq!(t.frame.resolution(), Resolution::new(96, 64), "the newest");
+        assert!(!t.repeated);
+        assert_eq!(p.stats().dropped_frames, 2);
+        // Nothing new: the same frame again.
+        let next = p.next_tick_at();
+        let t = p.tick(next).unwrap();
+        assert!(t.repeated);
+        assert_eq!(t.frame.resolution(), Resolution::new(96, 64));
+        // A new frame between ticks is used, not repeated.
+        p.push(frame(96, 64));
+        let next = p.next_tick_at();
+        assert!(!p.tick(next).unwrap().repeated);
+        assert_eq!(p.stats().repeated, 1);
+    }
+
+    #[test]
+    fn nothing_is_due_before_the_next_tick() {
+        let (mut p, epoch) = pacer(FrameRate::Fps60);
+        p.push(frame(64, 64));
+        assert!(p.tick(epoch).is_some());
+        let next = p.next_tick_at();
+        assert!(p.tick(next - Duration::from_nanos(1)).is_none());
+        assert!(p.tick(epoch).is_none(), "a tick is never sent twice");
+        assert_eq!(p.tick(next).unwrap().index, 1);
+    }
+
+    #[test]
+    fn a_late_caller_skips_ticks_instead_of_bursting() {
+        let (mut p, epoch) = pacer(FrameRate::Fps60);
+        p.push(frame(64, 64));
+        assert_eq!(p.tick(epoch).unwrap().index, 0);
+        // 100 ms late: ticks 1 to 5 are gone, tick 6 is sent.
+        let t = p.tick(epoch + Duration::from_millis(100)).unwrap();
+        assert_eq!((t.index, t.skipped, t.timestamp_us), (6, 5, 100_000));
+        assert_eq!(t.at, epoch + Duration::from_millis(100));
+        assert!(
+            p.tick(epoch + Duration::from_millis(100)).is_none(),
+            "no burst"
+        );
+        assert_eq!(p.next_tick_at(), p.tick_at(7));
+        assert_eq!(p.stats().skipped_ticks, 5);
+    }
+
+    #[test]
+    fn ticks_before_the_first_frame_send_nothing() {
+        let (mut p, epoch) = pacer(FrameRate::Fps30);
+        assert!(p.tick(epoch).is_none());
+        let next = p.next_tick_at();
+        assert!(p.tick(next).is_none());
+        p.push(frame(64, 64));
+        let next = p.next_tick_at();
+        let t = p.tick(next).unwrap();
+        assert_eq!((t.index, t.repeated), (2, false));
+        assert_eq!(t.new_size, Some(Resolution::new(64, 64)));
+        assert_eq!((p.stats().idle_ticks, p.stats().ticks), (2, 1));
+    }
+
+    #[test]
+    fn a_size_change_is_flagged_once() {
+        let (mut p, _) = pacer(FrameRate::Fps60);
+        let mut sizes = Vec::new();
+        for (w, h) in [(640, 368), (640, 368), (1280, 720), (1280, 720)] {
+            p.push(frame(w, h));
+            let next = p.next_tick_at();
+            sizes.push(p.tick(next).unwrap().new_size);
+            // A repeat never flags a size change.
+            let next = p.next_tick_at();
+            assert_eq!(p.tick(next).unwrap().new_size, None);
+        }
+        let r = Resolution::new;
+        assert_eq!(
+            sizes,
+            vec![Some(r(640, 368)), None, Some(r(1280, 720)), None]
+        );
+    }
+
+    #[test]
+    fn a_pacing_thread_runs_on_the_manual_clock() {
+        // A thread sleeps on the clock until each tick, as the host will;
+        // the test moves the time one period at a time.
+        let clock = ManualClock::new();
+        let epoch = clock.epoch_now();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = {
+            let clock = clock.clone();
+            std::thread::spawn(move || {
+                let mut p = FramePacer::new(epoch, FrameRate::Fps30);
+                p.push(frame(64, 64));
+                for _ in 0..5 {
+                    clock.sleep_until(p.next_tick_at());
+                    let t = p.tick(clock.now()).expect("due after the sleep");
+                    tx.send((t.index, t.timestamp_us, t.skipped)).unwrap();
+                }
+            })
+        };
+        let wait = Duration::from_secs(5);
+        assert_eq!(
+            rx.recv_timeout(wait).unwrap(),
+            (0, 0, 0),
+            "tick 0 is at the epoch"
+        );
+        for n in 1..5u64 {
+            assert!(
+                rx.recv_timeout(Duration::from_millis(20)).is_err(),
+                "not before time"
+            );
+            clock.advance(Duration::from_nanos(33_333_334));
+            assert_eq!(rx.recv_timeout(wait).unwrap(), (n, n * 1_000_000 / 30, 0));
+        }
+        worker.join().unwrap();
+    }
+}
