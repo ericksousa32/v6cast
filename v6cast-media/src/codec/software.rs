@@ -94,12 +94,31 @@ impl SoftwareEncoder {
         })
     }
 
-    /// One encode call; keyframe requests are handled by the caller.
+    /// Runs one encode `step` with the keyframe request: the step gets
+    /// whether to force an IDR, and the request stays pending unless an IDR
+    /// comes out. Tests pass a failing step here.
+    fn encode_with(
+        &mut self,
+        frame: &YuvFrame,
+        timestamp_us: u64,
+        step: impl FnOnce(&mut Self, &YuvFrame, u64, bool) -> Result<Option<EncodedFrame>, CodecError>,
+    ) -> Result<Option<EncodedFrame>, CodecError> {
+        let requested = std::mem::take(&mut self.force_idr);
+        let result = step(self, frame, timestamp_us, requested);
+        self.force_idr = keyframe_still_pending(requested, &result);
+        result
+    }
+
+    /// One openh264 encode call, an IDR when `force_idr` is set.
     fn encode_frame(
         &mut self,
         frame: &YuvFrame,
         timestamp_us: u64,
+        force_idr: bool,
     ) -> Result<Option<EncodedFrame>, CodecError> {
+        if force_idr {
+            self.encoder.force_intra_frame();
+        }
         let r = frame.resolution();
         let (w, h) = (r.width as usize, r.height as usize);
         let source = YUVSlices::new((frame.y(), frame.u(), frame.v()), (w, h), (w, w / 2, w / 2));
@@ -137,13 +156,7 @@ impl VideoEncoder for SoftwareEncoder {
                 got: frame.resolution(),
             });
         }
-        let requested = std::mem::take(&mut self.force_idr);
-        if requested {
-            self.encoder.force_intra_frame();
-        }
-        let result = self.encode_frame(frame, timestamp_us);
-        self.force_idr = keyframe_still_pending(requested, &result);
-        result
+        self.encode_with(frame, timestamp_us, Self::encode_frame)
     }
 
     fn request_keyframe(&mut self) {
