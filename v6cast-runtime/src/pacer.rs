@@ -310,6 +310,68 @@ mod tests {
     }
 
     #[test]
+    fn a_late_poll_before_the_first_frame_counts_every_missed_tick_as_idle() {
+        let (mut p, epoch) = pacer(FrameRate::Fps60);
+        assert!(p.tick(epoch + Duration::from_secs(1)).is_none());
+        // Ticks 0 to 60 were all due and had nothing to send: idle, not skipped.
+        assert_eq!((p.stats().idle_ticks, p.stats().skipped_ticks), (61, 0));
+        p.push(frame(64, 64));
+        let next = p.next_tick_at();
+        assert_eq!(p.tick(next).unwrap().index, 61);
+    }
+
+    /// A frame with a size and nothing else, so long runs stay cheap.
+    struct Sized(Resolution);
+
+    impl PacedFrame for Sized {
+        fn resolution(&self) -> Resolution {
+            self.0
+        }
+    }
+
+    #[test]
+    fn every_tick_is_sent_skipped_or_idle_exactly_once() {
+        // From QA's S1 review: a caller late by random amounts, frames
+        // arriving at random. Indices only grow, every tick is due when sent,
+        // and sent + skipped + idle ticks cover every index up to the last.
+        for rate in [FrameRate::Fps30, FrameRate::Fps60] {
+            let epoch = MediaEpoch::now();
+            let mut p = FramePacer::new(epoch, rate);
+            let mut seed = 0x9e37_79b9_7f4a_7c15_u64 ^ u64::from(rate.fps());
+            let mut below = |n: u64| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed % n
+            };
+            let mut now = epoch.instant();
+            let (mut last_index, mut last_ts) = (None::<u64>, 0);
+            for _ in 0..20_000 {
+                if below(3) == 0 {
+                    p.push(Sized(Resolution::new(64, 64)));
+                }
+                now += match below(10) {
+                    0 => Duration::from_millis(below(400)),
+                    1..=3 => Duration::from_micros(below(5_000)),
+                    _ => p.next_tick_at().saturating_duration_since(now),
+                };
+                if let Some(t) = p.tick(now) {
+                    assert!(t.at <= now, "a tick that is not due");
+                    if let Some(last) = last_index {
+                        assert!(t.index > last, "a tick went back or repeated");
+                        assert!(t.timestamp_us > last_ts);
+                    }
+                    last_index = Some(t.index);
+                    last_ts = t.timestamp_us;
+                }
+            }
+            let s = p.stats();
+            let last = last_index.expect("some tick was sent");
+            assert_eq!(s.ticks + s.skipped_ticks + s.idle_ticks, last + 1, "{s:?}");
+        }
+    }
+
+    #[test]
     fn a_size_change_is_flagged_once() {
         let (mut p, _) = pacer(FrameRate::Fps60);
         let mut sizes = Vec::new();
