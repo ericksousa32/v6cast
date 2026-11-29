@@ -23,8 +23,13 @@
 //! tested with a [`ManualClock`] and without a GPU or a real network.
 //!
 //! Built so far: [`config`] (host and viewer settings), [`error`],
-//! [`clock`], and the host's [`pacer`] and [`keyframe`] scheduler. The
-//! pipeline above arrives slice by slice (Etapa 3 plan).
+//! [`clock`], and the host's video side up to the encoder: a [`source`]
+//! (portal capture or a synthetic script), the [`pacer`], the [`keyframe`]
+//! scheduler, the [`host_video`] pipeline that ties them to an encoder with
+//! size, preset and frame-rate changes, and the [`host_thread`] that runs it
+//! on the clock. The network side and the viewer arrive slice by slice
+//! (Etapa 3 plan); `examples/host_pipeline.rs` runs the host side on a real
+//! capture.
 
 #![forbid(unsafe_code)]
 
