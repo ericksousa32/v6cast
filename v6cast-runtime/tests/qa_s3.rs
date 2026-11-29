@@ -2239,17 +2239,21 @@ fn a_viewer_whose_task_panicked_is_removed() {
     let rt = runtime();
     let addr = host.local_addr();
     let _good = rt.block_on(Viewer::connect(addr, TOKEN, "good")).unwrap();
-    let boom = rt.block_on(Viewer::connect(addr, TOKEN, "boom")).unwrap();
+    // The host closes the connection as soon as the task panics, which can
+    // be before `connect` has returned: then it fails with ClosedByPeer.
+    let boom = rt.block_on(Viewer::connect(addr, TOKEN, "boom"));
     wait_until(
         Duration::from_secs(3),
         "the panicked viewer to be removed",
         || viewer_names(&host) == vec!["good".to_string()],
     );
     // The close reaches the viewer a moment after the host lists it gone.
-    assert!(
-        closed_within(&rt, &boom, Duration::from_secs(1)),
-        "its connection is still open"
-    );
+    if let Ok(boom) = &boom {
+        assert!(
+            closed_within(&rt, boom, Duration::from_secs(1)),
+            "its connection is still open"
+        );
+    }
     // Only "boom" can leave as Failed.
     wait_until(STEP, "its ViewerLeft event", || {
         host.events().try_iter().any(|e| {
