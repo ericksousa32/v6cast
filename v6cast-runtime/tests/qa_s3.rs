@@ -556,12 +556,18 @@ fn flip_until(host: &HostSession, every_ms: u64, limit: Duration, mut done: impl
     }
 }
 
+/// Configs read this close before the stuck viewer's close was seen belong
+/// to the next stream: the host announces it right after the kick, and the
+/// fine viewer can read it before the test's task sees the close (seen up
+/// to a few hundred microseconds).
+const NEXT_STREAM_MARGIN: Duration = Duration::from_millis(20);
+
 /// Time from the last StreamConfig the fine viewer got before `closed` to
 /// `closed`: how long the host waited on the stuck viewer.
 fn wait_before(items: &[(Instant, Got)], closed: Instant) -> Duration {
     let last_cfg = items
         .iter()
-        .filter(|(t, g)| matches!(g, Got::Config(_)) && *t <= closed)
+        .filter(|(t, g)| matches!(g, Got::Config(_)) && *t + NEXT_STREAM_MARGIN <= closed)
         .map(|(t, _)| *t)
         .max()
         .expect("a config before the close");
