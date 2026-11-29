@@ -110,6 +110,33 @@ impl<F: PacedFrame> FramePacer<F> {
         }
     }
 
+    /// Ticks at `rate` on the epoch's timeline, starting with the first tick
+    /// at or after `from`. Ticks before `from` are neither sent nor counted
+    /// as skipped or idle: use it when the pacer starts after the epoch (the
+    /// portal dialog runs after the epoch is taken) or replaces one at
+    /// another rate. To keep the timestamps increasing across a rate change,
+    /// pass a `from` later than the old pacer's last tick.
+    pub fn resume(epoch: MediaEpoch, rate: FrameRate, from: Instant) -> Self {
+        let mut pacer = Self::new(epoch, rate);
+        let elapsed = from.saturating_duration_since(pacer.epoch).as_nanos();
+        let fps = u128::from(pacer.fps);
+        // First index whose time is at or after `from`: ceil(elapsed * fps).
+        let first = (elapsed * fps).div_ceil(1_000_000_000);
+        pacer.next = u64::try_from(first).unwrap_or(u64::MAX);
+        pacer
+    }
+
+    /// The newest frame it holds (one waiting for a tick, else the last one
+    /// sent), to hand to a pacer that replaces this one.
+    pub fn into_frame(self) -> Option<F> {
+        self.fresh.or(self.last)
+    }
+
+    /// When the last tick that produced a frame was due.
+    pub fn last_tick_at(&self) -> Option<Instant> {
+        (self.stats.ticks > 0).then(|| self.tick_at(self.next.saturating_sub(1)))
+    }
+
     /// Hands over a captured frame. A frame that is still waiting for a
     /// tick is replaced and counted as dropped.
     pub fn push(&mut self, frame: F) {
