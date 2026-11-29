@@ -45,7 +45,7 @@ pub mod source;
 pub use clock::{Clock, ManualClock, SharedClock, SystemClock};
 pub use config::{HostConfig, ViewerConfig};
 pub use error::{ConfigError, Result, RuntimeError};
-pub use host_thread::{HostVideoThread, VideoCommand};
+pub use host_thread::{HostVideoThread, ThreadError, VideoCommand};
 pub use host_video::{
     AutoEncoders, EncodedVideo, EncoderFactory, HostVideo, HostVideoStats, VideoEvent,
 };

@@ -19,9 +19,17 @@
 //!   the thread. On a manual clock the thread only sees the stop at its next
 //!   tick, so a test advances the time until [`HostVideoThread::is_finished`]
 //!   before stopping or dropping it.
+//! * Stopping never waits forever: on the system clock the thread ends
+//!   within one frame period, and after [`STOP_TIMEOUT`] (a clock that never
+//!   reaches the next tick, an encoder stuck in a driver) it is left to end
+//!   on its own and [`ThreadError::DidNotStop`] is returned, so a stuck
+//!   pipeline cannot hang the program that shuts it down.
 
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use thiserror::Error;
 
 use v6cast_media::capture::CaptureError;
 use v6cast_media::{FrameRate, Preset};
@@ -43,8 +51,22 @@ pub enum VideoCommand {
     Stop,
 }
 
+/// Longest wait for the pipeline thread to stop.
+pub const STOP_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Why the pipeline thread did not end cleanly.
+#[derive(Debug, Error)]
+pub enum ThreadError {
+    #[error("the capture ended: {0}")]
+    Capture(#[from] CaptureError),
+    #[error("the host video thread panicked")]
+    Panicked,
+    #[error("the host video thread did not stop within {0:?}; it was left to end on its own")]
+    DidNotStop(Duration),
+}
+
 /// How the pipeline thread ended.
-pub type ThreadResult = Result<HostVideoStats, CaptureError>;
+pub type ThreadResult = Result<HostVideoStats, ThreadError>;
 
 /// A running host video pipeline. See the module docs.
 pub struct HostVideoThread {
@@ -90,36 +112,43 @@ impl HostVideoThread {
         self.thread.as_ref().is_none_or(|t| t.is_finished())
     }
 
-    /// Stops the thread, waits for it and returns how it ended.
-    pub fn stop(mut self) -> ThreadResult {
-        self.finish()
+    /// Stops the thread, waits for it (up to [`STOP_TIMEOUT`]) and returns
+    /// how it ended.
+    pub fn stop(self) -> ThreadResult {
+        self.stop_within(STOP_TIMEOUT)
     }
 
-    fn finish(&mut self) -> ThreadResult {
+    /// Like [`HostVideoThread::stop`], waiting at most `timeout`.
+    pub fn stop_within(mut self, timeout: Duration) -> ThreadResult {
+        self.finish(timeout)
+    }
+
+    fn finish(&mut self, timeout: Duration) -> ThreadResult {
         let _ = self.commands.send(VideoCommand::Stop);
-        // Unblock a thread waiting to send an event.
-        while self.events.try_recv().is_ok() {}
         let Some(thread) = self.thread.take() else {
             return Ok(HostVideoStats::default());
         };
-        loop {
-            if thread.is_finished() {
-                break;
+        let give_up = Instant::now() + timeout;
+        while !thread.is_finished() {
+            if Instant::now() >= give_up {
+                tracing::warn!("the host video thread did not stop within {timeout:?}");
+                return Err(ThreadError::DidNotStop(timeout));
             }
-            // Keep the channel drained while it reaches its next tick.
+            // Keep the channel drained so a thread waiting to send can go on.
             while self.events.try_recv().is_ok() {}
-            std::thread::yield_now();
+            std::thread::sleep(Duration::from_millis(1));
         }
-        thread
-            .join()
-            .unwrap_or_else(|_| Err(CaptureError::PipeWire("host video thread panicked".into())))
+        match thread.join() {
+            Ok(result) => result,
+            Err(_) => Err(ThreadError::Panicked),
+        }
     }
 }
 
 impl Drop for HostVideoThread {
     fn drop(&mut self) {
         if self.thread.is_some() {
-            let _ = self.finish();
+            let _ = self.finish(STOP_TIMEOUT);
         }
     }
 }
@@ -145,7 +174,9 @@ fn run(
             }
         }
         clock.sleep_until(video.next_tick_at());
-        video.poll_source(source.as_mut())?;
+        video
+            .poll_source(source.as_mut())
+            .map_err(ThreadError::Capture)?;
         for event in video.tick(clock.now()) {
             if events.send(event).is_err() {
                 return Ok(video.stats());
@@ -300,7 +331,10 @@ mod tests {
             assert!(Instant::now() < give_up);
             std::thread::yield_now();
         }
-        assert!(matches!(thread.stop(), Err(CaptureError::Closed)));
+        assert!(matches!(
+            thread.stop(),
+            Err(ThreadError::Capture(CaptureError::Closed))
+        ));
     }
 
     #[test]
