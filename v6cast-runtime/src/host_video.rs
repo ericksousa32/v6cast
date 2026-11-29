@@ -132,6 +132,10 @@ pub struct HostVideo {
     preset: Preset,
     frame_rate: FrameRate,
     pacer: FramePacer<CapturedFrame>,
+    /// When the last tick ran, on any pacer: a rate change starts after it.
+    /// The current pacer alone does not know it when two changes come at
+    /// one instant (the second finds a pacer that has not ticked yet).
+    last_tick: Option<Instant>,
     /// Counters of the pacers replaced by rate changes.
     earlier_pacers: PacerStats,
     scheduler: KeyframeScheduler,
@@ -157,6 +161,7 @@ impl HostVideo {
             preset: config.preset,
             frame_rate: config.frame_rate,
             pacer: FramePacer::resume(epoch, config.frame_rate, now),
+            last_tick: None,
             earlier_pacers: PacerStats::default(),
             scheduler: KeyframeScheduler::from_config(config),
             factory,
@@ -209,9 +214,9 @@ impl HostVideo {
             self.preset = preset;
         }
         if rate != self.frame_rate {
-            // Start after the old pacer's last tick, so timestamps keep
-            // increasing, and hand it the frame to send.
-            let after = self.pacer.last_tick_at().map_or(now, |last| {
+            // Start after the last tick of any pacer, so timestamps keep
+            // increasing, and hand the new pacer the frame to send.
+            let after = self.last_tick.map_or(now, |last| {
                 now.max(last + std::time::Duration::from_nanos(1))
             });
             let new = FramePacer::resume(self.epoch, rate, after);
@@ -241,6 +246,7 @@ impl HostVideo {
         let Some(tick) = self.pacer.tick(now) else {
             return events;
         };
+        self.last_tick = Some(tick.at);
         let size = tick.frame.frame.resolution();
         let wanted = Profile {
             size,
