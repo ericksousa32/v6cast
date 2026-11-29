@@ -123,8 +123,8 @@ struct OpenEncoder {
 }
 
 /// Most frames taken from a source in one poll, so a source that never runs
-/// dry cannot hold the pipeline.
-const MAX_POLLS: usize = 64;
+/// dry cannot hold the pipeline: twice the capture queue, which holds 4.
+const MAX_POLLS: usize = 8;
 
 /// The host's video pipeline. See the module docs.
 pub struct HostVideo {
