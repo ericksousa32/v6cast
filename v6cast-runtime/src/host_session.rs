@@ -16,8 +16,11 @@
 //!   [`FanOut`], which holds its video until the next IDR; the host asks the
 //!   encoder for one at once. The IDR comes within one tick when the
 //!   keyframe spacing (D8, 500 ms) has passed since the last one, otherwise
-//!   when it passes. A wrong token never gets this far: `v6cast-net` closes
-//!   the connection during the handshake.
+//!   when it passes: a new viewer has its IDR within 500 ms plus one tick
+//!   of joining (the S3 acceptance). The spacing is not cut short for a
+//!   join: it is what keeps two IDRs from coming in a row, which VA-API
+//!   encoders do not take. A wrong token never gets this far: `v6cast-net`
+//!   closes the connection during the handshake.
 //! * **Stream changes.** When the pipeline starts a new stream (a new
 //!   capture size, or a preset or rate change by [`HostSession::set_profile`]),
 //!   every viewer is sent the new `StreamConfig` before the
