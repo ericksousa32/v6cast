@@ -37,6 +37,7 @@ pub mod broadcast;
 pub mod clock;
 pub mod config;
 pub mod error;
+pub mod host_session;
 pub mod host_thread;
 pub mod host_video;
 pub mod keyframe;
@@ -48,6 +49,10 @@ pub use broadcast::{BroadcastStats, SentFrame, VideoBroadcaster};
 pub use clock::{Clock, ManualClock, SharedClock, SystemClock};
 pub use config::{HostConfig, ViewerConfig};
 pub use error::{ConfigError, Result, RuntimeError};
+pub use host_session::{
+    HostEvent, HostSession, LeaveReason, SessionError, SessionReport, SessionSettings,
+    SessionStats, SinkWrapper, ViewerId, ViewerInfo,
+};
 pub use host_thread::{HostVideoThread, ThreadError, VideoCommand};
 pub use host_video::{
     AutoEncoders, EncodedVideo, EncoderFactory, HostVideo, HostVideoStats, VideoEvent,

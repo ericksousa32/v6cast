@@ -2210,6 +2210,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "thiserror 2.0.21",
+ "tokio",
  "tracing",
  "v6cast-media",
  "v6cast-net",

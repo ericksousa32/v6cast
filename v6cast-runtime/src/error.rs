@@ -45,6 +45,9 @@ pub enum RuntimeError {
     Codec(#[from] CodecError),
     #[error("capture: {0}")]
     Capture(#[from] CaptureError),
+    /// A thread or the async runtime could not start.
+    #[error("I/O: {0}")]
+    Io(#[from] std::io::Error),
 }
 
 /// Result of the runtime.

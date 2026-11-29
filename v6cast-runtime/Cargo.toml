@@ -14,6 +14,7 @@ v6cast-media = { path = "../v6cast-media" }
 bytes = "1.12.2"
 thiserror = "2.0.21"
 tracing = "0.1.44"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 
 [features]
 default = []

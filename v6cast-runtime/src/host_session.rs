@@ -1,0 +1,680 @@
+//! The host's network session: viewers come and go, every one gets the same
+//! encoded stream.
+//!
+//! ```text
+//! HostVideoThread --VideoEvent--> bridge thread --> pump task --> FanOut --> viewers
+//!                                                      |
+//!            accept task --> one task per viewer <-----+-- StreamConfig (control stream)
+//! ```
+//!
+//! [`HostSession::start`] binds a [`Server`] on its own tokio runtime and runs
+//! the [`HostVideoThread`]; it is a plain blocking API, for a thread that is
+//! not inside an async context.
+//!
+//! * **Joining.** A viewer that passed the token check is first sent the
+//!   current [`StreamConfig`] on its control stream, then added to the
+//!   [`FanOut`], which holds its video until the next IDR; the host asks the
+//!   encoder for one at once. The IDR comes within one tick when the
+//!   keyframe spacing (D8, 500 ms) has passed since the last one, otherwise
+//!   when it passes. A wrong token never gets this far: `v6cast-net` closes
+//!   the connection during the handshake.
+//! * **Stream changes.** When the pipeline starts a new stream (size, preset
+//!   or rate change), every viewer is sent the new `StreamConfig` before the
+//!   stream's first frame, an IDR, is broadcast. Control messages and
+//!   datagrams travel separately, so "before" means queued first; a viewer
+//!   still has to cope with an IDR that overtakes its `StreamConfig`.
+//! * **Slow viewers** do not hold the host. Datagrams never wait: the fan-out
+//!   skips a frame for a viewer without room. A `StreamConfig` that cannot be
+//!   queued within [`SessionSettings::config_timeout`] (a viewer that stopped
+//!   reading its control stream) disconnects that viewer.
+//! * **Leaving.** A viewer that closes, times out or breaks the protocol is
+//!   removed; the others are not affected.
+//! * **Stopping.** [`HostSession::stop`] stops the video thread, closes every
+//!   connection and the server, and shuts the runtime down, within a time
+//!   limit. Dropping the session does the same.
+//!
+//! What happens is reported as [`HostEvent`]s on a bounded queue; when the
+//! reader falls behind, events are dropped and counted, the host never waits.
+
+use std::collections::HashMap;
+use std::net::{SocketAddr, SocketAddrV6};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use thiserror::Error;
+use tokio::sync::{mpsc as async_mpsc, watch};
+use tokio::task::JoinSet;
+use v6cast_media::Resolution;
+use v6cast_net::fanout::SinkError;
+use v6cast_net::{
+    DatagramSink, FanOut, NetError, PathSnapshot, Server, ServerConfig, Session, SubscriberId,
+    SubscriberStats, TransportSettings,
+};
+use v6cast_protocol::{ControlMessage, StreamConfig};
+
+use crate::broadcast::{BroadcastStats, VideoBroadcaster};
+use crate::clock::SharedClock;
+use crate::config::HostConfig;
+use crate::error::RuntimeError;
+use crate::host_thread::{HostVideoThread, ThreadError, ThreadResult, VideoCommand};
+use crate::host_video::{HostVideo, HostVideoStats, VideoEvent};
+use crate::source::VideoSource;
+
+/// Time a viewer has to take a `StreamConfig` before it is disconnected.
+pub const DEFAULT_CONFIG_TIMEOUT: Duration = Duration::from_millis(250);
+/// Events kept for a reader that falls behind.
+pub const DEFAULT_EVENT_QUEUE: usize = 64;
+/// Longest [`HostSession::stop`]: the video thread's own limit, plus time to
+/// close the connections.
+pub const SESSION_STOP_TIMEOUT: Duration = Duration::from_secs(3);
+/// Encoded frames between the video thread and the network.
+const VIDEO_QUEUE: usize = 8;
+/// How often the bridge thread looks at the stop flag while no frame comes.
+const BRIDGE_POLL: Duration = Duration::from_millis(10);
+/// Time given to the connections' close frames before the runtime stops.
+const CLOSE_GRACE: Duration = Duration::from_millis(50);
+
+/// Wraps a viewer's datagram sink. For network emulation in tests (loss, a
+/// full buffer); a real session uses the QUIC connection as it is.
+pub type SinkWrapper = Arc<dyn Fn(Arc<Session>) -> Arc<dyn DatagramSink> + Send + Sync>;
+
+/// Network settings of a host session.
+#[derive(Clone)]
+pub struct SessionSettings {
+    pub transport: TransportSettings,
+    /// See the module docs (slow viewers).
+    pub config_timeout: Duration,
+    /// Capacity of the event queue (at least 1).
+    pub event_queue: usize,
+    /// `None`: datagrams go straight to the connection.
+    pub sink: Option<SinkWrapper>,
+}
+
+impl Default for SessionSettings {
+    fn default() -> Self {
+        Self {
+            transport: TransportSettings::default(),
+            config_timeout: DEFAULT_CONFIG_TIMEOUT,
+            event_queue: DEFAULT_EVENT_QUEUE,
+            sink: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for SessionSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionSettings")
+            .field("transport", &self.transport)
+            .field("config_timeout", &self.config_timeout)
+            .field("event_queue", &self.event_queue)
+            .field("sink", &self.sink.as_ref().map(|_| "wrapped"))
+            .finish()
+    }
+}
+
+/// A connected viewer: the session id both ends share.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ViewerId(pub u64);
+
+impl std::fmt::Display for ViewerId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "viewer {}", self.0)
+    }
+}
+
+/// Why a viewer left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaveReason {
+    /// It closed the connection, or the connection was lost or timed out.
+    Disconnected,
+    /// It sent a malformed control frame.
+    Protocol,
+    /// It did not take a `StreamConfig` within the timeout.
+    SlowControl,
+    /// The host stopped.
+    HostStopped,
+}
+
+/// What happened in the session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostEvent {
+    ViewerJoined {
+        viewer: ViewerId,
+        name: String,
+        address: SocketAddr,
+    },
+    ViewerLeft {
+        viewer: ViewerId,
+        reason: LeaveReason,
+    },
+    /// A new stream starts; every viewer was sent this config.
+    StreamStarted(StreamConfig),
+    /// No encoder opens for this size; nothing is sent until it changes.
+    EncoderUnavailable { size: Resolution, message: String },
+    /// The video pipeline ended on its own (the capture closed or failed).
+    /// Viewers stay connected, without video.
+    VideoEnded { error: Option<String> },
+}
+
+/// A viewer as the host sees it.
+#[derive(Debug, Clone)]
+pub struct ViewerInfo {
+    pub id: ViewerId,
+    pub name: String,
+    pub address: SocketAddr,
+    /// When it was added to the fan-out (`None`: still joining).
+    pub joined_at: Option<Instant>,
+    /// Datagram counters of the fan-out.
+    pub sent: Option<SubscriberStats>,
+    /// QUIC path counters (RTT, congestion window, losses).
+    pub path: PathSnapshot,
+}
+
+/// Counters since the session started.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SessionStats {
+    pub viewers_joined: u64,
+    pub viewers_left: u64,
+    /// `StreamConfig`s queued, over all viewers.
+    pub configs_sent: u64,
+    /// Keyframes asked of the video thread (joins, fan-out).
+    pub keyframes_asked: u64,
+    pub encode_errors: u64,
+    /// Events dropped because the reader fell behind.
+    pub dropped_events: u64,
+    pub broadcast: BroadcastStats,
+}
+
+/// What [`HostSession::stop`] returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionReport {
+    pub stats: SessionStats,
+    pub video: HostVideoStats,
+}
+
+#[derive(Debug, Error)]
+pub enum SessionError {
+    #[error("video: {0}")]
+    Video(#[from] ThreadError),
+    #[error("the host session did not stop within {0:?}")]
+    DidNotStop(Duration),
+}
+
+/// A viewer's sink in the fan-out, possibly wrapped (see [`SinkWrapper`]).
+struct ViewerSink(Arc<dyn DatagramSink>);
+
+impl DatagramSink for ViewerSink {
+    fn send_space(&self) -> usize {
+        self.0.send_space()
+    }
+
+    fn send(&self, datagram: Bytes) -> Result<(), SinkError> {
+        self.0.send(datagram)
+    }
+
+    fn is_closed(&self) -> bool {
+        self.0.is_closed()
+    }
+}
+
+/// A viewer that receives `StreamConfig`s.
+struct Registered {
+    id: ViewerId,
+    session: Arc<Session>,
+    sub: SubscriberId,
+}
+
+struct Viewer {
+    info: ViewerInfo,
+    session: Arc<Session>,
+    sub: Option<SubscriberId>,
+    /// Set when the host disconnected it, so its task reports this reason.
+    kicked: Option<LeaveReason>,
+}
+
+struct Shared {
+    settings: SessionSettings,
+    fanout: Arc<FanOut<ViewerSink>>,
+    /// Viewers in the fan-out. Its lock orders joins against stream changes:
+    /// whoever holds it sees `stream` and the list consistently.
+    registry: tokio::sync::Mutex<Vec<Registered>>,
+    /// Changed only while holding `registry`.
+    stream: Mutex<Option<StreamConfig>>,
+    viewers: Mutex<HashMap<ViewerId, Viewer>>,
+    stats: Mutex<SessionStats>,
+    events: SyncSender<HostEvent>,
+    commands: Sender<VideoCommand>,
+    stop: watch::Sender<bool>,
+}
+
+/// A poisoned lock only means a panic elsewhere; the data stays usable.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+impl Shared {
+    fn emit(&self, event: HostEvent) {
+        if let Err(TrySendError::Full(_)) = self.events.try_send(event) {
+            lock(&self.stats).dropped_events += 1;
+        }
+    }
+
+    fn ask_keyframe(&self) {
+        let _ = self.commands.send(VideoCommand::RequestKeyframe);
+        lock(&self.stats).keyframes_asked += 1;
+    }
+
+    async fn send_config(&self, session: &Session, config: StreamConfig) -> bool {
+        let msg = ControlMessage::StreamConfig(config);
+        let sent = matches!(
+            tokio::time::timeout(self.settings.config_timeout, session.send_control(&msg)).await,
+            Ok(Ok(()))
+        );
+        if sent {
+            lock(&self.stats).configs_sent += 1;
+        }
+        sent
+    }
+
+    /// Disconnects a viewer; its task reports `reason` when it ends.
+    fn kick(&self, id: ViewerId, session: &Session, reason: LeaveReason) {
+        if let Some(v) = lock(&self.viewers).get_mut(&id) {
+            v.kicked.get_or_insert(reason);
+        }
+        session.close();
+    }
+
+    /// A new stream: every viewer gets its config before its first frame.
+    async fn announce(&self, config: StreamConfig) {
+        let mut registry = self.registry.lock().await;
+        *lock(&self.stream) = Some(config);
+        let mut sends = JoinSet::new();
+        for r in registry.iter() {
+            let (id, session) = (r.id, Arc::clone(&r.session));
+            let msg = ControlMessage::StreamConfig(config);
+            let timeout = self.settings.config_timeout;
+            sends.spawn(async move {
+                let sent = matches!(
+                    tokio::time::timeout(timeout, session.send_control(&msg)).await,
+                    Ok(Ok(()))
+                );
+                (id, sent)
+            });
+        }
+        let mut late = Vec::new();
+        while let Some(done) = sends.join_next().await {
+            match done {
+                Ok((_, true)) => lock(&self.stats).configs_sent += 1,
+                Ok((id, false)) => late.push(id),
+                Err(e) => tracing::warn!("a StreamConfig send task failed: {e}"),
+            }
+        }
+        registry.retain(|r| {
+            if !late.contains(&r.id) {
+                return true;
+            }
+            tracing::info!("{}: StreamConfig not taken in time, disconnecting", r.id);
+            self.fanout.remove(r.sub);
+            self.kick(r.id, &r.session, LeaveReason::SlowControl);
+            false
+        });
+        drop(registry);
+        self.emit(HostEvent::StreamStarted(config));
+    }
+
+    /// Adds a viewer to the fan-out after its `StreamConfig`. `false` if it
+    /// did not take the config.
+    async fn join(&self, id: ViewerId, session: &Arc<Session>) -> bool {
+        let mut registry = self.registry.lock().await;
+        let current = *lock(&self.stream);
+        if let Some(config) = current {
+            if !self.send_config(session, config).await {
+                drop(registry);
+                self.kick(id, session, LeaveReason::SlowControl);
+                return false;
+            }
+        }
+        let sink: Arc<dyn DatagramSink> = match &self.settings.sink {
+            Some(wrap) => wrap(Arc::clone(session)),
+            None => Arc::clone(session) as Arc<dyn DatagramSink>,
+        };
+        let sub = self.fanout.add(Arc::new(ViewerSink(sink)));
+        registry.push(Registered {
+            id,
+            session: Arc::clone(session),
+            sub,
+        });
+        drop(registry);
+        if let Some(v) = lock(&self.viewers).get_mut(&id) {
+            v.sub = Some(sub);
+            v.info.joined_at = Some(Instant::now());
+        }
+        // The fan-out holds this viewer's video until an IDR.
+        self.ask_keyframe();
+        true
+    }
+
+    async fn leave(&self, id: ViewerId, reason: LeaveReason) {
+        self.registry.lock().await.retain(|r| r.id != id);
+        let Some(viewer) = lock(&self.viewers).remove(&id) else {
+            return;
+        };
+        if let Some(sub) = viewer.sub {
+            self.fanout.remove(sub);
+        }
+        let reason = viewer.kicked.unwrap_or(reason);
+        tracing::info!("{id} left: {reason:?}");
+        lock(&self.stats).viewers_left += 1;
+        self.emit(HostEvent::ViewerLeft { viewer: id, reason });
+    }
+
+    fn on_control(&self, id: ViewerId, msg: ControlMessage) {
+        tracing::debug!("{id}: control message not handled yet: {msg:?}");
+    }
+}
+
+/// A running host session. See the module docs.
+pub struct HostSession {
+    shared: Arc<Shared>,
+    runtime: Option<tokio::runtime::Runtime>,
+    bridge: Option<JoinHandle<ThreadResult>>,
+    bridge_stop: Arc<AtomicBool>,
+    events: Receiver<HostEvent>,
+    local_addr: SocketAddrV6,
+}
+
+impl std::fmt::Debug for HostSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostSession")
+            .field("local_addr", &self.local_addr)
+            .field("viewers", &self.shared.fanout.len())
+            .finish()
+    }
+}
+
+impl HostSession {
+    /// Listens on `config.bind` and starts sending `video`, fed by `source`
+    /// on `clock`. Call it from a plain thread, not inside an async context.
+    pub fn start(
+        config: &HostConfig,
+        settings: SessionSettings,
+        video: HostVideo,
+        source: Box<dyn VideoSource>,
+        clock: SharedClock,
+    ) -> Result<Self, RuntimeError> {
+        config.validate()?;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("v6cast-host-net")
+            .enable_all()
+            .build()?;
+        let mut server_config = ServerConfig::new(config.bind, config.token.clone());
+        server_config.name = config.peer_name.clone();
+        server_config.transport = settings.transport.clone();
+        let server = {
+            let _inside = runtime.enter();
+            Server::bind(server_config)?
+        };
+        let local_addr = server.local_addr()?;
+
+        let thread = HostVideoThread::spawn(video, source, clock)?;
+        let (event_tx, events) = mpsc::sync_channel(settings.event_queue.max(1));
+        let (stop, stop_rx) = watch::channel(false);
+        let shared = Arc::new(Shared {
+            settings,
+            fanout: Arc::new(FanOut::new()),
+            registry: tokio::sync::Mutex::new(Vec::new()),
+            stream: Mutex::new(None),
+            viewers: Mutex::new(HashMap::new()),
+            stats: Mutex::new(SessionStats::default()),
+            events: event_tx,
+            commands: thread.commands(),
+            stop,
+        });
+
+        let (video_tx, video_rx) = async_mpsc::channel(VIDEO_QUEUE);
+        let bridge_stop = Arc::new(AtomicBool::new(false));
+        let bridge = {
+            let (shared, flag) = (Arc::clone(&shared), Arc::clone(&bridge_stop));
+            std::thread::Builder::new()
+                .name("v6cast-host-bridge".into())
+                .spawn(move || bridge(thread, video_tx, flag, shared))?
+        };
+        runtime.spawn(pump(Arc::clone(&shared), video_rx));
+        runtime.spawn(accept(Arc::clone(&shared), server, stop_rx));
+        Ok(Self {
+            shared,
+            runtime: Some(runtime),
+            bridge: Some(bridge),
+            bridge_stop,
+            events,
+            local_addr,
+        })
+    }
+
+    /// Where viewers connect (the bound port, also when 0 was asked for).
+    pub fn local_addr(&self) -> SocketAddrV6 {
+        self.local_addr
+    }
+
+    pub fn events(&self) -> &Receiver<HostEvent> {
+        &self.events
+    }
+
+    /// The stream being sent, if one started.
+    pub fn stream_config(&self) -> Option<StreamConfig> {
+        *lock(&self.shared.stream)
+    }
+
+    /// Viewers connected now, by id.
+    pub fn viewers(&self) -> Vec<ViewerInfo> {
+        let viewers = lock(&self.shared.viewers);
+        let mut out: Vec<ViewerInfo> = viewers
+            .values()
+            .map(|v| {
+                let mut info = v.info.clone();
+                info.sent = v.sub.and_then(|s| self.shared.fanout.stats(s));
+                info.path = PathSnapshot::of(v.session.connection());
+                info
+            })
+            .collect();
+        out.sort_by_key(|v| v.id);
+        out
+    }
+
+    pub fn stats(&self) -> SessionStats {
+        *lock(&self.shared.stats)
+    }
+
+    /// Stops within [`SESSION_STOP_TIMEOUT`]. See [`HostSession::stop_within`].
+    pub fn stop(self) -> Result<SessionReport, SessionError> {
+        self.stop_within(SESSION_STOP_TIMEOUT)
+    }
+
+    /// Stops the video thread, disconnects every viewer and shuts the network
+    /// down. Returns the counters, or why the video side failed or did not
+    /// stop in time (the network is shut down either way).
+    pub fn stop_within(mut self, timeout: Duration) -> Result<SessionReport, SessionError> {
+        self.shutdown(timeout)
+    }
+
+    fn shutdown(&mut self, timeout: Duration) -> Result<SessionReport, SessionError> {
+        let deadline = Instant::now() + timeout;
+        self.bridge_stop.store(true, Ordering::SeqCst);
+        let _ = self.shared.stop.send(true);
+
+        let video = match self.bridge.take() {
+            None => Ok(HostVideoStats::default()),
+            Some(bridge) => {
+                while !bridge.is_finished() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                if bridge.is_finished() {
+                    bridge.join().unwrap_or(Err(ThreadError::Panicked))
+                } else {
+                    Err(ThreadError::DidNotStop(timeout))
+                }
+            }
+        };
+
+        if let Some(runtime) = self.runtime.take() {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                // Blocking here would panic: let the runtime end on its own.
+                runtime.shutdown_background();
+            } else {
+                let left = deadline.saturating_duration_since(Instant::now());
+                let grace = CLOSE_GRACE.min(left);
+                runtime.block_on(async move { tokio::time::sleep(grace).await });
+                runtime.shutdown_timeout(deadline.saturating_duration_since(Instant::now()));
+            }
+        }
+        let stats = *lock(&self.shared.stats);
+        match video {
+            Ok(video) => Ok(SessionReport { stats, video }),
+            Err(ThreadError::DidNotStop(_)) => Err(SessionError::DidNotStop(timeout)),
+            Err(e) => Err(SessionError::Video(e)),
+        }
+    }
+}
+
+impl Drop for HostSession {
+    fn drop(&mut self) {
+        if self.runtime.is_some() {
+            let _ = self.shutdown(SESSION_STOP_TIMEOUT);
+        }
+    }
+}
+
+/// Moves encoded video from the video thread to the network, and stops the
+/// video thread when asked or when the network side is gone.
+fn bridge(
+    thread: HostVideoThread,
+    to_network: async_mpsc::Sender<VideoEvent>,
+    stop: Arc<AtomicBool>,
+    shared: Arc<Shared>,
+) -> ThreadResult {
+    while !stop.load(Ordering::SeqCst) {
+        match thread.events().recv_timeout(BRIDGE_POLL) {
+            Ok(event) => {
+                if to_network.blocking_send(event).is_err() {
+                    break;
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let result = thread.stop();
+    if !stop.load(Ordering::SeqCst) {
+        let error = result.as_ref().err().map(ToString::to_string);
+        tracing::warn!("the host video pipeline ended: {error:?}");
+        shared.emit(HostEvent::VideoEnded { error });
+    }
+    result
+}
+
+/// Sends what the video thread produces.
+async fn pump(shared: Arc<Shared>, mut video: async_mpsc::Receiver<VideoEvent>) {
+    let mut broadcaster = VideoBroadcaster::new(Arc::clone(&shared.fanout));
+    // A keyframe was asked for because a viewer waits; not again until one
+    // goes out.
+    let mut asked = false;
+    while let Some(event) = video.recv().await {
+        match event {
+            VideoEvent::Config(config) => shared.announce(config).await,
+            VideoEvent::Frame(frame) => {
+                match broadcaster.send(&frame) {
+                    Ok(sent) => {
+                        if sent.keyframe {
+                            asked = false;
+                        }
+                        if sent.report.keyframe_wanted && !asked {
+                            shared.ask_keyframe();
+                            asked = true;
+                        }
+                    }
+                    Err(e) => tracing::warn!("an encoded frame was not sent: {e}"),
+                }
+                lock(&shared.stats).broadcast = broadcaster.stats();
+            }
+            VideoEvent::EncodeFailed(e) => {
+                tracing::debug!("encode failed: {e}");
+                lock(&shared.stats).encode_errors += 1;
+            }
+            VideoEvent::OpenFailed { size, error } => {
+                shared.emit(HostEvent::EncoderUnavailable {
+                    size,
+                    message: error.to_string(),
+                });
+            }
+        }
+    }
+}
+
+/// Accepts authenticated viewers until the session stops.
+async fn accept(shared: Arc<Shared>, mut server: Server, mut stop: watch::Receiver<bool>) {
+    loop {
+        tokio::select! {
+            session = server.accept() => match session {
+                Some(session) => {
+                    tokio::spawn(serve(Arc::clone(&shared), Arc::new(session), shared.stop.subscribe()));
+                }
+                None => break,
+            },
+            _ = stop.wait_for(|stopped| *stopped) => break,
+        }
+    }
+    server.close();
+}
+
+/// One viewer, from join to leave.
+async fn serve(shared: Arc<Shared>, session: Arc<Session>, mut stop: watch::Receiver<bool>) {
+    let id = ViewerId(session.session_id());
+    let info = ViewerInfo {
+        id,
+        name: session.peer_name().to_owned(),
+        address: session.remote_address(),
+        joined_at: None,
+        sent: None,
+        path: PathSnapshot::of(session.connection()),
+    };
+    tracing::info!("{id} ({}) connected from {}", info.name, info.address);
+    shared.emit(HostEvent::ViewerJoined {
+        viewer: id,
+        name: info.name.clone(),
+        address: info.address,
+    });
+    lock(&shared.stats).viewers_joined += 1;
+    lock(&shared.viewers).insert(
+        id,
+        Viewer {
+            info,
+            session: Arc::clone(&session),
+            sub: None,
+            kicked: None,
+        },
+    );
+
+    let reason = if shared.join(id, &session).await {
+        loop {
+            tokio::select! {
+                msg = session.recv_control() => match msg {
+                    Ok(msg) => shared.on_control(id, msg),
+                    Err(NetError::Protocol(_)) => break LeaveReason::Protocol,
+                    Err(_) => break LeaveReason::Disconnected,
+                },
+                _ = stop.wait_for(|stopped| *stopped) => {
+                    session.close();
+                    break LeaveReason::HostStopped;
+                }
+            }
+        }
+    } else {
+        LeaveReason::SlowControl
+    };
+    shared.leave(id, reason).await;
+}
