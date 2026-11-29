@@ -10,9 +10,10 @@
 //! * The event channel holds [`EVENT_QUEUE`] events. A consumer that falls
 //!   behind blocks the thread, and the pacer then skips ticks instead of
 //!   queueing frames without bound.
-//! * A command is seen at the next tick: on the system clock within one frame
-//!   period; on a [`ManualClock`](crate::ManualClock) once the test advances
-//!   the time to that tick.
+//! * A command is seen at the next tick, also one that comes while the
+//!   thread sleeps towards it: on the system clock within one frame period;
+//!   on a [`ManualClock`](crate::ManualClock) once the test advances the time
+//!   to that tick.
 //! * The thread ends on [`VideoCommand::Stop`], when the handle or the event
 //!   receiver is dropped, or when the capture ends with an error, which
 //!   [`HostVideoThread::stop`] returns. Dropping the handle stops and joins
@@ -161,19 +162,15 @@ fn run(
     events: SyncSender<VideoEvent>,
 ) -> ThreadResult {
     loop {
-        loop {
-            match commands.try_recv() {
-                Ok(VideoCommand::RequestKeyframe) => video.request_keyframe(),
-                Ok(VideoCommand::SetProfile(preset, rate)) => {
-                    video.set_profile(preset, rate, source.as_mut(), clock.now());
-                }
-                Ok(VideoCommand::Stop) | Err(TryRecvError::Disconnected) => {
-                    return Ok(video.stats());
-                }
-                Err(TryRecvError::Empty) => break,
-            }
+        if !apply_commands(&commands, &mut video, source.as_mut(), &clock) {
+            return Ok(video.stats());
         }
         clock.sleep_until(video.next_tick_at());
+        // Again after the sleep: a command that came meanwhile (a keyframe
+        // request) is served at this tick, not the next one.
+        if !apply_commands(&commands, &mut video, source.as_mut(), &clock) {
+            return Ok(video.stats());
+        }
         video
             .poll_source(source.as_mut())
             .map_err(ThreadError::Capture)?;
@@ -181,6 +178,25 @@ fn run(
             if events.send(event).is_err() {
                 return Ok(video.stats());
             }
+        }
+    }
+}
+
+/// Applies the waiting commands. `false` when the thread must stop.
+fn apply_commands(
+    commands: &Receiver<VideoCommand>,
+    video: &mut HostVideo,
+    source: &mut dyn VideoSource,
+    clock: &SharedClock,
+) -> bool {
+    loop {
+        match commands.try_recv() {
+            Ok(VideoCommand::RequestKeyframe) => video.request_keyframe(),
+            Ok(VideoCommand::SetProfile(preset, rate)) => {
+                video.set_profile(preset, rate, source, clock.now());
+            }
+            Ok(VideoCommand::Stop) | Err(TryRecvError::Disconnected) => return false,
+            Err(TryRecvError::Empty) => return true,
         }
     }
 }
@@ -273,6 +289,34 @@ mod tests {
         assert!(matches!(other[..], [VideoEvent::Config(_)]), "{other:?}");
         let stats = stop(thread, &clock, period).unwrap();
         assert!(stats.frames >= 30);
+    }
+
+    #[test]
+    fn a_request_made_while_the_thread_sleeps_is_served_at_the_next_tick() {
+        let clock = ManualClock::new();
+        let shared: SharedClock = Arc::new(clock.clone());
+        let script = vec![Segment::still(Duration::ZERO, r(640, 368))];
+        let thread = spawn_on(shared, Preset::Native, FrameRate::Fps30, script);
+        let period = Duration::from_nanos(33_333_334);
+        let mut other = Vec::new();
+        // Tick 0 is the stream's IDR; go past the 500 ms spacing.
+        for n in 0..=20u64 {
+            if n > 0 {
+                clock.advance(period);
+            }
+            assert_eq!(next_frame(&thread, &mut other).tick, n);
+        }
+        // The thread is asleep, waiting for tick 21, when the request comes.
+        let give_up = Instant::now() + WAIT;
+        while clock.sleepers() == 0 {
+            assert!(Instant::now() < give_up, "the thread never slept");
+            std::thread::yield_now();
+        }
+        thread.send(VideoCommand::RequestKeyframe);
+        clock.advance(period);
+        let f = next_frame(&thread, &mut other);
+        assert_eq!((f.tick, f.keyframe), (21, true), "served at the next tick");
+        stop(thread, &clock, period).unwrap();
     }
 
     /// Moves the time by `step` until the thread sends a frame, and returns
