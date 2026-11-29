@@ -355,6 +355,19 @@ mod tests {
     }
 
     #[test]
+    fn an_older_keyframe_report_does_not_move_the_period_back() {
+        let mut s = default_scheduler();
+        let t = Instant::now();
+        assert!(s.should_request(t));
+        s.on_encoded(true, t + Duration::from_secs(2));
+        // A report with an older time, then a time 1.9 s after the newer one:
+        // the period still counts from the newer keyframe.
+        s.on_encoded(true, t);
+        assert!(!s.should_request(t + Duration::from_millis(3900)));
+        assert!(s.should_request(t + Duration::from_secs(4)));
+    }
+
+    #[test]
     fn settings_come_from_the_config() {
         let token = v6cast_net::GroupToken::new([1u8; 16]).unwrap();
         let mut config = HostConfig::new(0, token, "host");
