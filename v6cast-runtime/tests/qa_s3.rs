@@ -734,13 +734,13 @@ fn stopping_while_a_viewer_blocks_the_announce_is_prompt() {
 }
 
 #[test]
-fn joins_behind_a_stuck_join_queue_up_one_timeout_each() {
+fn stuck_joins_are_dropped_as_slow_and_do_not_queue_the_next_one() {
     if !ipv6_or_skip() {
         return;
     }
     // A viewer whose window is exactly the HelloAck and that never reads
-    // it: its StreamConfig cannot be written, and `join` holds the registry
-    // lock for the whole timeout.
+    // it: its StreamConfig cannot be written. `join` writes it without the
+    // registry lock, so the next viewer does not wait behind it.
     let host = HostSetup::big().start();
     let rt = runtime();
     let addr = host.local_addr();
@@ -777,12 +777,26 @@ fn joins_behind_a_stuck_join_queue_up_one_timeout_each() {
         "the stuck viewers to be dropped",
         || viewer_names(&host).iter().all(|n| !n.starts_with("stuck")),
     );
-    let reasons = left_reasons(&host);
-    let slow = reasons
-        .iter()
-        .filter(|(n, r)| n.starts_with("stuck") && **r == LeaveReason::SlowControl)
-        .count();
-    eprintln!("stuck viewers kicked as SlowControl: {slow}/4 ({reasons:?})");
+    // Only the stuck viewers can leave as SlowControl; the event comes just
+    // after the viewer is removed from the list, so keep reading.
+    let mut slow = 0;
+    wait_until(STEP, "the stuck viewers' ViewerLeft events", || {
+        slow += host
+            .events()
+            .try_iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    HostEvent::ViewerLeft {
+                        reason: LeaveReason::SlowControl,
+                        ..
+                    }
+                )
+            })
+            .count();
+        slow >= 4
+    });
+    assert_eq!(slow, 4);
     host.stop().unwrap();
 }
 
@@ -2282,7 +2296,6 @@ fn a_viewer_joining_just_after_an_idr_gets_an_idr_within_a_few_ticks() {
 }
 
 #[test]
-#[ignore = "design: `join` holds the registry lock while it writes the StreamConfig, so stuck joins queue up (250 ms each)"]
 fn a_stuck_join_does_not_delay_the_next_viewer() {
     if !ipv6_or_skip() {
         return;
