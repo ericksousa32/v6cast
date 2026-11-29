@@ -2209,6 +2209,7 @@ name = "v6cast-runtime"
 version = "0.1.0"
 dependencies = [
  "thiserror 2.0.21",
+ "tracing",
  "v6cast-media",
  "v6cast-net",
  "v6cast-protocol",

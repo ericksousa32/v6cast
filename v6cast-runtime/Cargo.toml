@@ -12,6 +12,7 @@ v6cast-protocol = { path = "../v6cast-protocol" }
 v6cast-net = { path = "../v6cast-net" }
 v6cast-media = { path = "../v6cast-media" }
 thiserror = "2.0.21"
+tracing = "0.1.44"
 
 [features]
 default = []
