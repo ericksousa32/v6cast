@@ -1415,11 +1415,11 @@ const NO_ID: KeyframeRequest = KeyframeRequest {
 fn cover_window_edges() {
     assert_eq!(cover_window(Duration::ZERO), MIN_COVER_WINDOW);
     assert_eq!(cover_window(Duration::from_nanos(1)), MIN_COVER_WINDOW);
-    assert_eq!(cover_window(ms(24)), MIN_COVER_WINDOW);
-    assert_eq!(cover_window(ms(25)), ms(50));
+    assert_eq!(cover_window(ms(49)), MIN_COVER_WINDOW);
+    assert_eq!(cover_window(ms(50)), ms(100));
     assert_eq!(
-        cover_window(ms(25) + Duration::from_nanos(1)),
-        ms(50) + Duration::from_nanos(2)
+        cover_window(ms(50) + Duration::from_nanos(1)),
+        ms(100) + Duration::from_nanos(2)
     );
     assert_eq!(cover_window(ms(250)), MAX_COVER_WINDOW);
     assert_eq!(
@@ -1428,7 +1428,7 @@ fn cover_window_edges() {
     );
     assert_eq!(cover_window(Duration::from_secs(3600)), MAX_COVER_WINDOW);
     assert_eq!(cover_window(Duration::MAX), MAX_COVER_WINDOW);
-    assert_eq!((MIN_COVER_WINDOW, MAX_COVER_WINDOW), (ms(50), ms(500)));
+    assert_eq!((MIN_COVER_WINDOW, MAX_COVER_WINDOW), (ms(100), ms(500)));
 }
 
 #[test]

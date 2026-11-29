@@ -22,6 +22,17 @@
 //! A covered request that turns out wrong (the IDR was lost after all) costs
 //! one more request from the viewer, which then falls outside the window.
 //!
+//! "Arrived" is when the host's task for the viewer reads the request off its
+//! control stream: QUIC does not tell when the packet came in, so the window
+//! also has to cover the time the task waits for a CPU, which on a busy host
+//! is more than the round trip of a local network. Hence the floor,
+//! [`MIN_COVER_WINDOW`] by default: on one loaded CPU a request sent at once
+//! on receiving an IDR was read more than 50 ms after the IDR went out (and
+//! made a second IDR); 100 ms covers that. A host can set its own floor
+//! (`SessionSettings::min_cover_window`). Too short a window costs an IDR
+//! (within the D8 spacing, never two in a row); too long only makes a viewer
+//! whose IDR was lost ask once more.
+//!
 //! [`KeyframeScheduler`]: crate::KeyframeScheduler
 
 use std::collections::VecDeque;
@@ -29,8 +40,9 @@ use std::time::{Duration, Instant};
 
 use v6cast_protocol::KeyframeRequest;
 
-/// Shortest window: covers scheduling delays on a fast path.
-pub const MIN_COVER_WINDOW: Duration = Duration::from_millis(50);
+/// Default shortest window: covers scheduling delays on a fast path, also
+/// on a loaded host (see the module docs).
+pub const MIN_COVER_WINDOW: Duration = Duration::from_millis(100);
 /// Longest window, the default keyframe spacing: beyond it a request is
 /// served anyway, so a lost IDR never leaves a viewer waiting long.
 pub const MAX_COVER_WINDOW: Duration = Duration::from_millis(500);
@@ -43,8 +55,14 @@ const KEPT_KEYFRAMES: usize = 8;
 /// the RTT (the IDR takes longer than a small packet), clamped to
 /// [`MIN_COVER_WINDOW`]..=[`MAX_COVER_WINDOW`].
 pub fn cover_window(rtt: Duration) -> Duration {
+    cover_window_with(rtt, MIN_COVER_WINDOW)
+}
+
+/// [`cover_window`] with another floor, itself capped at
+/// [`MAX_COVER_WINDOW`].
+pub fn cover_window_with(rtt: Duration, min: Duration) -> Duration {
     rtt.saturating_mul(2)
-        .clamp(MIN_COVER_WINDOW, MAX_COVER_WINDOW)
+        .clamp(min.min(MAX_COVER_WINDOW), MAX_COVER_WINDOW)
 }
 
 /// `a` comes after `b` on the wrapping frame-id line.
@@ -187,7 +205,8 @@ mod tests {
     #[test]
     fn the_window_follows_the_rtt_within_limits() {
         assert_eq!(cover_window(Duration::ZERO), MIN_COVER_WINDOW);
-        assert_eq!(cover_window(ms(40)), ms(80));
+        assert_eq!(cover_window(ms(40)), MIN_COVER_WINDOW);
+        assert_eq!(cover_window(ms(60)), ms(120));
         assert_eq!(cover_window(ms(400)), MAX_COVER_WINDOW);
         assert_eq!(cover_window(Duration::MAX), MAX_COVER_WINDOW);
     }

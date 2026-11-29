@@ -81,7 +81,7 @@ use crate::config::HostConfig;
 use crate::error::RuntimeError;
 use crate::host_thread::{HostVideoThread, ThreadError, ThreadResult, VideoCommand};
 use crate::host_video::{HostVideo, HostVideoStats, VideoEvent};
-use crate::keyframe_cover::{cover_window, KeyframeCover};
+use crate::keyframe_cover::{cover_window_with, KeyframeCover, MIN_COVER_WINDOW};
 use crate::source::VideoSource;
 
 /// Time a viewer has to take a `StreamConfig` before it is disconnected.
@@ -112,6 +112,10 @@ pub struct SessionSettings {
     pub config_timeout: Duration,
     /// Capacity of the event queue (at least 1).
     pub event_queue: usize,
+    /// Floor of the window in which a sent IDR answers a keyframe request
+    /// ([`crate::keyframe_cover`]); capped at
+    /// [`MAX_COVER_WINDOW`](crate::keyframe_cover::MAX_COVER_WINDOW).
+    pub min_cover_window: Duration,
     /// `None`: datagrams go straight to the connection.
     pub sink: Option<SinkWrapper>,
 }
@@ -122,6 +126,7 @@ impl Default for SessionSettings {
             transport: TransportSettings::default(),
             config_timeout: DEFAULT_CONFIG_TIMEOUT,
             event_queue: DEFAULT_EVENT_QUEUE,
+            min_cover_window: MIN_COVER_WINDOW,
             sink: None,
         }
     }
@@ -133,6 +138,7 @@ impl std::fmt::Debug for SessionSettings {
             .field("transport", &self.transport)
             .field("config_timeout", &self.config_timeout)
             .field("event_queue", &self.event_queue)
+            .field("min_cover_window", &self.min_cover_window)
             .field("sink", &self.sink.as_ref().map(|_| "wrapped"))
             .finish()
     }
@@ -503,7 +509,8 @@ impl Shared {
             ControlMessage::KeyframeRequest(request) => {
                 info.keyframe_requests += 1;
                 let joined = info.joined_at.unwrap_or(now);
-                let window = cover_window(session.connection().rtt());
+                let window =
+                    cover_window_with(session.connection().rtt(), self.settings.min_cover_window);
                 let covered = lock(&self.cover).covers(&request, joined, window, now);
                 info.covered_requests += u64::from(covered);
                 drop(viewers);
