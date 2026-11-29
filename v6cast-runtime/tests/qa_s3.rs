@@ -1907,7 +1907,6 @@ fn stop_and_drop_inside_an_async_context_do_not_panic() {
 }
 
 #[test]
-#[ignore = "bug (nit): a failed HostSession::start inside an async context panics when it drops its runtime; the docs say to call it from a plain thread"]
 fn a_failed_start_inside_an_async_context_does_not_panic() {
     if !ipv6_or_skip() {
         return;
@@ -1916,7 +1915,12 @@ fn a_failed_start_inside_an_async_context_does_not_panic() {
     let port = first.local_addr().port();
     let rt = runtime();
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        rt.block_on(async { start_on(port).is_err() })
+        rt.block_on(async {
+            matches!(
+                start_on(port),
+                Err(v6cast_runtime::RuntimeError::AsyncContext)
+            )
+        })
     }));
     eprintln!(
         "start on a busy port inside a tokio task: {:?}",
@@ -1927,6 +1931,7 @@ fn a_failed_start_inside_an_async_context_does_not_panic() {
         res.is_ok(),
         "HostSession::start panicked inside an async context"
     );
+    assert!(res.unwrap(), "start inside an async context is refused");
 }
 
 #[test]
