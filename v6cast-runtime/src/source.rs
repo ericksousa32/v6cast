@@ -216,3 +216,115 @@ impl VideoSource for SyntheticSource {
         self.output = output;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::{Clock, ManualClock};
+
+    fn r(w: u32, h: u32) -> Resolution {
+        Resolution::new(w, h)
+    }
+
+    fn source(script: Vec<Segment>, output: OutputSize) -> (SyntheticSource, ManualClock) {
+        let clock = ManualClock::new();
+        let shared: SharedClock = Arc::new(clock.clone());
+        let epoch = clock.epoch_now();
+        (SyntheticSource::new(shared, epoch, script, output), clock)
+    }
+
+    #[test]
+    fn a_still_screen_sends_one_frame_until_the_next_segment() {
+        let script = vec![
+            Segment::still(Duration::from_secs(2), r(1920, 1080)),
+            Segment::still(Duration::from_secs(2), r(1280, 720)),
+        ];
+        let (mut s, clock) = source(script, output_for(Preset::P720));
+        let first = s.poll().unwrap().expect("damage when it appears");
+        assert_eq!(first.frame.resolution(), r(1280, 720), "scaled to 720p");
+        assert_eq!(first.source_size, r(1920, 1080));
+        assert_eq!(first.timestamp_us, 0);
+        for _ in 0..10 {
+            clock.advance(Duration::from_millis(100));
+            assert!(s.poll().unwrap().is_none(), "nothing while still");
+        }
+        clock.advance(Duration::from_secs(1));
+        let next = s.poll().unwrap().expect("the next segment appears");
+        assert_eq!(next.source_size, r(1280, 720));
+        assert_eq!(next.timestamp_us, 2_000_000);
+        assert!(s.poll().unwrap().is_none());
+        assert_eq!(s.frames(), 2);
+    }
+
+    #[test]
+    fn a_moving_screen_sends_the_newest_frame_at_its_rate() {
+        let script = vec![Segment::moving(Duration::from_secs(10), r(640, 368), 10)];
+        let (mut s, clock) = source(script, output_for(Preset::Native));
+        let a = s.poll().unwrap().unwrap();
+        assert!(s.poll().unwrap().is_none(), "one frame per capture");
+        clock.advance(Duration::from_millis(100));
+        let b = s.poll().unwrap().unwrap();
+        assert_ne!(a.frame.y(), b.frame.y(), "the picture moves");
+        // Three captures passed: only the newest is handed over.
+        clock.advance(Duration::from_millis(300));
+        let c = s.poll().unwrap().unwrap();
+        assert_eq!(c.timestamp_us, 400_000);
+        assert!(s.poll().unwrap().is_none());
+        assert_eq!(c.frame.resolution(), r(640, 368), "native keeps the size");
+    }
+
+    #[test]
+    fn the_output_size_follows_set_output() {
+        let script = vec![Segment::moving(Duration::from_secs(10), r(1920, 1080), 30)];
+        let (mut s, clock) = source(script, output_for(Preset::P1080));
+        assert_eq!(s.poll().unwrap().unwrap().frame.resolution(), r(1920, 1080));
+        s.set_output(output_for(Preset::P720));
+        clock.advance(Duration::from_millis(40));
+        assert_eq!(s.poll().unwrap().unwrap().frame.resolution(), r(1280, 720));
+    }
+
+    #[test]
+    fn empty_buffers_are_transient_errors() {
+        let script = vec![
+            Segment {
+                duration: Duration::from_millis(200),
+                source: r(640, 368),
+                motion: Motion::EmptyBuffers { fps: 10 },
+            },
+            Segment::still(Duration::ZERO, r(640, 368)),
+        ];
+        let (mut s, clock) = source(script, output_for(Preset::Native));
+        let e = s.poll().unwrap_err();
+        assert!(is_transient(&e), "{e}");
+        assert!(s.poll().unwrap().is_none(), "one error per buffer");
+        clock.advance(Duration::from_millis(200));
+        assert!(s.poll().unwrap().is_some(), "frames resume");
+    }
+
+    #[test]
+    fn errors_that_end_the_capture_are_not_transient() {
+        assert!(is_transient(&CaptureError::BadFrame("x")));
+        assert!(is_transient(&CaptureError::Timeout));
+        for fatal in [
+            CaptureError::Closed,
+            CaptureError::Cancelled,
+            CaptureError::Unsupported,
+            CaptureError::PipeWire("gone".into()),
+            CaptureError::Portal("no".into()),
+        ] {
+            assert!(!is_transient(&fatal), "{fatal}");
+        }
+    }
+
+    #[test]
+    fn presets_map_to_capture_output_sizes() {
+        let src = r(2560, 1600);
+        let size = |p| output_for(p).for_source(src).unwrap();
+        assert_eq!(size(Preset::P720), r(1152, 720));
+        assert_eq!(size(Preset::P1080), r(1728, 1080));
+        assert_eq!(size(Preset::P1440), r(2304, 1440));
+        assert_eq!(size(Preset::Native), r(2304, 1440));
+    }
+}
