@@ -23,19 +23,32 @@
 //! tested with a [`ManualClock`] and without a GPU or a real network.
 //!
 //! Built so far: [`config`] (host and viewer settings), [`error`],
-//! [`clock`], and the host's [`pacer`] and [`keyframe`] scheduler. The
-//! pipeline above arrives slice by slice (Etapa 3 plan).
+//! [`clock`], and the host's video side up to the encoder: a [`source`]
+//! (portal capture or a synthetic script), the [`pacer`], the [`keyframe`]
+//! scheduler, the [`host_video`] pipeline that ties them to an encoder with
+//! size, preset and frame-rate changes, and the [`host_thread`] that runs it
+//! on the clock. The network side and the viewer arrive slice by slice
+//! (Etapa 3 plan); `examples/host_pipeline.rs` runs the host side on a real
+//! capture.
 
 #![forbid(unsafe_code)]
 
 pub mod clock;
 pub mod config;
 pub mod error;
+pub mod host_thread;
+pub mod host_video;
 pub mod keyframe;
 pub mod pacer;
+pub mod source;
 
 pub use clock::{Clock, ManualClock, SharedClock, SystemClock};
 pub use config::{HostConfig, ViewerConfig};
 pub use error::{ConfigError, Result, RuntimeError};
+pub use host_thread::{HostVideoThread, ThreadError, VideoCommand};
+pub use host_video::{
+    AutoEncoders, EncodedVideo, EncoderFactory, HostVideo, HostVideoStats, VideoEvent,
+};
 pub use keyframe::{KeyframeScheduler, KeyframeStats};
 pub use pacer::{FramePacer, PacedFrame, PacerStats, Tick};
+pub use source::{Motion, Segment, SyntheticSource, VideoSource};

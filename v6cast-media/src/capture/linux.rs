@@ -11,7 +11,7 @@
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -24,7 +24,7 @@ use spa::param::video::{VideoFormat, VideoInfoRaw};
 
 use super::{
     to_i420, CaptureError, CaptureInfo, CaptureRequest, CaptureSource, CapturedFrame, FrameClock,
-    PixelLayout, RawImage,
+    OutputSize, PixelLayout, RawImage,
 };
 use crate::scale::Resolution;
 
@@ -35,6 +35,8 @@ pub(super) struct Session {
     info: CaptureInfo,
     frames: Receiver<Result<CapturedFrame, CaptureError>>,
     dropped: Arc<AtomicU64>,
+    /// Output size the stream thread scales to; changed by `set_output`.
+    output: Arc<Mutex<OutputSize>>,
     stop: pw::channel::Sender<()>,
     thread: Option<JoinHandle<()>>,
 }
@@ -47,15 +49,26 @@ impl Session {
         let (frame_tx, frames) = mpsc::sync_channel(QUEUE);
         let dropped = Arc::new(AtomicU64::new(0));
         let dropped_in_thread = Arc::clone(&dropped);
+        let output = Arc::new(Mutex::new(request.output));
+        let output_in_thread = Arc::clone(&output);
         let thread = std::thread::Builder::new()
             .name("v6cast-capture".into())
-            .spawn(move || capture_thread(request, ready_tx, frame_tx, dropped_in_thread))
+            .spawn(move || {
+                capture_thread(
+                    request,
+                    output_in_thread,
+                    ready_tx,
+                    frame_tx,
+                    dropped_in_thread,
+                )
+            })
             .map_err(|e| CaptureError::PipeWire(e.to_string()))?;
         let (info, stop) = ready_rx.recv().map_err(|_| CaptureError::Closed)??;
         Ok(Self {
             info,
             frames,
             dropped,
+            output,
             stop,
             thread: Some(thread),
         })
@@ -75,6 +88,10 @@ impl Session {
 
     pub(super) fn dropped_frames(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn set_output(&self, output: OutputSize) {
+        *self.output.lock().unwrap_or_else(|e| e.into_inner()) = output;
     }
 }
 
@@ -96,6 +113,7 @@ fn portal_error(e: ashpd::Error) -> CaptureError {
 
 fn capture_thread(
     request: CaptureRequest,
+    output: Arc<Mutex<OutputSize>>,
     ready: mpsc::Sender<Ready>,
     frames: SyncSender<Result<CapturedFrame, CaptureError>>,
     dropped: Arc<AtomicU64>,
@@ -177,7 +195,7 @@ fn capture_thread(
             return;
         }
     };
-    if let Err(e) = stream_frames(request, info, fd, &ready, frames, dropped) {
+    if let Err(e) = stream_frames(request, output, info, fd, &ready, frames, dropped) {
         // Before `ready` was answered this reaches the caller; later errors end
         // the stream and the consumer sees `Closed`.
         let _ = ready.send(Err(e));
@@ -189,7 +207,7 @@ struct StreamState {
     format: VideoInfoRaw,
     layout: Option<PixelLayout>,
     clock: FrameClock,
-    request: CaptureRequest,
+    output: Arc<Mutex<OutputSize>>,
     frames: SyncSender<Result<CapturedFrame, CaptureError>>,
     dropped: Arc<AtomicU64>,
 }
@@ -206,6 +224,7 @@ fn layout_for(format: VideoFormat) -> Option<PixelLayout> {
 
 fn stream_frames(
     request: CaptureRequest,
+    output: Arc<Mutex<OutputSize>>,
     info: CaptureInfo,
     fd: OwnedFd,
     ready: &mpsc::Sender<Ready>,
@@ -235,7 +254,7 @@ fn stream_frames(
             .epoch
             .map(FrameClock::with_epoch)
             .unwrap_or_default(),
-        request,
+        output,
         frames,
         dropped,
     };
@@ -283,9 +302,8 @@ fn stream_frames(
             let Some(bytes) = bytes.get(offset..offset.saturating_add(len)) else {
                 return;
             };
-            let result = state
-                .request
-                .output
+            let output = *state.output.lock().unwrap_or_else(|e| e.into_inner());
+            let result = output
                 .for_source(source_size)
                 .map_err(CaptureError::from)
                 .and_then(|target| {

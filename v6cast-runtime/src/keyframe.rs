@@ -65,7 +65,12 @@ pub struct KeyframeScheduler {
 }
 
 impl KeyframeScheduler {
-    /// A spacing longer than the interval is shortened to it.
+    /// A scheduler with these settings, taken as they are: they are expected
+    /// to be valid, as [`HostConfig::validate`] checks them (non-zero, an
+    /// interval of at most 10 s and not below the spacing).
+    /// [`KeyframeScheduler::from_config`] is the validated path. The one
+    /// thing corrected here is a spacing longer than the interval, which is
+    /// shortened to it.
     pub fn new(interval: Duration, spacing: Duration) -> Self {
         Self {
             interval,
@@ -122,7 +127,9 @@ impl KeyframeScheduler {
         if self.asked_at.is_none() {
             self.stats.unrequested += 1;
         }
-        self.last_keyframe = Some(now);
+        // An output reported with an older time (out of order) must not move
+        // the period back and bring the next periodic IDR forward.
+        self.last_keyframe = Some(self.last_keyframe.map_or(now, |last| last.max(now)));
         self.asked_at = None;
         self.requested = false;
     }
@@ -350,6 +357,19 @@ mod tests {
         s.request();
         assert!(!s.should_request(t + Duration::from_millis(100)), "spacing");
         assert!(s.should_request(t + Duration::from_millis(533)));
+    }
+
+    #[test]
+    fn an_older_keyframe_report_does_not_move_the_period_back() {
+        let mut s = default_scheduler();
+        let t = Instant::now();
+        assert!(s.should_request(t));
+        s.on_encoded(true, t + Duration::from_secs(2));
+        // A report with an older time, then a time 1.9 s after the newer one:
+        // the period still counts from the newer keyframe.
+        s.on_encoded(true, t);
+        assert!(!s.should_request(t + Duration::from_millis(3900)));
+        assert!(s.should_request(t + Duration::from_secs(4)));
     }
 
     #[test]

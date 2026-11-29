@@ -110,6 +110,33 @@ impl<F: PacedFrame> FramePacer<F> {
         }
     }
 
+    /// Ticks at `rate` on the epoch's timeline, starting with the first tick
+    /// at or after `from`. Ticks before `from` are neither sent nor counted
+    /// as skipped or idle: use it when the pacer starts after the epoch (the
+    /// portal dialog runs after the epoch is taken) or replaces one at
+    /// another rate. To keep the timestamps increasing across a rate change,
+    /// pass a `from` later than the old pacer's last tick.
+    pub fn resume(epoch: MediaEpoch, rate: FrameRate, from: Instant) -> Self {
+        let mut pacer = Self::new(epoch, rate);
+        let elapsed = from.saturating_duration_since(pacer.epoch).as_nanos();
+        let fps = u128::from(pacer.fps);
+        // First index whose time is at or after `from`: ceil(elapsed * fps).
+        let first = (elapsed * fps).div_ceil(1_000_000_000);
+        pacer.next = u64::try_from(first).unwrap_or(u64::MAX);
+        pacer
+    }
+
+    /// The newest frame it holds (one waiting for a tick, else the last one
+    /// sent), to hand to a pacer that replaces this one.
+    pub fn into_frame(self) -> Option<F> {
+        self.fresh.or(self.last)
+    }
+
+    /// When the last tick that produced a frame was due.
+    pub fn last_tick_at(&self) -> Option<Instant> {
+        (self.stats.ticks > 0).then(|| self.tick_at(self.next.saturating_sub(1)))
+    }
+
     /// Hands over a captured frame. A frame that is still waiting for a
     /// tick is replaced and counted as dropped.
     pub fn push(&mut self, frame: F) {
@@ -369,6 +396,90 @@ mod tests {
             let last = last_index.expect("some tick was sent");
             assert_eq!(s.ticks + s.skipped_ticks + s.idle_ticks, last + 1, "{s:?}");
         }
+    }
+
+    #[test]
+    fn a_pacer_resumed_after_the_epoch_counts_no_earlier_ticks() {
+        // The portal dialog took 10 s after the epoch.
+        let epoch = MediaEpoch::now();
+        let from = epoch.instant() + Duration::from_secs(10);
+        let mut p = FramePacer::resume(epoch, FrameRate::Fps60, from);
+        assert_eq!(p.next_tick_at(), from, "10 s is a tick: it is the first");
+        p.push(frame(64, 64));
+        let t = p.tick(from).unwrap();
+        assert_eq!((t.index, t.skipped, t.timestamp_us), (600, 0, 10_000_000));
+        let s = p.stats();
+        assert_eq!((s.ticks, s.skipped_ticks, s.idle_ticks), (1, 0, 0));
+        // Between two ticks: the next one after it.
+        let mut p = FramePacer::<YuvFrame>::resume(
+            epoch,
+            FrameRate::Fps30,
+            epoch.instant() + Duration::from_millis(10),
+        );
+        assert_eq!(
+            p.next_tick_at(),
+            epoch.instant() + Duration::from_nanos(33_333_333)
+        );
+        assert!(p
+            .tick(epoch.instant() + Duration::from_millis(20))
+            .is_none());
+        // Before the epoch: the first tick is the epoch.
+        let p = FramePacer::<YuvFrame>::resume(
+            epoch,
+            FrameRate::Fps60,
+            epoch.instant() - Duration::from_secs(1),
+        );
+        assert_eq!(p.next_tick_at(), epoch.instant());
+    }
+
+    #[test]
+    fn a_rate_change_carries_the_frame_and_keeps_timestamps_increasing() {
+        let (mut old, epoch) = pacer(FrameRate::Fps60);
+        old.push(frame(96, 64));
+        let mut last_ts = 0;
+        for _ in 0..61 {
+            let at = old.next_tick_at();
+            last_ts = old.tick(at).unwrap().timestamp_us;
+        }
+        // 61 ticks at 60 fps: the last at 1 s.
+        assert_eq!(old.last_tick_at(), Some(epoch + Duration::from_secs(1)));
+        assert_eq!(last_ts, 1_000_000);
+        let after = old.last_tick_at().unwrap() + Duration::from_nanos(1);
+        let mut new = FramePacer::resume(MediaEpoch::at(epoch), FrameRate::Fps30, after);
+        new.push(old.into_frame().expect("the frame is carried"));
+        let at = new.next_tick_at();
+        let t = new.tick(at).unwrap();
+        assert!(
+            t.timestamp_us > last_ts,
+            "{} after {last_ts}",
+            t.timestamp_us
+        );
+        assert_eq!((t.index, t.timestamp_us), (31, 1_033_333));
+        assert!(!t.repeated, "the carried frame is sent as new");
+        assert_eq!(
+            t.new_size,
+            Some(Resolution::new(96, 64)),
+            "the new pacer flags it"
+        );
+        assert_eq!(new.stats().skipped_ticks, 0);
+    }
+
+    #[test]
+    fn into_frame_prefers_the_waiting_frame() {
+        let (mut p, epoch) = pacer(FrameRate::Fps60);
+        assert!(
+            FramePacer::<YuvFrame>::new(MediaEpoch::at(epoch), FrameRate::Fps60)
+                .into_frame()
+                .is_none()
+        );
+        assert_eq!(p.last_tick_at(), None, "nothing sent yet");
+        p.push(frame(64, 64));
+        p.tick(epoch).unwrap();
+        p.push(frame(96, 64));
+        assert_eq!(
+            p.into_frame().unwrap().resolution(),
+            Resolution::new(96, 64)
+        );
     }
 
     #[test]

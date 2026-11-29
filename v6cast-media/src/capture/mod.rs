@@ -232,6 +232,21 @@ impl ScreenCapture {
         }
     }
 
+    /// Scales the following frames to `output`, for a preset change during
+    /// the session; frames already queued keep their size. The portal
+    /// session and the stream are not restarted.
+    pub fn set_output(&self, output: OutputSize) {
+        #[cfg(all(target_os = "linux", feature = "pipewire"))]
+        {
+            self.inner.set_output(output)
+        }
+        #[cfg(not(all(target_os = "linux", feature = "pipewire")))]
+        {
+            let _ = output;
+            match self.never {}
+        }
+    }
+
     /// Frames dropped because the consumer was too slow.
     pub fn dropped_frames(&self) -> u64 {
         #[cfg(all(target_os = "linux", feature = "pipewire"))]
