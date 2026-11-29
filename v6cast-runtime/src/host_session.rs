@@ -159,6 +159,9 @@ pub enum LeaveReason {
     SlowControl,
     /// The host stopped.
     HostStopped,
+    /// The host's task for this viewer failed (a panic: a bug in the host).
+    /// The viewer was removed and its connection closed; the others go on.
+    Failed,
 }
 
 /// What happened in the session.
@@ -424,6 +427,12 @@ impl Shared {
 
     async fn leave(&self, id: ViewerId, reason: LeaveReason) {
         self.registry.lock().await.retain(|r| r.id != id);
+        self.remove_viewer(id, reason);
+    }
+
+    /// The part of [`Shared::leave`] that does not wait. Does nothing for a
+    /// viewer already removed.
+    fn remove_viewer(&self, id: ViewerId, reason: LeaveReason) {
         let Some(viewer) = lock(&self.viewers).remove(&id) else {
             return;
         };
@@ -803,9 +812,57 @@ async fn accept(shared: Arc<Shared>, mut server: Server, mut stop: watch::Receiv
     server.close();
 }
 
+/// Removes a viewer whose task did not end normally: it panicked, or the
+/// runtime dropped it while shutting down. Without it the viewer would stay
+/// listed and in the fan-out, its connection open, with no `ViewerLeft`.
+struct ViewerGuard {
+    shared: Arc<Shared>,
+    id: ViewerId,
+    session: Arc<Session>,
+    /// Cleared once the task has removed the viewer itself.
+    armed: bool,
+}
+
+impl Drop for ViewerGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let reason = if *self.shared.stop.borrow() {
+            LeaveReason::HostStopped
+        } else {
+            LeaveReason::Failed
+        };
+        tracing::warn!("{}: its task ended abnormally, removing it", self.id);
+        self.session.close();
+        let id = self.id;
+        // The registry is an async lock; the panic may have happened while
+        // it was held, by a part of the task not dropped yet.
+        match self.shared.registry.try_lock() {
+            Ok(mut registry) => registry.retain(|r| r.id != id),
+            Err(_) => {
+                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                    let shared = Arc::clone(&self.shared);
+                    runtime.spawn(async move {
+                        shared.registry.lock().await.retain(|r| r.id != id);
+                    });
+                }
+                // Else the runtime is going away, the registry with it.
+            }
+        }
+        self.shared.remove_viewer(id, reason);
+    }
+}
+
 /// One viewer, from join to leave.
 async fn serve(shared: Arc<Shared>, session: Arc<Session>, mut stop: watch::Receiver<bool>) {
     let id = ViewerId(session.session_id());
+    let mut guard = ViewerGuard {
+        shared: Arc::clone(&shared),
+        id,
+        session: Arc::clone(&session),
+        armed: true,
+    };
     let info = ViewerInfo {
         id,
         name: session.peer_name().to_owned(),
@@ -864,4 +921,5 @@ async fn serve(shared: Arc<Shared>, session: Arc<Session>, mut stop: watch::Rece
         LeaveReason::SlowControl
     };
     shared.leave(id, reason).await;
+    guard.armed = false;
 }
