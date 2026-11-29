@@ -2208,7 +2208,6 @@ fn real_auto_backend_survives_a_join_and_request_storm_without_adjacent_idrs() {
 // ===========================================================================
 
 #[test]
-#[ignore = "bug: a panic in a viewer's task leaves it listed (and its connection open) forever, with no ViewerLeft"]
 fn a_viewer_whose_task_panicked_is_removed() {
     if !ipv6_or_skip() {
         return;
@@ -2231,10 +2230,23 @@ fn a_viewer_whose_task_panicked_is_removed() {
         "the panicked viewer to be removed",
         || viewer_names(&host) == vec!["good".to_string()],
     );
+    // The close reaches the viewer a moment after the host lists it gone.
     assert!(
-        boom.session.connection().close_reason().is_some(),
+        closed_within(&rt, &boom, Duration::from_secs(1)),
         "its connection is still open"
     );
+    // Only "boom" can leave as Failed.
+    wait_until(STEP, "its ViewerLeft event", || {
+        host.events().try_iter().any(|e| {
+            matches!(
+                e,
+                HostEvent::ViewerLeft {
+                    reason: LeaveReason::Failed,
+                    ..
+                }
+            )
+        })
+    });
     host.stop().unwrap();
 }
 
