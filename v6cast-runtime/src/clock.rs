@@ -99,6 +99,14 @@ impl ManualClock {
         }
     }
 
+    /// Threads blocked in `sleep_until` on this clock (test builds only).
+    #[cfg(test)]
+    pub(crate) fn sleepers(&self) -> usize {
+        self.state
+            .sleepers
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Moves the time forward by `by`. Time never goes back, as with
     /// `Instant`.
     ///

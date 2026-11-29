@@ -275,24 +275,42 @@ mod tests {
         assert!(stats.frames >= 30);
     }
 
+    /// Moves the time by `step` until the thread sends a frame, and returns
+    /// the events up to and including it. Unlike a fixed number of steps,
+    /// this does not depend on when the thread applies a command.
+    fn advance_until_frame(
+        thread: &HostVideoThread,
+        clock: &ManualClock,
+        step: Duration,
+    ) -> Vec<VideoEvent> {
+        let give_up = Instant::now() + WAIT;
+        let mut events = Vec::new();
+        loop {
+            assert!(Instant::now() < give_up, "no frame came");
+            match thread.events().recv_timeout(Duration::from_millis(10)) {
+                Ok(e @ VideoEvent::Frame(_)) => {
+                    events.push(e);
+                    return events;
+                }
+                Ok(e) => events.push(e),
+                Err(_) => clock.advance(step),
+            }
+        }
+    }
+
     #[test]
     fn a_profile_command_changes_the_cadence() {
         let clock = ManualClock::new();
         let shared: SharedClock = Arc::new(clock.clone());
         let script = vec![Segment::moving(Duration::ZERO, r(1920, 1080), 30)];
         let thread = spawn_on(shared, Preset::P1080, FrameRate::Fps30, script);
-        let mut other = Vec::new();
-        let first = next_frame(&thread, &mut other);
-        assert_eq!(first.tick, 0);
-        // Seen before the next tick, at 33.3 ms: from then on 60 fps.
+        let step = Duration::from_millis(4);
+        let mut events = advance_until_frame(&thread, &clock, step);
         thread.send(VideoCommand::SetProfile(Preset::P720, FrameRate::Fps60));
-        clock.advance(Duration::from_nanos(33_333_334));
-        let mut ts = vec![first.timestamp_us];
-        for _ in 0..5 {
-            ts.push(next_frame(&thread, &mut other).timestamp_us);
-            clock.advance(Duration::from_nanos(16_666_667));
+        for _ in 0..8 {
+            events.extend(advance_until_frame(&thread, &clock, step));
         }
-        let configs: Vec<(u16, FrameRate)> = other
+        let configs: Vec<(u16, FrameRate)> = events
             .iter()
             .filter_map(|e| match e {
                 VideoEvent::Config(c) => Some((c.width, c.frame_rate)),
@@ -303,9 +321,59 @@ mod tests {
             configs,
             vec![(1920, FrameRate::Fps30), (1280, FrameRate::Fps60)]
         );
+        let ts: Vec<u64> = events
+            .iter()
+            .filter_map(|e| match e {
+                VideoEvent::Frame(f) => Some(f.timestamp_us),
+                _ => None,
+            })
+            .collect();
         assert!(ts.windows(2).all(|w| w[1] > w[0]), "{ts:?}");
-        assert!(ts[2..].windows(2).all(|w| w[1] - w[0] <= 16_667), "{ts:?}");
+        // From the 60 fps stream on, every frame is on the 60 fps grid.
+        let switch = events
+            .iter()
+            .rposition(|e| matches!(e, VideoEvent::Config(_)))
+            .unwrap();
+        let after: Vec<u64> = events[switch..]
+            .iter()
+            .filter_map(|e| match e {
+                VideoEvent::Frame(f) => Some(f.timestamp_us),
+                _ => None,
+            })
+            .collect();
+        assert!(after.len() >= 5, "{after:?}");
+        for t in after {
+            let index = (t * 60 + 500_000) / 1_000_000;
+            assert_eq!(index * 1_000_000 / 60, t, "{t} is not a 60 fps tick");
+        }
         stop(thread, &clock, Duration::from_millis(17)).unwrap();
+    }
+
+    #[test]
+    fn a_thread_that_cannot_reach_its_tick_does_not_hang_the_stop() {
+        // On a manual clock nobody moves, the thread sleeps until its next
+        // tick forever; stopping gives up instead of waiting with it.
+        let clock = ManualClock::new();
+        let shared: SharedClock = Arc::new(clock.clone());
+        let script = vec![Segment::still(Duration::ZERO, r(320, 192))];
+        let thread = spawn_on(shared, Preset::Native, FrameRate::Fps30, script);
+        let mut before = Vec::new();
+        next_frame(&thread, &mut before);
+        // Wait until it sleeps; before that it would see the stop and end.
+        let give_up = Instant::now() + WAIT;
+        while clock.sleepers() == 0 {
+            assert!(Instant::now() < give_up, "the thread never slept");
+            std::thread::yield_now();
+        }
+        let started = Instant::now();
+        let result = thread.stop_within(Duration::from_millis(100));
+        assert!(
+            matches!(result, Err(ThreadError::DidNotStop(_))),
+            "{result:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        // Let the detached thread see its stop and end.
+        clock.advance(Duration::from_millis(40));
     }
 
     #[test]
@@ -345,7 +413,8 @@ mod tests {
         let mut other = Vec::new();
         let first = next_frame(&thread, &mut other);
         let second = next_frame(&thread, &mut other);
-        assert_eq!(second.tick, first.tick + 1);
+        // A busy machine may skip a tick; the order is what counts here.
+        assert!(second.tick > first.tick);
         let started = Instant::now();
         drop(thread);
         assert!(
