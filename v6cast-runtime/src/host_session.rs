@@ -55,7 +55,8 @@
 //! * **Leaving.** A viewer that closes, times out or breaks the protocol is
 //!   removed; the others are not affected.
 //! * **Stopping.** [`HostSession::stop`] stops the video thread, closes every
-//!   connection and the server, and shuts the runtime down, within a time
+//!   connection and the server, waits (up to 500 ms) until the viewers have
+//!   been sent their close frames, and shuts the runtime down, within a time
 //!   limit. Dropping the session does the same.
 //!
 //! What happens is reported as [`HostEvent`]s on a bounded queue
@@ -109,8 +110,9 @@ pub const PRESET_EVENT_INTERVAL: Duration = Duration::from_secs(1);
 const VIDEO_QUEUE: usize = 8;
 /// How often the bridge thread looks at the stop flag while no frame comes.
 const BRIDGE_POLL: Duration = Duration::from_millis(10);
-/// Time given to the connections' close frames before the runtime stops.
-const CLOSE_GRACE: Duration = Duration::from_millis(50);
+/// Longest wait, when stopping, for the viewers to be told: the server's
+/// connections drain for a few round trips after their close frames.
+const CLOSE_WAIT: Duration = Duration::from_millis(500);
 
 /// Wraps a viewer's datagram sink. **Unstable, for tests only**: network
 /// emulation (loss, a full buffer); a real session uses the QUIC connection
@@ -613,6 +615,8 @@ impl Shared {
 pub struct HostSession {
     shared: Arc<Shared>,
     runtime: Option<tokio::runtime::Runtime>,
+    /// Ends once the server is closed and its connections have drained.
+    accept: Option<tokio::task::JoinHandle<()>>,
     bridge: Option<JoinHandle<ThreadResult>>,
     bridge_stop: Arc<AtomicBool>,
     events: Receiver<HostEvent>,
@@ -684,10 +688,11 @@ impl HostSession {
                 .spawn(move || bridge(thread, video_tx, flag, shared))?
         };
         runtime.spawn(pump(Arc::clone(&shared), video_rx));
-        runtime.spawn(accept(Arc::clone(&shared), server, stop_rx));
+        let accept = runtime.spawn(accept(Arc::clone(&shared), server, stop_rx));
         Ok(Self {
             shared,
             runtime: Some(runtime),
+            accept: Some(accept),
             bridge: Some(bridge),
             bridge_stop,
             events,
@@ -781,9 +786,15 @@ impl HostSession {
                 // Blocking here would panic: let the runtime end on its own.
                 runtime.shutdown_background();
             } else {
+                // Until the viewers have been told, not a fixed time: on a
+                // starved CPU the close frames can take longer to go out.
                 let left = deadline.saturating_duration_since(Instant::now());
-                let grace = CLOSE_GRACE.min(left);
-                runtime.block_on(async move { tokio::time::sleep(grace).await });
+                let wait = CLOSE_WAIT.min(left);
+                if let Some(accept) = self.accept.take() {
+                    runtime.block_on(async move {
+                        let _ = tokio::time::timeout(wait, accept).await;
+                    });
+                }
                 runtime.shutdown_timeout(deadline.saturating_duration_since(Instant::now()));
             }
         }
@@ -885,6 +896,8 @@ async fn accept(shared: Arc<Shared>, mut server: Server, mut stop: watch::Receiv
         }
     }
     server.close();
+    // Until every viewer has been sent its close frame (bounded by stop).
+    server.wait_idle().await;
 }
 
 /// Queues a `StreamConfig` on a viewer's control stream. Only a viewer that
