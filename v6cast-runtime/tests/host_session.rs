@@ -24,6 +24,7 @@ use v6cast_protocol::{
     Codec, ControlMessage, Frame, KeyframeRequest, PresetRequest, Push, Reassembler, StreamConfig,
     TelemetryReport,
 };
+use v6cast_runtime::host_session::PRESET_EVENT_INTERVAL;
 use v6cast_runtime::source::output_for;
 use v6cast_runtime::{
     AutoEncoders, EncoderFactory, HostConfig, HostEvent, HostSession, HostVideo, LeaveReason,
@@ -549,6 +550,70 @@ fn a_preset_request_is_reported_not_applied() {
     assert_eq!(host.stream_config(), Some(before));
     let info = host.viewers().remove(0);
     assert_eq!((info.preset_requests, info.ignored_messages), (1, 1));
+    host.stop().unwrap();
+}
+
+#[test]
+fn preset_requests_in_a_burst_give_one_event_now_and_the_latest_later() {
+    if !ipv6_or_skip() {
+        return;
+    }
+    let host = HostSetup::new().start();
+    let rt = runtime();
+    let v = rt
+        .block_on(Viewer::connect(host.local_addr(), TOKEN, "picky"))
+        .unwrap();
+    let ask = |preset| {
+        ControlMessage::PresetRequest(PresetRequest {
+            preset,
+            frame_rate: FrameRate::Fps60,
+        })
+    };
+    let sent_at = Instant::now();
+    rt.block_on(async {
+        for preset in [Preset::P720, Preset::P1080, Preset::P1440] {
+            v.send(ask(preset)).await;
+        }
+    });
+    let is_preset = |e: &HostEvent| matches!(e, HostEvent::PresetRequested { .. });
+    let first = wait_event(&host, is_preset);
+    assert!(
+        matches!(
+            first,
+            HostEvent::PresetRequested {
+                preset: Preset::P720,
+                ..
+            }
+        ),
+        "{first:?}"
+    );
+    // The other two are held back; the latest is reported one interval
+    // after the first event.
+    let second = wait_event(&host, is_preset);
+    let took = sent_at.elapsed();
+    assert!(
+        matches!(
+            second,
+            HostEvent::PresetRequested {
+                preset: Preset::P1440,
+                ..
+            }
+        ),
+        "{second:?}"
+    );
+    assert!(took >= PRESET_EVENT_INTERVAL, "{took:?}");
+    std::thread::sleep(PRESET_EVENT_INTERVAL + Duration::from_millis(200));
+    let more: Vec<HostEvent> = host.events().try_iter().filter(is_preset).collect();
+    assert!(more.is_empty(), "{more:?}");
+    let info = host.viewers().remove(0);
+    assert_eq!(info.preset_requests, 3);
+    assert_eq!(
+        info.preset_request,
+        Some(PresetRequest {
+            preset: Preset::P1440,
+            frame_rate: FrameRate::Fps60,
+        })
+    );
     host.stop().unwrap();
 }
 

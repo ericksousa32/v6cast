@@ -2306,7 +2306,6 @@ fn a_stuck_join_does_not_delay_the_next_viewer() {
 }
 
 #[test]
-#[ignore = "design: PresetRequested is emitted per request, so one viewer fills the 64-event queue and later events (joins, leaves) are dropped"]
 fn a_preset_request_flood_does_not_hide_other_viewers_events() {
     if !ipv6_or_skip() {
         return;
