@@ -662,7 +662,8 @@ pub(crate) mod tests {
             fn set_output(&mut self, _output: OutputSize) {}
         }
         assert!(video.poll_source(&mut Endless).is_ok());
-        assert_eq!(video.stats().skipped_buffers, MAX_POLLS as u64);
+        // The literal, not MAX_POLLS: a change of the limit shows up here.
+        assert_eq!(video.stats().skipped_buffers, 8);
     }
 
     #[test]
