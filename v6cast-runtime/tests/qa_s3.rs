@@ -635,8 +635,9 @@ fn a_viewer_that_stops_reading_control_is_disconnected_after_the_config_timeout(
         // Everyone waits for the announce: the gap is about the timeout, not more.
         // (the reader is a thread of this test too: it gets slow when the CPU is)
         assert!(gap <= t + Duration::from_millis(2500), "gap {gap:?}");
+        // The fine viewer's session was closed by `finish`: it may be gone too.
         wait_until(STEP, "the stuck viewer to be removed", || {
-            viewer_names(&host) == vec!["fine".to_string()]
+            !viewer_names(&host).iter().any(|n| n.starts_with("slow"))
         });
         let mut reasons = left_reasons(&host);
         wait_until(STEP, "its ViewerLeft event", || {
@@ -691,8 +692,9 @@ fn several_stuck_viewers_cost_one_timeout_not_one_each() {
     eprintln!("5 stuck viewers closed within {spread:?} of each other; fine viewer's gap {gap:?}");
     assert!(spread < Duration::from_millis(300), "{spread:?}");
     assert!(gap < Duration::from_millis(3000), "{gap:?}");
+    // The fine viewer's session was closed by `finish`: it may be gone too.
     wait_until(STEP, "the stuck viewers to be removed", || {
-        viewer_names(&host) == vec!["fine".to_string()]
+        !viewer_names(&host).iter().any(|n| n.starts_with("slow"))
     });
     host.stop().unwrap();
 }
