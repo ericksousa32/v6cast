@@ -266,3 +266,424 @@ impl HostVideo {
         self.scheduler.stats()
     }
 }
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use v6cast_media::capture::OutputSize;
+    use v6cast_media::codec::h264::{sps_payloads, sps_resolution};
+    use v6cast_media::{EncodedFrame, YuvFrame};
+    use v6cast_net::GroupToken;
+
+    use super::*;
+    use crate::source::{output_for, Motion, Segment, SyntheticSource};
+    use crate::{Clock, ManualClock, SharedClock};
+
+    pub(crate) fn r(w: u32, h: u32) -> Resolution {
+        Resolution::new(w, h)
+    }
+
+    pub(crate) fn host_config(preset: Preset, rate: FrameRate) -> HostConfig {
+        let mut c = HostConfig::new(0, GroupToken::new([3u8; 16]).unwrap(), "host");
+        c.preset = preset;
+        c.frame_rate = rate;
+        c
+    }
+
+    /// An encoder stand-in: an IDR when asked (and for its first frame),
+    /// 1000 bytes for an IDR and 10 for a P frame; it fails the encodes
+    /// whose numbers are listed.
+    pub(crate) struct FakeEncoder {
+        config: EncoderConfig,
+        wants_idr: bool,
+        count: u64,
+        fail: Vec<u64>,
+    }
+
+    impl VideoEncoder for FakeEncoder {
+        fn backend(&self) -> Backend {
+            Backend::Software
+        }
+        fn config(&self) -> &EncoderConfig {
+            &self.config
+        }
+        fn encode(
+            &mut self,
+            frame: &YuvFrame,
+            timestamp_us: u64,
+        ) -> Result<Option<EncodedFrame>, CodecError> {
+            assert_eq!(frame.resolution(), self.config.resolution);
+            self.count += 1;
+            if self.fail.contains(&self.count) {
+                return Err(CodecError::Backend {
+                    backend: Backend::Software,
+                    message: "fake failure".into(),
+                });
+            }
+            let keyframe = std::mem::take(&mut self.wants_idr);
+            Ok(Some(EncodedFrame {
+                data: vec![0; if keyframe { 1000 } else { 10 }],
+                keyframe,
+                timestamp_us,
+            }))
+        }
+        fn request_keyframe(&mut self) {
+            self.wants_idr = true;
+        }
+        fn set_bitrate(&mut self, _bps: u32) -> Result<(), CodecError> {
+            Ok(())
+        }
+    }
+
+    /// Opens fake encoders and records their configs; sizes listed in
+    /// `refuse` fail to open, and `fail` goes to every encoder.
+    #[derive(Clone, Default)]
+    pub(crate) struct FakeEncoders {
+        pub opened: Arc<Mutex<Vec<EncoderConfig>>>,
+        pub refuse: Vec<Resolution>,
+        pub fail: Vec<u64>,
+    }
+
+    impl EncoderFactory for FakeEncoders {
+        fn open(&mut self, config: &EncoderConfig) -> Result<Box<dyn VideoEncoder>, CodecError> {
+            if self.refuse.contains(&config.resolution) {
+                return Err(CodecError::Unavailable("fake encoder for this size"));
+            }
+            self.opened.lock().unwrap().push(config.clone());
+            Ok(Box::new(FakeEncoder {
+                config: config.clone(),
+                wants_idr: true,
+                count: 0,
+                fail: self.fail.clone(),
+            }))
+        }
+    }
+
+    /// Wraps a factory and records the backend of each encoder it opens.
+    pub(crate) struct Recording<F> {
+        pub inner: F,
+        pub backends: Arc<Mutex<Vec<(Resolution, Backend)>>>,
+    }
+
+    impl<F: EncoderFactory> EncoderFactory for Recording<F> {
+        fn open(&mut self, config: &EncoderConfig) -> Result<Box<dyn VideoEncoder>, CodecError> {
+            let encoder = self.inner.open(config)?;
+            self.backends
+                .lock()
+                .unwrap()
+                .push((config.resolution, encoder.backend()));
+            Ok(encoder)
+        }
+    }
+
+    /// A host pipeline and a synthetic source on one manual clock.
+    pub(crate) struct Rig {
+        pub clock: ManualClock,
+        pub video: HostVideo,
+        pub source: SyntheticSource,
+    }
+
+    impl Rig {
+        pub(crate) fn new(
+            preset: Preset,
+            rate: FrameRate,
+            script: Vec<Segment>,
+            factory: Box<dyn EncoderFactory>,
+        ) -> Self {
+            let clock = ManualClock::new();
+            let shared: SharedClock = Arc::new(clock.clone());
+            let epoch = clock.epoch_now();
+            let config = host_config(preset, rate);
+            let video = HostVideo::new(&config, epoch, factory, clock.now());
+            let source = SyntheticSource::new(shared, epoch, script, output_for(preset));
+            Self {
+                clock,
+                video,
+                source,
+            }
+        }
+
+        /// Runs every tick due within `for_` from now, polling the source
+        /// before each, and returns all events.
+        pub(crate) fn run(&mut self, for_: Duration) -> Vec<VideoEvent> {
+            let end = self.clock.now() + for_;
+            let mut events = Vec::new();
+            loop {
+                let at = self.video.next_tick_at();
+                if at >= end {
+                    break;
+                }
+                self.clock
+                    .advance(at.saturating_duration_since(self.clock.now()));
+                self.video.poll_source(&mut self.source).unwrap();
+                events.extend(self.video.tick(self.clock.now()));
+            }
+            self.clock
+                .advance(end.saturating_duration_since(self.clock.now()));
+            events
+        }
+    }
+
+    pub(crate) fn frames(events: &[VideoEvent]) -> Vec<&EncodedVideo> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                VideoEvent::Frame(f) => Some(f),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(crate) fn configs(events: &[VideoEvent]) -> Vec<StreamConfig> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                VideoEvent::Config(c) => Some(*c),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn fake() -> (Box<dyn EncoderFactory>, FakeEncoders) {
+        let f = FakeEncoders::default();
+        (Box::new(f.clone()), f)
+    }
+
+    #[test]
+    fn a_still_screen_is_encoded_at_a_constant_cadence() {
+        let (factory, log) = fake();
+        let script = vec![Segment::still(Duration::ZERO, r(1280, 720))];
+        let mut rig = Rig::new(Preset::P720, FrameRate::Fps60, script, factory);
+        let events = rig.run(Duration::from_secs(5));
+        let out = frames(&events);
+        assert_eq!(out.len(), 300, "5 s at 60 fps from one captured frame");
+        for (n, f) in out.iter().enumerate() {
+            assert_eq!(f.tick, n as u64);
+            assert_eq!(f.timestamp_us, n as u64 * 1_000_000 / 60);
+            assert_eq!(f.repeated, n > 0);
+        }
+        let idrs: Vec<u64> = out.iter().filter(|f| f.keyframe).map(|f| f.tick).collect();
+        assert_eq!(idrs, vec![0, 120, 240], "an IDR every 2 s by the clock");
+        assert_eq!(configs(&events).len(), 1);
+        let opened = log.opened.lock().unwrap();
+        assert_eq!(opened.len(), 1);
+        assert_eq!(opened[0].resolution, r(1280, 720));
+        assert_eq!(
+            opened[0].keyframe_interval,
+            Duration::from_secs(4),
+            "the backstop"
+        );
+        assert_eq!(rig.video.stats().frames, 300);
+    }
+
+    #[test]
+    fn a_new_size_opens_a_new_encoder_announced_before_its_first_frame() {
+        let (factory, log) = fake();
+        let script = vec![
+            Segment::moving(Duration::from_secs(1), r(640, 368), 30),
+            Segment::moving(Duration::from_secs(1), r(1280, 720), 30),
+        ];
+        let mut rig = Rig::new(Preset::Native, FrameRate::Fps30, script, factory);
+        let events = rig.run(Duration::from_secs(2));
+        let sizes: Vec<(u16, u16)> = configs(&events)
+            .iter()
+            .map(|c| (c.width, c.height))
+            .collect();
+        assert_eq!(sizes, vec![(640, 368), (1280, 720)]);
+        // Each Config is directly followed by an IDR frame.
+        for (i, e) in events.iter().enumerate() {
+            if let VideoEvent::Config(c) = e {
+                assert_eq!(
+                    (c.preset, c.frame_rate, c.codec),
+                    (Preset::Native, FrameRate::Fps30, Codec::H264)
+                );
+                match &events[i + 1] {
+                    VideoEvent::Frame(f) => {
+                        assert!(f.keyframe, "the new stream starts with an IDR")
+                    }
+                    other => panic!("expected a frame after the config, got {other:?}"),
+                }
+            }
+        }
+        assert_eq!(log.opened.lock().unwrap().len(), 2);
+        assert_eq!(rig.video.stream_config().map(|c| c.width), Some(1280));
+    }
+
+    #[test]
+    fn empty_buffers_are_skipped_and_the_last_frame_repeats() {
+        let (factory, _) = fake();
+        let script = vec![
+            Segment::still(Duration::from_millis(500), r(640, 368)),
+            Segment {
+                duration: Duration::from_secs(1),
+                source: r(640, 368),
+                motion: Motion::EmptyBuffers { fps: 10 },
+            },
+            Segment::still(Duration::ZERO, r(640, 368)),
+        ];
+        let mut rig = Rig::new(Preset::Native, FrameRate::Fps30, script, factory);
+        let events = rig.run(Duration::from_secs(2));
+        assert_eq!(
+            frames(&events).len(),
+            60,
+            "every tick still produces a frame"
+        );
+        assert_eq!(
+            rig.video.stats().skipped_buffers,
+            10,
+            "one per empty buffer"
+        );
+        assert_eq!(configs(&events).len(), 1, "no new stream for bad buffers");
+    }
+
+    #[test]
+    fn an_error_that_ends_the_capture_is_returned() {
+        struct Gone;
+        impl VideoSource for Gone {
+            fn poll(&mut self) -> Result<Option<CapturedFrame>, CaptureError> {
+                Err(CaptureError::Closed)
+            }
+            fn set_output(&mut self, _output: OutputSize) {}
+        }
+        let (factory, _) = fake();
+        let clock = ManualClock::new();
+        let config = host_config(Preset::P720, FrameRate::Fps30);
+        let mut video = HostVideo::new(&config, clock.epoch_now(), factory, clock.now());
+        assert!(matches!(
+            video.poll_source(&mut Gone),
+            Err(CaptureError::Closed)
+        ));
+        // A source that never runs dry cannot hold the pipeline.
+        struct Endless;
+        impl VideoSource for Endless {
+            fn poll(&mut self) -> Result<Option<CapturedFrame>, CaptureError> {
+                Err(CaptureError::BadFrame("empty buffer"))
+            }
+            fn set_output(&mut self, _output: OutputSize) {}
+        }
+        assert!(video.poll_source(&mut Endless).is_ok());
+        assert_eq!(video.stats().skipped_buffers, MAX_POLLS as u64);
+    }
+
+    #[test]
+    fn a_size_without_an_encoder_is_dropped_until_the_size_changes() {
+        let log = FakeEncoders {
+            refuse: vec![r(200, 100)],
+            ..Default::default()
+        };
+        let script = vec![
+            Segment::moving(Duration::from_millis(500), r(200, 100), 30),
+            Segment::moving(Duration::from_millis(500), r(640, 368), 30),
+        ];
+        let mut rig = Rig::new(
+            Preset::Native,
+            FrameRate::Fps30,
+            script,
+            Box::new(log.clone()),
+        );
+        let events = rig.run(Duration::from_secs(1));
+        let failed = events
+            .iter()
+            .filter(|e| matches!(e, VideoEvent::OpenFailed { size, .. } if *size == r(200, 100)))
+            .count();
+        assert_eq!(failed, 1, "tried once, not at every tick");
+        let out = frames(&events);
+        assert_eq!(out.len(), 15, "only the 640x368 half is sent");
+        assert!(out[0].keyframe);
+        assert_eq!(rig.video.stats().open_errors, 1);
+    }
+
+    #[test]
+    fn a_failed_encode_is_reported_and_the_stream_goes_on() {
+        let log = FakeEncoders {
+            fail: vec![5],
+            ..Default::default()
+        };
+        let script = vec![Segment::still(Duration::ZERO, r(640, 368))];
+        let mut rig = Rig::new(Preset::Native, FrameRate::Fps30, script, Box::new(log));
+        let events = rig.run(Duration::from_secs(1));
+        assert_eq!(frames(&events).len(), 29);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, VideoEvent::EncodeFailed(_)))
+                .count(),
+            1
+        );
+        assert_eq!(rig.video.stats().encode_errors, 1);
+    }
+
+    #[test]
+    fn a_keyframe_request_is_served_after_the_spacing() {
+        let (factory, _) = fake();
+        let script = vec![Segment::still(Duration::ZERO, r(640, 368))];
+        let mut rig = Rig::new(Preset::Native, FrameRate::Fps30, script, factory);
+        rig.run(Duration::from_millis(100));
+        rig.video.request_keyframe();
+        let events = rig.run(Duration::from_secs(1));
+        let idrs: Vec<u64> = frames(&events)
+            .iter()
+            .filter(|f| f.keyframe)
+            .map(|f| f.tick)
+            .collect();
+        assert_eq!(idrs, vec![15], "500 ms after the first IDR");
+    }
+
+    #[test]
+    fn repeated_frames_of_a_still_screen_are_small() {
+        let script = vec![Segment::still(Duration::ZERO, r(640, 368))];
+        let factory = Box::new(AutoEncoders(BackendPreference::SoftwareOnly));
+        let mut rig = Rig::new(Preset::Native, FrameRate::Fps30, script, factory);
+        let events = rig.run(Duration::from_secs(1));
+        let out = frames(&events);
+        assert_eq!(out.len(), 30);
+        let idr = out[0].data.len();
+        assert!(out[0].keyframe && idr > 2000, "IDR of {idr} bytes");
+        for f in &out[1..] {
+            assert!(f.repeated && !f.keyframe);
+            assert!(
+                f.data.len() < 200,
+                "repeat at tick {} is {} bytes",
+                f.tick,
+                f.data.len()
+            );
+        }
+    }
+
+    #[test]
+    fn a_window_shrunk_below_320x192_is_encoded_in_software() {
+        // Real encoders. With a VA-API device (the container with /dev/dri)
+        // the 640x368 part may run on VA-API; 200x100 never does.
+        let backends = Arc::new(Mutex::new(Vec::new()));
+        let factory = Box::new(Recording {
+            inner: AutoEncoders(BackendPreference::Auto),
+            backends: Arc::clone(&backends),
+        });
+        let script = vec![
+            Segment::moving(Duration::from_millis(500), r(640, 368), 30),
+            Segment::moving(Duration::from_millis(500), r(200, 100), 30),
+        ];
+        let mut rig = Rig::new(Preset::Native, FrameRate::Fps30, script, factory);
+        let events = rig.run(Duration::from_secs(1));
+        let opened = backends.lock().unwrap().clone();
+        assert_eq!(opened.len(), 2, "{opened:?}");
+        assert_eq!(opened[1], (r(200, 100), Backend::Software));
+        let vaapi = v6cast_media::codec::probe()
+            .iter()
+            .any(|c| c.backend == Backend::Vaapi && c.encode);
+        if vaapi {
+            assert_eq!(opened[0], (r(640, 368), Backend::Vaapi));
+        }
+        // The first 200x100 frame is an IDR whose SPS says 200x100.
+        let small = frames(&events)
+            .into_iter()
+            .find(|f| f.backend == Backend::Software && f.keyframe && f.tick >= 15)
+            .expect("an IDR for the small window");
+        assert_eq!(
+            sps_resolution(sps_payloads(&small.data)[0]),
+            Some(r(200, 100))
+        );
+    }
+}
