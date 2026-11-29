@@ -1797,7 +1797,6 @@ fn assert_contiguous(frames: &[Frame], who: &str) {
 }
 
 #[test]
-#[ignore = "bug: a viewer that closes while its StreamConfig is being written is reported as SlowControl (about 1 run in 3); run with --ignored"]
 fn a_viewer_that_closes_right_after_connecting_is_not_reported_as_slow() {
     if !ipv6_or_skip() {
         return;
