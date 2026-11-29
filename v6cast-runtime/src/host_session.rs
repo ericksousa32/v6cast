@@ -617,7 +617,9 @@ impl std::fmt::Debug for HostSession {
 
 impl HostSession {
     /// Listens on `config.bind` and starts sending `video`, fed by `source`
-    /// on `clock`. Call it from a plain thread, not inside an async context.
+    /// on `clock`. Call it from a plain thread: inside an async context it
+    /// returns [`RuntimeError::AsyncContext`] (the session owns a runtime,
+    /// which cannot be blocked on or dropped there).
     pub fn start(
         config: &HostConfig,
         settings: SessionSettings,
@@ -625,6 +627,9 @@ impl HostSession {
         source: Box<dyn VideoSource>,
         clock: SharedClock,
     ) -> Result<Self, RuntimeError> {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            return Err(RuntimeError::AsyncContext);
+        }
         config.validate()?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)

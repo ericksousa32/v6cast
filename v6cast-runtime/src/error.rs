@@ -48,6 +48,10 @@ pub enum RuntimeError {
     /// A thread or the async runtime could not start.
     #[error("I/O: {0}")]
     Io(#[from] std::io::Error),
+    /// A blocking API (`HostSession::start`) was called inside an async
+    /// context; it needs a plain thread.
+    #[error("called inside an async context; call it from a plain thread")]
+    AsyncContext,
 }
 
 /// Result of the runtime.
