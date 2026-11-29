@@ -14,11 +14,11 @@ v6cast is being built in four stages (see the technical plan in the issue tracke
 | 1 | Network engine: wire format, QUIC over IPv6, group-token auth, IPv6 discovery, telemetry | Code done; the real Fedora–Windows test is not done yet |
 | 2A | Media pipeline on Linux: capture, scaling, H.264 encode/decode, rendering, conditional audio | Code done and tested in a container; live capture not yet tested on a real session |
 | 2B | Hardware H.264 and capture on Windows (NVIDIA, Intel, AMD) | Deferred: no Windows GPU hardware to test on; software encoding is used on Windows. See [Windows hardware acceleration](docs/windows-hardware-acceleration.md) |
-| 3 | Runtime: connects the network engine to the media pipeline | Not implemented |
+| 3 | Runtime: connects the network engine to the media pipeline | S0, S1 and S2 merged in dev (host video pipeline; manual test only, no network session yet); S3 and later pending |
 | 4 | Graphical interface | Not implemented |
 
 Today the repository contains the network engine, the Linux media pipeline (see
-[Media pipeline](#media-pipeline)) and skeletons for the other crates.
+[Media pipeline](#media-pipeline)), the host video pipeline of Stage 3 and a skeleton for the interface.
 There is no working screen-sharing application yet.
 
 ## Supported platforms
@@ -35,7 +35,7 @@ The code is a Cargo workspace with five crates:
 | `v6cast-protocol` | Binary wire format: media datagram header, control messages, frame fragmentation and reassembly. No I/O, no async. | Implemented |
 | `v6cast-net` | Network engine: QUIC (`quinn`) server and client over IPv6-only sockets, multi-viewer fan-out, IPv6 discovery, telemetry | Implemented |
 | `v6cast-media` | Screen/window capture, scaling, H.264 codec, local rendering | Linux implemented (Stage 2A) |
-| `v6cast-runtime` | Ties the network and media crates together, session management | Skeleton (Stage 3) |
+| `v6cast-runtime` | Ties the network and media crates together, session management | Host video pipeline (Stage 3, S0–S2 merged); no network session yet |
 | `v6cast-ui` | Graphical interface | Skeleton (Stage 4) |
 
 ### Transport
@@ -177,7 +177,7 @@ Automated tests cannot pick a screen, so there is a manual program,
 dev/build-manual-tests.sh
 ```
 
-This writes `target/manual/capture_portal`. Run it on the host, in your Wayland session
+This writes `target/manual/capture_portal` and `target/manual/host_pipeline`. Run the first on the host, in your Wayland session
 (it needs only `libpipewire-0.3`, `libstdc++` and glibc, which a normal desktop has):
 
 ```bash
@@ -187,6 +187,39 @@ target/manual/capture_portal --window --preset 720p --seconds 10
 The portal shows its own picker. The program writes `first-frame.y4m` and `capture.h264` to
 `v6cast-capture/` (or `--out`), and prints the frame rate, dropped frames and whether the
 timestamps were strictly increasing. Play the files with `mpv`.
+
+### Host pipeline manual test
+
+`v6cast-runtime/examples/host_pipeline.rs` runs the host video path with real capture: portal
+capture, a fixed-rate pacer, the encoder and the system clock. It sends nothing over the
+network. `dev/build-manual-tests.sh` builds it together with the capture test. Run it on the
+host, in your Wayland session:
+
+```bash
+target/manual/host_pipeline                                   # monitor, 1080p60, 10 s
+target/manual/host_pipeline --window --seconds 20 --switch 720p:30
+```
+
+Options:
+
+- `--monitor` or `--window` (default `--monitor`);
+- `--preset 720p|1080p|1440p|native` (default `1080p`) and `--fps 30|60` (default `60`);
+- `--seconds N` (default `10`);
+- `--switch PRESET:FPS` changes the preset and frame rate halfway through;
+- `--software` uses openh264 only;
+- `--out DIR` (default `v6cast-host`) receives `host.h264`, playable with `mpv`.
+
+Every second it prints the frames sent, how many were repeats of a still screen, the
+keyframes and the bitrate. On a still window the frame rate should stay at the target (with
+repeats), a keyframe should arrive about every 2 seconds, and the switch should print a new
+stream line.
+
+Known limits:
+
+- On a still screen the preset change only takes effect when the screen next changes,
+  because compositors send no frames until then.
+- Live capture and a live change of the capture size on PipeWire have not been validated on a
+  real session yet.
 
 ### Status
 
