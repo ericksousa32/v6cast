@@ -291,14 +291,24 @@ struct Viewer {
     preset_unreported: bool,
 }
 
+/// The stream being sent.
+#[derive(Debug, Clone, Copy, Default)]
+struct Stream {
+    config: Option<StreamConfig>,
+    /// Counts the streams started, so that a joining viewer can tell one
+    /// started while it was being sent the config of the one before.
+    generation: u64,
+}
+
 struct Shared {
     settings: SessionSettings,
     fanout: Arc<FanOut<ViewerSink>>,
     /// Viewers in the fan-out. Its lock orders joins against stream changes:
-    /// whoever holds it sees `stream` and the list consistently.
+    /// whoever holds it sees `stream` and the list consistently (see
+    /// [`Shared::join`]).
     registry: tokio::sync::Mutex<Vec<Registered>>,
     /// Changed only while holding `registry`.
-    stream: Mutex<Option<StreamConfig>>,
+    stream: Mutex<Stream>,
     viewers: Mutex<HashMap<ViewerId, Viewer>>,
     cover: Mutex<KeyframeCover>,
     stats: Mutex<SessionStats>,
@@ -356,7 +366,11 @@ impl Shared {
     /// A new stream: every viewer gets its config before its first frame.
     async fn announce(&self, config: StreamConfig) {
         let mut registry = self.registry.lock().await;
-        *lock(&self.stream) = Some(config);
+        {
+            let mut stream = lock(&self.stream);
+            stream.config = Some(config);
+            stream.generation += 1;
+        }
         let mut sends = JoinSet::new();
         for r in registry.iter() {
             let (id, session) = (r.id, Arc::clone(&r.session));
@@ -391,18 +405,54 @@ impl Shared {
 
     /// Adds a viewer to the fan-out after its `StreamConfig`. The reason to
     /// leave if it did not take the config.
+    ///
+    /// The config is written before taking the registry lock, so a viewer
+    /// that does not read holds up nobody but itself (the lock would
+    /// otherwise queue every join and stream change behind its timeout). A
+    /// stream that starts meanwhile is announced without this viewer, which
+    /// is not registered yet: the generation tells, and the new config is
+    /// then written under the lock, before registering. Either way the
+    /// viewer is added to the fan-out with the current config queued, and
+    /// every later stream change finds it in the registry.
     async fn join(&self, id: ViewerId, session: &Arc<Session>) -> Result<(), LeaveReason> {
-        let mut registry = self.registry.lock().await;
+        let written = *lock(&self.stream);
+        if let Some(config) = written.config {
+            self.join_config(id, session, config).await?;
+        }
+        let registry = self.registry.lock().await;
         let current = *lock(&self.stream);
-        if let Some(config) = current {
-            if let Err(reason) = self.send_config(session, config).await {
-                drop(registry);
-                if reason == LeaveReason::SlowControl {
-                    self.kick(id, session, reason);
-                }
-                return Err(reason);
+        if current.generation != written.generation {
+            if let Some(config) = current.config {
+                // Rare (a stream change during the write): one more write,
+                // under the lock, so no later change can pass it.
+                self.join_config(id, session, config).await?;
             }
         }
+        self.register(id, session, registry);
+        Ok(())
+    }
+
+    /// `send_config` for a joining viewer, disconnecting it if it is slow.
+    async fn join_config(
+        &self,
+        id: ViewerId,
+        session: &Session,
+        config: StreamConfig,
+    ) -> Result<(), LeaveReason> {
+        let sent = self.send_config(session, config).await;
+        if sent == Err(LeaveReason::SlowControl) {
+            self.kick(id, session, LeaveReason::SlowControl);
+        }
+        sent
+    }
+
+    /// Adds a viewer that has the current config to the fan-out.
+    fn register(
+        &self,
+        id: ViewerId,
+        session: &Arc<Session>,
+        mut registry: tokio::sync::MutexGuard<'_, Vec<Registered>>,
+    ) {
         let sink: Arc<dyn DatagramSink> = match &self.settings.sink {
             Some(wrap) => wrap(Arc::clone(session)),
             None => Arc::clone(session) as Arc<dyn DatagramSink>,
@@ -420,7 +470,6 @@ impl Shared {
         }
         // The fan-out holds this viewer's video until an IDR.
         self.ask_keyframe();
-        Ok(())
     }
 
     async fn leave(&self, id: ViewerId, reason: LeaveReason) {
@@ -588,7 +637,7 @@ impl HostSession {
             settings,
             fanout: Arc::new(FanOut::new()),
             registry: tokio::sync::Mutex::new(Vec::new()),
-            stream: Mutex::new(None),
+            stream: Mutex::new(Stream::default()),
             viewers: Mutex::new(HashMap::new()),
             cover: Mutex::new(KeyframeCover::new()),
             stats: Mutex::new(SessionStats::default()),
@@ -645,7 +694,7 @@ impl HostSession {
 
     /// The stream being sent, if one started.
     pub fn stream_config(&self) -> Option<StreamConfig> {
-        *lock(&self.shared.stream)
+        lock(&self.shared.stream).config
     }
 
     /// Viewers connected now, by id.
