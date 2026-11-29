@@ -19,6 +19,14 @@
 //!   one);
 //! * the [`KeyframeScheduler`] decides when to force an IDR; its encoder
 //!   backstop is the encoder's own keyframe period;
+//! * [`HostVideo::set_profile`] changes the preset or frame rate during the
+//!   session (only the host does, decision D6): the source is told the new
+//!   output size, a rate change replaces the pacer on the same timeline
+//!   (after its last tick, carrying the frame), and the encoder is rebuilt
+//!   for the new profile. Frames captured before a preset change keep the
+//!   old encoder until frames of the new size arrive, so the change opens
+//!   one encoder, not two. On a still screen that can take until the next
+//!   screen update: compositors send nothing until something changes;
 //! * per-buffer capture errors and single encode errors are counted and the
 //!   stream goes on; an encoder that cannot be opened for a size drops the
 //!   frames of that size until the size changes.
@@ -40,7 +48,7 @@ use v6cast_protocol::{Codec, StreamConfig};
 use crate::config::HostConfig;
 use crate::keyframe::{KeyframeScheduler, KeyframeStats};
 use crate::pacer::{FramePacer, PacerStats};
-use crate::source::{is_transient, VideoSource};
+use crate::source::{is_transient, output_for, VideoSource};
 
 /// Opens encoders for the host pipeline.
 pub trait EncoderFactory: Send {
@@ -101,9 +109,17 @@ pub struct HostVideoStats {
     pub skipped_buffers: u64,
 }
 
+/// What an encoder was opened for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Profile {
+    size: Resolution,
+    preset: Preset,
+    rate: FrameRate,
+}
+
 struct OpenEncoder {
     encoder: Box<dyn VideoEncoder>,
-    size: Resolution,
+    profile: Profile,
 }
 
 /// Most frames taken from a source in one poll, so a source that never runs
@@ -112,14 +128,17 @@ const MAX_POLLS: usize = 64;
 
 /// The host's video pipeline. See the module docs.
 pub struct HostVideo {
+    epoch: MediaEpoch,
     preset: Preset,
     frame_rate: FrameRate,
     pacer: FramePacer<CapturedFrame>,
+    /// Counters of the pacers replaced by rate changes.
+    earlier_pacers: PacerStats,
     scheduler: KeyframeScheduler,
     factory: Box<dyn EncoderFactory>,
     encoder: Option<OpenEncoder>,
-    /// Size for which no encoder opened; not retried until the size changes.
-    failed_size: Option<Resolution>,
+    /// Profile for which no encoder opened; not retried until it changes.
+    failed: Option<Profile>,
     stream: Option<StreamConfig>,
     stats: HostVideoStats,
 }
@@ -134,13 +153,15 @@ impl HostVideo {
         now: Instant,
     ) -> Self {
         Self {
+            epoch,
             preset: config.preset,
             frame_rate: config.frame_rate,
             pacer: FramePacer::resume(epoch, config.frame_rate, now),
+            earlier_pacers: PacerStats::default(),
             scheduler: KeyframeScheduler::from_config(config),
             factory,
             encoder: None,
-            failed_size: None,
+            failed: None,
             stream: None,
             stats: HostVideoStats::default(),
         }
@@ -174,6 +195,41 @@ impl HostVideo {
         self.scheduler.request();
     }
 
+    /// Changes the preset and frame rate at `now`. `source` is told the new
+    /// output size; see the module docs for how the stream follows.
+    pub fn set_profile(
+        &mut self,
+        preset: Preset,
+        rate: FrameRate,
+        source: &mut dyn VideoSource,
+        now: Instant,
+    ) {
+        if preset != self.preset {
+            source.set_output(output_for(preset));
+            self.preset = preset;
+        }
+        if rate != self.frame_rate {
+            // Start after the old pacer's last tick, so timestamps keep
+            // increasing, and hand it the frame to send.
+            let after = self.pacer.last_tick_at().map_or(now, |last| {
+                now.max(last + std::time::Duration::from_nanos(1))
+            });
+            let new = FramePacer::resume(self.epoch, rate, after);
+            let old = std::mem::replace(&mut self.pacer, new);
+            let s = old.stats();
+            let e = &mut self.earlier_pacers;
+            e.ticks += s.ticks;
+            e.repeated += s.repeated;
+            e.dropped_frames += s.dropped_frames;
+            e.skipped_ticks += s.skipped_ticks;
+            e.idle_ticks += s.idle_ticks;
+            if let Some(frame) = old.into_frame() {
+                self.pacer.push(frame);
+            }
+            self.frame_rate = rate;
+        }
+    }
+
     /// When the next tick is due.
     pub fn next_tick_at(&self) -> Instant {
         self.pacer.next_tick_at()
@@ -186,8 +242,22 @@ impl HostVideo {
             return events;
         };
         let size = tick.frame.frame.resolution();
-        if self.encoder.as_ref().map(|e| e.size) != Some(size) {
-            if self.failed_size == Some(size) {
+        let wanted = Profile {
+            size,
+            preset: self.preset,
+            rate: self.frame_rate,
+        };
+        // A frame captured before a preset change: its size is not what the
+        // current preset gives for its source.
+        let stale = output_for(self.preset)
+            .for_source(tick.frame.source_size)
+            .is_ok_and(|expected| expected != size);
+        let keep = self
+            .encoder
+            .as_ref()
+            .is_some_and(|e| e.profile == wanted || (stale && e.profile.size == size));
+        if !keep {
+            if self.failed == Some(wanted) {
                 return events;
             }
             let mut config =
@@ -196,8 +266,11 @@ impl HostVideo {
             match self.factory.open(&config) {
                 Ok(encoder) => {
                     self.stats.encoders_opened += 1;
-                    self.encoder = Some(OpenEncoder { encoder, size });
-                    self.failed_size = None;
+                    self.encoder = Some(OpenEncoder {
+                        encoder,
+                        profile: wanted,
+                    });
+                    self.failed = None;
                     let stream = StreamConfig {
                         preset: self.preset,
                         frame_rate: self.frame_rate,
@@ -213,7 +286,7 @@ impl HostVideo {
                     self.stats.open_errors += 1;
                     self.encoder = None;
                     self.stream = None;
-                    self.failed_size = Some(size);
+                    self.failed = Some(wanted);
                     events.push(VideoEvent::OpenFailed { size, error });
                     return events;
                 }
@@ -258,8 +331,21 @@ impl HostVideo {
         self.stats
     }
 
+    /// Pacer counters, including pacers replaced by rate changes.
     pub fn pacer_stats(&self) -> PacerStats {
-        self.pacer.stats()
+        let (a, b) = (self.earlier_pacers, self.pacer.stats());
+        PacerStats {
+            ticks: a.ticks + b.ticks,
+            repeated: a.repeated + b.repeated,
+            dropped_frames: a.dropped_frames + b.dropped_frames,
+            skipped_ticks: a.skipped_ticks + b.skipped_ticks,
+            idle_ticks: a.idle_ticks + b.idle_ticks,
+        }
+    }
+
+    /// The current preset and frame rate.
+    pub fn profile(&self) -> (Preset, FrameRate) {
+        (self.preset, self.frame_rate)
     }
 
     pub fn keyframe_stats(&self) -> KeyframeStats {
