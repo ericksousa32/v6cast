@@ -117,7 +117,13 @@ pub struct SyntheticSource {
     /// Segment and capture number of the last event handed over.
     last: Option<(usize, u64)>,
     frames: u64,
+    /// Pictures drawn so far, by size and variant: drawing a 1080p picture
+    /// pixel by pixel is slow in a debug build, copying one is not.
+    pictures: Vec<((Resolution, u64), YuvFrame)>,
 }
+
+/// Pictures the synthetic source keeps.
+const KEPT_PICTURES: usize = 4;
 
 impl SyntheticSource {
     /// Plays `script` from the clock's current time; timestamps count from
@@ -142,6 +148,7 @@ impl SyntheticSource {
             output,
             last: None,
             frames: 0,
+            pictures: Vec::new(),
         }
     }
 
@@ -161,6 +168,20 @@ impl SyntheticSource {
             begin = end;
         }
         unreachable!("the script is never empty")
+    }
+
+    /// The picture of `size` for `variant`, drawn once and then copied.
+    fn cached_picture(&mut self, size: Resolution, variant: u64) -> Result<YuvFrame, CaptureError> {
+        let key = (size, variant);
+        if let Some((_, picture)) = self.pictures.iter().find(|(k, _)| *k == key) {
+            return Ok(picture.clone());
+        }
+        let picture = Self::picture(size, variant)?;
+        if self.pictures.len() == KEPT_PICTURES {
+            self.pictures.remove(0);
+        }
+        self.pictures.push((key, picture.clone()));
+        Ok(picture)
     }
 
     /// A frame of `size`: a diagonal gradient that moves with `n`.
@@ -201,8 +222,10 @@ impl VideoSource for SyntheticSource {
             return Err(CaptureError::BadFrame("empty buffer"));
         }
         let size = self.output.for_source(segment.source)?;
-        let n = if fps.is_some() { capture } else { 0 };
-        let frame = Self::picture(size, n + index as u64 * 1000)?;
+        // A moving picture alternates between two variants, so every frame
+        // differs from the one before; each segment has its own pair.
+        let n = if fps.is_some() { capture % 2 } else { 0 };
+        let frame = self.cached_picture(size, n + index as u64 * 2)?;
         self.frames += 1;
         let us = now.saturating_duration_since(self.epoch).as_micros();
         Ok(Some(CapturedFrame {
