@@ -492,7 +492,14 @@ fn telemetry_reports_are_kept_per_viewer() {
     };
     assert_eq!(info.telemetry, Some(report));
     assert!(info.telemetry_at.is_some());
-    let other = host.viewers().into_iter().find(|v| v.name == "b").unwrap();
+    // `connect` returns at the handshake; the host may not list "b" yet.
+    let other = loop {
+        if let Some(v) = host.viewers().into_iter().find(|v| v.name == "b") {
+            break v;
+        }
+        assert!(Instant::now() < deadline, "viewer b never joined");
+        std::thread::sleep(Duration::from_millis(5));
+    };
     assert_eq!(other.telemetry, None);
     drop(b);
     host.stop().unwrap();
