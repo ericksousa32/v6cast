@@ -11,6 +11,7 @@ description = "v6cast: runtime that connects the network engine to the media pip
 v6cast-protocol = { path = "../v6cast-protocol" }
 v6cast-net = { path = "../v6cast-net" }
 v6cast-media = { path = "../v6cast-media" }
+bytes = "1.12.2"
 thiserror = "2.0.21"
 tracing = "0.1.44"
 

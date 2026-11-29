@@ -33,6 +33,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod broadcast;
 pub mod clock;
 pub mod config;
 pub mod error;
@@ -43,6 +44,7 @@ pub mod keyframe_cover;
 pub mod pacer;
 pub mod source;
 
+pub use broadcast::{BroadcastStats, SentFrame, VideoBroadcaster};
 pub use clock::{Clock, ManualClock, SharedClock, SystemClock};
 pub use config::{HostConfig, ViewerConfig};
 pub use error::{ConfigError, Result, RuntimeError};
