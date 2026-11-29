@@ -415,6 +415,20 @@ async fn read_frame(recv: &mut quinn::RecvStream) -> Result<ControlMessage, Stri
     ControlMessage::decode_body(&body).map_err(|e| e.to_string())
 }
 
+/// A client endpoint on `[::1]`. Not `quinn::Endpoint::client`, which
+/// makes the socket dual-stack: on the Windows CI runner that endpoint fails
+/// with os error 10022 (invalid argument). A plain IPv6-only socket works
+/// there, like the one `v6cast-net` binds.
+fn raw_endpoint() -> std::io::Result<quinn::Endpoint> {
+    let socket = std::net::UdpSocket::bind(SocketAddr::V6(loopback(0)))?;
+    quinn::Endpoint::new(
+        quinn::EndpointConfig::default(),
+        None,
+        socket,
+        Arc::new(quinn::TokioRuntime),
+    )
+}
+
 impl Raw {
     /// Connects and sends a Hello. `window`: this side's stream receive
     /// window in bytes (`None`: the default).
@@ -442,8 +456,7 @@ impl Raw {
             t.stream_receive_window(quinn::VarInt::from_u32(w));
         }
         cfg.transport_config(Arc::new(t));
-        let mut ep =
-            quinn::Endpoint::client(SocketAddr::V6(loopback(0))).map_err(|e| e.to_string())?;
+        let mut ep = raw_endpoint().map_err(|e| e.to_string())?;
         ep.set_default_client_config(cfg);
         let conn = ep
             .connect(SocketAddr::V6(loopback(host.port())), "v6cast")
@@ -814,7 +827,7 @@ fn nothing_is_sent_to_a_peer_that_did_not_authenticate() {
             .with_no_client_auth();
         tls.alpn_protocols = vec![b"v6cast/1".to_vec()];
         let cfg = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
-        let mut ep = quinn::Endpoint::client(SocketAddr::V6(loopback(0))).unwrap();
+        let mut ep = raw_endpoint().unwrap();
         ep.set_default_client_config(cfg);
         let conn = ep
             .connect(SocketAddr::V6(loopback(addr.port())), "v6cast")
