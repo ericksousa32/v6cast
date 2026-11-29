@@ -18,8 +18,9 @@
 //!   keyframe spacing (D8, 500 ms) has passed since the last one, otherwise
 //!   when it passes. A wrong token never gets this far: `v6cast-net` closes
 //!   the connection during the handshake.
-//! * **Stream changes.** When the pipeline starts a new stream (size, preset
-//!   or rate change), every viewer is sent the new `StreamConfig` before the
+//! * **Stream changes.** When the pipeline starts a new stream (a new
+//!   capture size, or a preset or rate change by [`HostSession::set_profile`]),
+//!   every viewer is sent the new `StreamConfig` before the
 //!   stream's first frame, an IDR, is broadcast. Control messages and
 //!   datagrams travel separately, so "before" means queued first; a viewer
 //!   still has to cope with an IDR that overtakes its `StreamConfig`.
@@ -537,6 +538,22 @@ impl HostSession {
 
     pub fn events(&self) -> &Receiver<HostEvent> {
         &self.events
+    }
+
+    /// Changes the preset and frame rate of the stream; only the host does
+    /// (D6). The pipeline rebuilds the encoder when the new frames come, and
+    /// every viewer is sent the new `StreamConfig` before the new stream's
+    /// first frame, an IDR.
+    pub fn set_profile(&self, preset: Preset, frame_rate: FrameRate) {
+        let _ = self
+            .shared
+            .commands
+            .send(VideoCommand::SetProfile(preset, frame_rate));
+    }
+
+    /// Asks for an IDR for everyone, within the keyframe spacing.
+    pub fn request_keyframe(&self) {
+        self.shared.ask_keyframe();
     }
 
     /// The stream being sent, if one started.

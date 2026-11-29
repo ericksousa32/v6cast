@@ -539,3 +539,67 @@ fn a_preset_request_is_reported_not_applied() {
     assert_eq!((info.preset_requests, info.ignored_messages), (1, 1));
     host.stop().unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// Profile changes by the host
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_profile_change_reaches_every_viewer_before_its_frames() {
+    if !ipv6_or_skip() {
+        return;
+    }
+    let mut setup = HostSetup::new();
+    setup.preset = Preset::P1080;
+    setup.script = vec![Segment::moving(Duration::ZERO, r(1920, 1080), 30)];
+    let host = setup.start();
+    let rt = runtime();
+    let addr = host.local_addr();
+    let mut viewers: Vec<Viewer> = ["a", "b"]
+        .iter()
+        .map(|n| rt.block_on(Viewer::connect(addr, TOKEN, n)).unwrap())
+        .collect();
+    for v in &mut viewers {
+        let Got::Config(c) = rt.block_on(v.next()) else {
+            panic!("config first")
+        };
+        assert_eq!((c.width, c.height), (1920, 1080));
+        assert!(rt.block_on(v.next_frame()).flags.is_keyframe());
+    }
+    host.set_profile(Preset::P720, FrameRate::Fps60);
+    let want = StreamConfig {
+        preset: Preset::P720,
+        frame_rate: FrameRate::Fps60,
+        width: 1280,
+        height: 720,
+        codec: Codec::H264,
+    };
+    for v in &mut viewers {
+        // Frames of the old stream, then the new config, then its IDR and
+        // only frames of the new size.
+        let config = loop {
+            match rt.block_on(v.next()) {
+                Got::Config(c) => break c,
+                Got::Frame(f) => assert_eq!(payload_size(&f.data), r(1920, 1080)),
+            }
+        };
+        assert_eq!(config, want);
+        let first = rt.block_on(v.next_frame());
+        assert!(
+            first.flags.is_keyframe(),
+            "the new stream starts with an IDR"
+        );
+        for _ in 0..20 {
+            let f = rt.block_on(v.next_frame());
+            assert_eq!(payload_size(&f.data), r(1280, 720));
+        }
+    }
+    assert_eq!(host.stream_config(), Some(want));
+    wait_event(&host, |e| *e == HostEvent::StreamStarted(want));
+    // The host can ask for an IDR for everyone (within the spacing).
+    host.request_keyframe();
+    for v in &mut viewers {
+        assert!(idr_within(&rt, v, Duration::from_millis(800)).is_some());
+    }
+    host.stop().unwrap();
+}
