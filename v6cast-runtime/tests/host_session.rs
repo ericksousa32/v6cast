@@ -15,7 +15,10 @@ use v6cast_media::{
     Backend, CodecError, EncodedFrame, FrameRate, Preset, Resolution, VideoEncoder, YuvFrame,
 };
 use v6cast_net::{Client, ClientConfig, GroupToken, NetError, Session};
-use v6cast_protocol::{ControlMessage, Frame, Push, Reassembler, StreamConfig};
+use v6cast_protocol::{
+    Codec, ControlMessage, Frame, KeyframeRequest, PresetRequest, Push, Reassembler, StreamConfig,
+    TelemetryReport,
+};
 use v6cast_runtime::source::output_for;
 use v6cast_runtime::{
     EncoderFactory, HostConfig, HostEvent, HostSession, HostVideo, LeaveReason, Segment,
@@ -207,6 +210,10 @@ impl Viewer {
         }
     }
 
+    async fn send(&self, msg: ControlMessage) {
+        self.session.send_control(&msg).await.expect("send control");
+    }
+
     async fn next_frame(&mut self) -> Frame {
         loop {
             if let Got::Frame(f) = self.next().await {
@@ -362,4 +369,173 @@ fn dropping_the_session_stops_it() {
     drop(host);
     assert!(started.elapsed() < Duration::from_secs(1));
     assert!(closed_within(&rt, &v, STEP));
+}
+
+// ---------------------------------------------------------------------------
+// Control messages from viewers
+// ---------------------------------------------------------------------------
+
+/// Frames until the next IDR, within `limit`; `None` if none came.
+fn idr_within(rt: &tokio::runtime::Runtime, v: &mut Viewer, limit: Duration) -> Option<Frame> {
+    let deadline = Instant::now() + limit;
+    while Instant::now() < deadline {
+        let f = rt.block_on(v.next_frame());
+        if f.flags.is_keyframe() {
+            return Some(f);
+        }
+    }
+    None
+}
+
+/// Frames for `period`; returns the IDRs among them.
+fn idrs_during(rt: &tokio::runtime::Runtime, v: &mut Viewer, period: Duration) -> Vec<Frame> {
+    let end = Instant::now() + period;
+    let mut idrs = Vec::new();
+    while Instant::now() < end {
+        let f = rt.block_on(v.next_frame());
+        if f.flags.is_keyframe() {
+            idrs.push(f);
+        }
+    }
+    idrs
+}
+
+#[test]
+fn a_keyframe_request_is_served_and_one_an_idr_answered_is_dropped() {
+    if !ipv6_or_skip() {
+        return;
+    }
+    let host = HostSetup::new().start();
+    let rt = runtime();
+    let mut v = rt
+        .block_on(Viewer::connect(host.local_addr(), TOKEN, "asker"))
+        .unwrap();
+    idr_within(&rt, &mut v, STEP).expect("the joining IDR");
+    // 700 ms after the last IDR: past the 500 ms spacing, well before the
+    // 2 s period. (A join can bring two IDRs: the stream's first one, if
+    // the viewer was in time for it, and the one its join asked for.)
+    let mut last_idr = Instant::now();
+    let mut last = 0;
+    while last_idr.elapsed() < Duration::from_millis(700) {
+        let f = rt.block_on(v.next_frame());
+        if f.flags.is_keyframe() {
+            last_idr = Instant::now();
+        }
+        last = f.frame_id;
+    }
+    rt.block_on(v.send(ControlMessage::KeyframeRequest(KeyframeRequest {
+        last_complete_frame_id: Some(last),
+    })));
+    let asked_at = Instant::now();
+    let served = idr_within(&rt, &mut v, Duration::from_millis(400)).expect("an IDR on request");
+    let took = asked_at.elapsed();
+    // At the next tick (30 fps), plus room for a loaded machine.
+    assert!(
+        took <= Duration::from_nanos(33_333_334) + Duration::from_millis(100),
+        "IDR {took:?} after the request"
+    );
+    // The same loss reported again, sent before this viewer could have the
+    // IDR as far as the host can tell: dropped.
+    rt.block_on(v.send(ControlMessage::KeyframeRequest(KeyframeRequest {
+        last_complete_frame_id: Some(last),
+    })));
+    let extra = idrs_during(&rt, &mut v, Duration::from_millis(700));
+    assert!(extra.is_empty(), "a covered request made an IDR: {extra:?}");
+    let info = host.viewers().remove(0);
+    assert_eq!((info.keyframe_requests, info.covered_requests), (2, 1));
+    // A loss after that IDR is a new one: served (the spacing has passed).
+    rt.block_on(v.send(ControlMessage::KeyframeRequest(KeyframeRequest {
+        last_complete_frame_id: Some(served.frame_id),
+    })));
+    assert!(idr_within(&rt, &mut v, Duration::from_millis(400)).is_some());
+    let stats = host.stop().unwrap().stats;
+    assert_eq!((stats.keyframe_requests, stats.covered_requests), (3, 1));
+    eprintln!("IDR {took:?} after the request");
+}
+
+#[test]
+fn telemetry_reports_are_kept_per_viewer() {
+    if !ipv6_or_skip() {
+        return;
+    }
+    let host = HostSetup::new().start();
+    let rt = runtime();
+    let a = rt
+        .block_on(Viewer::connect(host.local_addr(), TOKEN, "a"))
+        .unwrap();
+    let b = rt
+        .block_on(Viewer::connect(host.local_addr(), TOKEN, "b"))
+        .unwrap();
+    let report = TelemetryReport {
+        rtt_us: 1_234,
+        jitter_us: 56,
+        loss_ppm: 7_000,
+        bandwidth_bps: 8_000_000,
+    };
+    rt.block_on(a.send(ControlMessage::TelemetryReport(report)));
+    let deadline = Instant::now() + STEP;
+    let info = loop {
+        let viewers = host.viewers();
+        if let Some(v) = viewers
+            .iter()
+            .find(|v| v.name == "a" && v.telemetry.is_some())
+        {
+            break v.clone();
+        }
+        assert!(Instant::now() < deadline, "the report never arrived");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(info.telemetry, Some(report));
+    assert!(info.telemetry_at.is_some());
+    let other = host.viewers().into_iter().find(|v| v.name == "b").unwrap();
+    assert_eq!(other.telemetry, None);
+    drop(b);
+    host.stop().unwrap();
+}
+
+#[test]
+fn a_preset_request_is_reported_not_applied() {
+    if !ipv6_or_skip() {
+        return;
+    }
+    let host = HostSetup::new().start();
+    let rt = runtime();
+    let mut v = rt
+        .block_on(Viewer::connect(host.local_addr(), TOKEN, "wants 720p60"))
+        .unwrap();
+    let Got::Config(before) = rt.block_on(v.next()) else {
+        panic!("config first")
+    };
+    rt.block_on(v.send(ControlMessage::PresetRequest(PresetRequest {
+        preset: Preset::P720,
+        frame_rate: FrameRate::Fps60,
+    })));
+    // Nonsense from a viewer is ignored, the viewer stays.
+    rt.block_on(v.send(ControlMessage::StreamConfig(StreamConfig {
+        preset: Preset::P1440,
+        frame_rate: FrameRate::Fps60,
+        width: 2560,
+        height: 1440,
+        codec: Codec::H264,
+    })));
+    let event = wait_event(&host, |e| matches!(e, HostEvent::PresetRequested { .. }));
+    assert!(matches!(
+        event,
+        HostEvent::PresetRequested {
+            preset: Preset::P720,
+            frame_rate: FrameRate::Fps60,
+            ..
+        }
+    ));
+    // Nothing changes: no new config, same stream.
+    let end = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < end {
+        if let Got::Config(c) = rt.block_on(v.next()) {
+            panic!("the stream changed: {c:?}");
+        }
+    }
+    assert_eq!(host.stream_config(), Some(before));
+    let info = host.viewers().remove(0);
+    assert_eq!((info.preset_requests, info.ignored_messages), (1, 1));
+    host.stop().unwrap();
 }

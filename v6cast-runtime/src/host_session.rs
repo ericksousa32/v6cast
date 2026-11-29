@@ -23,6 +23,13 @@
 //!   stream's first frame, an IDR, is broadcast. Control messages and
 //!   datagrams travel separately, so "before" means queued first; a viewer
 //!   still has to cope with an IDR that overtakes its `StreamConfig`.
+//! * **Control messages from viewers.** A `KeyframeRequest` that an IDR
+//!   already sent answers is dropped ([`crate::keyframe_cover`]); any other
+//!   asks the encoder for an IDR, within the keyframe spacing. A
+//!   `TelemetryReport` is kept per viewer ([`ViewerInfo::telemetry`]) for the
+//!   bitrate control to come (S6). A `PresetRequest` is reported as
+//!   [`HostEvent::PresetRequested`] and not applied: only the host changes
+//!   the stream (D6). Anything else is ignored and counted.
 //! * **Slow viewers** do not hold the host. Datagrams never wait: the fan-out
 //!   skips a frame for a viewer without room. A `StreamConfig` that cannot be
 //!   queued within [`SessionSettings::config_timeout`] (a viewer that stopped
@@ -54,7 +61,7 @@ use v6cast_net::{
     DatagramSink, FanOut, NetError, PathSnapshot, Server, ServerConfig, Session, SubscriberId,
     SubscriberStats, TransportSettings,
 };
-use v6cast_protocol::{ControlMessage, StreamConfig};
+use v6cast_protocol::{ControlMessage, FrameRate, Preset, StreamConfig, TelemetryReport};
 
 use crate::broadcast::{BroadcastStats, VideoBroadcaster};
 use crate::clock::SharedClock;
@@ -62,6 +69,7 @@ use crate::config::HostConfig;
 use crate::error::RuntimeError;
 use crate::host_thread::{HostVideoThread, ThreadError, ThreadResult, VideoCommand};
 use crate::host_video::{HostVideo, HostVideoStats, VideoEvent};
+use crate::keyframe_cover::{cover_window, KeyframeCover};
 use crate::source::VideoSource;
 
 /// Time a viewer has to take a `StreamConfig` before it is disconnected.
@@ -151,6 +159,13 @@ pub enum HostEvent {
         viewer: ViewerId,
         reason: LeaveReason,
     },
+    /// A viewer asked for another preset or frame rate. Only the host
+    /// changes them (D6): the request is reported, not applied.
+    PresetRequested {
+        viewer: ViewerId,
+        preset: Preset,
+        frame_rate: FrameRate,
+    },
     /// A new stream starts; every viewer was sent this config.
     StreamStarted(StreamConfig),
     /// No encoder opens for this size; nothing is sent until it changes.
@@ -172,6 +187,16 @@ pub struct ViewerInfo {
     pub sent: Option<SubscriberStats>,
     /// QUIC path counters (RTT, congestion window, losses).
     pub path: PathSnapshot,
+    /// The viewer's last `TelemetryReport` and when it came, kept for the
+    /// bitrate control (S6).
+    pub telemetry: Option<TelemetryReport>,
+    pub telemetry_at: Option<Instant>,
+    pub keyframe_requests: u64,
+    /// Requests an IDR already sent answered (see [`crate::keyframe_cover`]).
+    pub covered_requests: u64,
+    pub preset_requests: u64,
+    /// Messages a viewer has no reason to send (`Hello`, `StreamConfig`...).
+    pub ignored_messages: u64,
 }
 
 /// Counters since the session started.
@@ -181,8 +206,12 @@ pub struct SessionStats {
     pub viewers_left: u64,
     /// `StreamConfig`s queued, over all viewers.
     pub configs_sent: u64,
-    /// Keyframes asked of the video thread (joins, fan-out).
+    /// Keyframes asked of the video thread (joins, fan-out, requests).
     pub keyframes_asked: u64,
+    /// `KeyframeRequest`s received, over all viewers.
+    pub keyframe_requests: u64,
+    /// Of those, requests an IDR already sent answered.
+    pub covered_requests: u64,
     pub encode_errors: u64,
     /// Events dropped because the reader fell behind.
     pub dropped_events: u64,
@@ -245,6 +274,7 @@ struct Shared {
     /// Changed only while holding `registry`.
     stream: Mutex<Option<StreamConfig>>,
     viewers: Mutex<HashMap<ViewerId, Viewer>>,
+    cover: Mutex<KeyframeCover>,
     stats: Mutex<SessionStats>,
     events: SyncSender<HostEvent>,
     commands: Sender<VideoCommand>,
@@ -372,8 +402,51 @@ impl Shared {
         self.emit(HostEvent::ViewerLeft { viewer: id, reason });
     }
 
-    fn on_control(&self, id: ViewerId, msg: ControlMessage) {
-        tracing::debug!("{id}: control message not handled yet: {msg:?}");
+    fn on_control(&self, id: ViewerId, session: &Session, msg: ControlMessage) {
+        let now = Instant::now();
+        let mut viewers = lock(&self.viewers);
+        let Some(viewer) = viewers.get_mut(&id) else {
+            return;
+        };
+        let info = &mut viewer.info;
+        match msg {
+            ControlMessage::KeyframeRequest(request) => {
+                info.keyframe_requests += 1;
+                let joined = info.joined_at.unwrap_or(now);
+                let window = cover_window(session.connection().rtt());
+                let covered = lock(&self.cover).covers(&request, joined, window, now);
+                info.covered_requests += u64::from(covered);
+                drop(viewers);
+                {
+                    let mut stats = lock(&self.stats);
+                    stats.keyframe_requests += 1;
+                    stats.covered_requests += u64::from(covered);
+                }
+                if covered {
+                    tracing::debug!("{id}: keyframe request {request:?} covered by a sent IDR");
+                } else {
+                    self.ask_keyframe();
+                }
+            }
+            ControlMessage::TelemetryReport(report) => {
+                info.telemetry = Some(report);
+                info.telemetry_at = Some(now);
+            }
+            ControlMessage::PresetRequest(request) => {
+                info.preset_requests += 1;
+                drop(viewers);
+                tracing::info!("{id} asks for {request:?}; only the host changes the preset");
+                self.emit(HostEvent::PresetRequested {
+                    viewer: id,
+                    preset: request.preset,
+                    frame_rate: request.frame_rate,
+                });
+            }
+            other => {
+                info.ignored_messages += 1;
+                tracing::debug!("{id}: ignored control message {other:?}");
+            }
+        }
     }
 }
 
@@ -430,6 +503,7 @@ impl HostSession {
             registry: tokio::sync::Mutex::new(Vec::new()),
             stream: Mutex::new(None),
             viewers: Mutex::new(HashMap::new()),
+            cover: Mutex::new(KeyframeCover::new()),
             stats: Mutex::new(SessionStats::default()),
             events: event_tx,
             commands: thread.commands(),
@@ -590,6 +664,7 @@ async fn pump(shared: Arc<Shared>, mut video: async_mpsc::Receiver<VideoEvent>) 
                 match broadcaster.send(&frame) {
                     Ok(sent) => {
                         if sent.keyframe {
+                            lock(&shared.cover).on_keyframe_sent(sent.frame_id, Instant::now());
                             asked = false;
                         }
                         if sent.report.keyframe_wanted && !asked {
@@ -641,6 +716,12 @@ async fn serve(shared: Arc<Shared>, session: Arc<Session>, mut stop: watch::Rece
         joined_at: None,
         sent: None,
         path: PathSnapshot::of(session.connection()),
+        telemetry: None,
+        telemetry_at: None,
+        keyframe_requests: 0,
+        covered_requests: 0,
+        preset_requests: 0,
+        ignored_messages: 0,
     };
     tracing::info!("{id} ({}) connected from {}", info.name, info.address);
     shared.emit(HostEvent::ViewerJoined {
@@ -663,7 +744,7 @@ async fn serve(shared: Arc<Shared>, session: Arc<Session>, mut stop: watch::Rece
         loop {
             tokio::select! {
                 msg = session.recv_control() => match msg {
-                    Ok(msg) => shared.on_control(id, msg),
+                    Ok(msg) => shared.on_control(id, &session, msg),
                     Err(NetError::Protocol(_)) => break LeaveReason::Protocol,
                     Err(_) => break LeaveReason::Disconnected,
                 },
