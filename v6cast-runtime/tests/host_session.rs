@@ -7,22 +7,27 @@
 
 use std::io::Write;
 use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use v6cast_media::codec::EncoderConfig;
+use bytes::Bytes;
+use v6cast_media::codec::h264::{sps_payloads, sps_resolution};
+use v6cast_media::codec::{open_decoder, BackendPreference, EncoderConfig};
 use v6cast_media::{
-    Backend, CodecError, EncodedFrame, FrameRate, Preset, Resolution, VideoEncoder, YuvFrame,
+    Backend, CodecError, EncodedFrame, FrameRate, Preset, Resolution, VideoDecoder, VideoEncoder,
+    YuvFrame,
 };
-use v6cast_net::{Client, ClientConfig, GroupToken, NetError, Session};
+use v6cast_net::fanout::SinkError;
+use v6cast_net::{Client, ClientConfig, DatagramSink, GroupToken, NetError, Session};
 use v6cast_protocol::{
     Codec, ControlMessage, Frame, KeyframeRequest, PresetRequest, Push, Reassembler, StreamConfig,
     TelemetryReport,
 };
 use v6cast_runtime::source::output_for;
 use v6cast_runtime::{
-    EncoderFactory, HostConfig, HostEvent, HostSession, HostVideo, LeaveReason, Segment,
-    SessionSettings, SharedClock, SyntheticSource, SystemClock,
+    AutoEncoders, EncoderFactory, HostConfig, HostEvent, HostSession, HostVideo, LeaveReason,
+    Segment, SessionSettings, SharedClock, SinkWrapper, SyntheticSource, SystemClock,
 };
 
 const TOKEN: &str = "a group token for the tests";
@@ -576,7 +581,9 @@ fn a_profile_change_reaches_every_viewer_before_its_frames() {
     };
     for v in &mut viewers {
         // Frames of the old stream, then the new config, then its IDR and
-        // only frames of the new size.
+        // only frames of the new size. Config and frames travel apart: a
+        // viewer can read the config before the last frames of the old
+        // size, never a frame of the new size before its IDR.
         let config = loop {
             match rt.block_on(v.next()) {
                 Got::Config(c) => break c,
@@ -584,7 +591,13 @@ fn a_profile_change_reaches_every_viewer_before_its_frames() {
             }
         };
         assert_eq!(config, want);
-        let first = rt.block_on(v.next_frame());
+        let first = loop {
+            let f = rt.block_on(v.next_frame());
+            if payload_size(&f.data) != r(1920, 1080) {
+                break f;
+            }
+        };
+        assert_eq!(payload_size(&first.data), r(1280, 720));
         assert!(
             first.flags.is_keyframe(),
             "the new stream starts with an IDR"
@@ -601,5 +614,410 @@ fn a_profile_change_reaches_every_viewer_before_its_frames() {
     for v in &mut viewers {
         assert!(idr_within(&rt, v, Duration::from_millis(800)).is_some());
     }
+    host.stop().unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Several viewers, late joins, leaves, wrong tokens
+// ---------------------------------------------------------------------------
+
+/// `count` frames, after the first IDR.
+fn frames_from_idr(rt: &tokio::runtime::Runtime, v: &mut Viewer, count: usize) -> Vec<Frame> {
+    let first = idr_within(rt, v, STEP).expect("an IDR");
+    let mut out = vec![first];
+    while out.len() < count {
+        out.push(rt.block_on(v.next_frame()));
+    }
+    out
+}
+
+fn assert_contiguous(frames: &[Frame], who: &str) {
+    for w in frames.windows(2) {
+        assert_eq!(
+            w[1].frame_id,
+            w[0].frame_id.wrapping_add(1),
+            "{who}: a gap after frame {}",
+            w[0].frame_id
+        );
+        assert!(w[1].timestamp_us > w[0].timestamp_us, "{who}: timestamps");
+    }
+}
+
+#[test]
+fn three_viewers_receive_the_same_frames() {
+    if !ipv6_or_skip() {
+        return;
+    }
+    let host = HostSetup::new().start();
+    let rt = runtime();
+    let addr = host.local_addr();
+    let mut viewers: Vec<Viewer> = (0..3)
+        .map(|i| {
+            rt.block_on(Viewer::connect(addr, TOKEN, &format!("v{i}")))
+                .unwrap()
+        })
+        .collect();
+    let runs: Vec<Vec<Frame>> = viewers
+        .iter_mut()
+        // Viewers that join after another's IDR wait for the next one, up
+        // to the 500 ms spacing (15 frames) later.
+        .map(|v| frames_from_idr(&rt, v, 70))
+        .collect();
+    for (i, run) in runs.iter().enumerate() {
+        assert_contiguous(run, &format!("v{i}"));
+    }
+    // From the latest first frame on, everyone got the very same frames.
+    let start = runs.iter().map(|r| r[0].frame_id).max().unwrap();
+    let common: Vec<Vec<&Frame>> = runs
+        .iter()
+        .map(|r| r.iter().filter(|f| f.frame_id >= start).collect())
+        .collect();
+    let n = common.iter().map(Vec::len).min().unwrap();
+    assert!(n >= 30, "{n} frames in common");
+    for i in 0..n {
+        let f = common[0][i];
+        for other in &common[1..] {
+            let g = other[i];
+            assert_eq!((g.frame_id, g.timestamp_us), (f.frame_id, f.timestamp_us));
+            assert_eq!(g.data, f.data);
+            assert_eq!(g.flags, f.flags);
+        }
+    }
+    assert_eq!(host.viewers().len(), 3);
+    host.stop().unwrap();
+}
+
+#[test]
+fn a_late_viewer_gets_the_config_then_an_idr_within_a_tick() {
+    if !ipv6_or_skip() {
+        return;
+    }
+    let host = HostSetup::new().start();
+    let rt = runtime();
+    let mut early = rt
+        .block_on(Viewer::connect(host.local_addr(), TOKEN, "early"))
+        .unwrap();
+    // Let the stream run past the keyframe spacing since its last IDR.
+    let mut last_idr = Instant::now();
+    while last_idr.elapsed() < Duration::from_millis(700) {
+        if rt.block_on(early.next_frame()).flags.is_keyframe() {
+            last_idr = Instant::now();
+        }
+    }
+    let connecting = Instant::now();
+    let mut late = rt
+        .block_on(Viewer::connect(host.local_addr(), TOKEN, "late"))
+        .unwrap();
+    let connected = Instant::now();
+    let Got::Config(config) = rt.block_on(late.next()) else {
+        panic!("the StreamConfig comes first")
+    };
+    assert_eq!(Some(config), host.stream_config());
+    let first = rt.block_on(late.next_frame());
+    let took = connected.elapsed();
+    assert!(first.flags.is_keyframe(), "the first frame is an IDR");
+    // One tick at 30 fps, plus room for a loaded machine.
+    let tick = Duration::from_nanos(33_333_334);
+    assert!(
+        took <= tick + Duration::from_millis(100),
+        "IDR {took:?} after the handshake"
+    );
+    eprintln!(
+        "handshake {:?}, then IDR after {took:?}",
+        connected - connecting
+    );
+    // The early viewer was not disturbed: one IDR, no new stream.
+    let more = frames_from_idr(&rt, &mut early, 10);
+    assert_contiguous(&more, "early");
+    host.stop().unwrap();
+}
+
+#[test]
+fn a_viewer_leaving_mid_stream_does_not_affect_the_others() {
+    if !ipv6_or_skip() {
+        return;
+    }
+    let host = HostSetup::new().start();
+    let rt = runtime();
+    let addr = host.local_addr();
+    let mut stays = rt.block_on(Viewer::connect(addr, TOKEN, "stays")).unwrap();
+    let mut goes = rt.block_on(Viewer::connect(addr, TOKEN, "goes")).unwrap();
+    let mut run = frames_from_idr(&rt, &mut stays, 10);
+    frames_from_idr(&rt, &mut goes, 5);
+    goes.session.close();
+    drop(goes);
+    wait_event(&host, |e| {
+        matches!(
+            e,
+            HostEvent::ViewerLeft {
+                reason: LeaveReason::Disconnected,
+                ..
+            }
+        )
+    });
+    while run.len() < 40 {
+        match rt.block_on(stays.next()) {
+            Got::Frame(f) => run.push(f),
+            Got::Config(c) => panic!("a new stream: {c:?}"),
+        }
+    }
+    assert_contiguous(&run, "stays");
+    let viewers = host.viewers();
+    assert_eq!(viewers.len(), 1);
+    assert_eq!(viewers[0].name, "stays");
+    host.stop().unwrap();
+}
+
+#[test]
+fn a_wrong_token_is_refused_and_the_stream_goes_on() {
+    if !ipv6_or_skip() {
+        return;
+    }
+    let host = HostSetup::new().start();
+    let rt = runtime();
+    let addr = host.local_addr();
+    let mut good = rt.block_on(Viewer::connect(addr, TOKEN, "good")).unwrap();
+    let mut run = frames_from_idr(&rt, &mut good, 5);
+    let wrong = rt.block_on(Viewer::connect(addr, "not the group token at all", "bad"));
+    assert!(
+        matches!(wrong, Err(NetError::AuthRejected)),
+        "{:?}",
+        wrong.err()
+    );
+    while run.len() < 30 {
+        run.push(rt.block_on(good.next_frame()));
+    }
+    assert_contiguous(&run, "good");
+    let joined: Vec<HostEvent> = host.events().try_iter().collect();
+    let names: Vec<&str> = joined
+        .iter()
+        .filter_map(|e| match e {
+            HostEvent::ViewerJoined { name, .. } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(names, vec!["good"]);
+    assert_eq!(host.viewers().len(), 1);
+    assert_eq!(host.stop().unwrap().stats.viewers_joined, 1);
+}
+
+// ---------------------------------------------------------------------------
+// Loss and slow viewers, through a wrapped datagram sink
+// ---------------------------------------------------------------------------
+
+/// Drops every `nth` datagram, or keeps the buffer full (`nth == 0`), for
+/// the viewer named `victim`.
+struct Faulty {
+    inner: Arc<Session>,
+    nth: usize,
+    seen: AtomicUsize,
+}
+
+impl DatagramSink for Faulty {
+    fn send_space(&self) -> usize {
+        if self.nth == 0 {
+            0
+        } else {
+            self.inner.send_space()
+        }
+    }
+    fn send(&self, datagram: Bytes) -> Result<(), SinkError> {
+        let n = self.seen.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_multiple_of(self.nth) {
+            return Ok(()); // lost on the way
+        }
+        DatagramSink::send(&*self.inner, datagram)
+    }
+    fn is_closed(&self) -> bool {
+        self.inner.is_closed()
+    }
+}
+
+fn faulty_for(victim: &'static str, nth: usize) -> SinkWrapper {
+    Arc::new(move |session: Arc<Session>| -> Arc<dyn DatagramSink> {
+        if session.peer_name() == victim {
+            Arc::new(Faulty {
+                inner: session,
+                nth,
+                seen: AtomicUsize::new(0),
+            })
+        } else {
+            session
+        }
+    })
+}
+
+#[test]
+fn lost_datagrams_are_recovered_with_keyframe_requests() {
+    if !ipv6_or_skip() {
+        return;
+    }
+    let mut setup = HostSetup::new();
+    // 1 datagram in 20: 5 % loss.
+    setup.settings.sink = Some(faulty_for("lossy", 20));
+    let host = setup.start();
+    let rt = runtime();
+    let addr = host.local_addr();
+    let mut lossy = rt.block_on(Viewer::connect(addr, TOKEN, "lossy")).unwrap();
+    let mut clean = rt.block_on(Viewer::connect(addr, TOKEN, "clean")).unwrap();
+    let first = idr_within(&rt, &mut lossy, STEP).expect("an IDR");
+    // A viewer as S4 will be: on a gap, ask for an IDR with the last
+    // complete frame, and wait for it; if that IDR is lost too, ask again
+    // (here every 100 ms: outside the 50 ms cover window, so served).
+    let mut last = first.frame_id;
+    let mut waiting_since: Option<Instant> = None;
+    let mut asked_at = Instant::now();
+    let mut asks = 0;
+    let mut recoveries = Vec::new();
+    let end = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < end {
+        let f = rt.block_on(lossy.next_frame());
+        if let Some(since) = waiting_since {
+            if f.flags.is_keyframe() {
+                recoveries.push(since.elapsed());
+                waiting_since = None;
+                last = f.frame_id;
+            } else if asked_at.elapsed() >= Duration::from_millis(100) {
+                rt.block_on(lossy.send(ControlMessage::KeyframeRequest(KeyframeRequest {
+                    last_complete_frame_id: Some(last),
+                })));
+                asked_at = Instant::now();
+                asks += 1;
+            }
+            continue;
+        }
+        if f.frame_id != last.wrapping_add(1) && !f.flags.is_keyframe() {
+            rt.block_on(lossy.send(ControlMessage::KeyframeRequest(KeyframeRequest {
+                last_complete_frame_id: Some(last),
+            })));
+            waiting_since = Some(Instant::now());
+            asked_at = Instant::now();
+            asks += 1;
+            continue;
+        }
+        last = f.frame_id;
+    }
+    assert!(recoveries.len() >= 2, "recoveries: {recoveries:?}");
+    // Each one by the next IDR: within the 500 ms spacing plus a tick and
+    // some room.
+    for took in &recoveries {
+        assert!(*took < Duration::from_millis(800), "{recoveries:?}");
+    }
+    // The clean viewer lost nothing.
+    let run = frames_from_idr(&rt, &mut clean, 30);
+    assert_contiguous(&run, "clean");
+    // Every request reached the host (the last one may still be on the way).
+    let deadline = Instant::now() + STEP;
+    loop {
+        let info = host
+            .viewers()
+            .into_iter()
+            .find(|v| v.name == "lossy")
+            .unwrap();
+        if info.keyframe_requests == asks {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{} of {asks} requests",
+            info.keyframe_requests
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    eprintln!("recoveries {recoveries:?} after {asks} requests");
+    host.stop().unwrap();
+}
+
+#[test]
+fn a_viewer_with_a_full_buffer_does_not_hold_the_others() {
+    if !ipv6_or_skip() {
+        return;
+    }
+    let mut setup = HostSetup::new();
+    setup.settings.sink = Some(faulty_for("stuck", 0));
+    let host = setup.start();
+    let rt = runtime();
+    let addr = host.local_addr();
+    let _stuck = rt.block_on(Viewer::connect(addr, TOKEN, "stuck")).unwrap();
+    let mut fine = rt.block_on(Viewer::connect(addr, TOKEN, "fine")).unwrap();
+    let started = Instant::now();
+    let run = frames_from_idr(&rt, &mut fine, 45);
+    let took = started.elapsed();
+    assert_contiguous(&run, "fine");
+    // 45 frames at 30 fps: about 1.5 s, the cadence was kept.
+    assert!(took < Duration::from_millis(2200), "{took:?}");
+    // The stuck viewer keeps asking for IDRs through the fan-out; they stay
+    // at one per spacing (500 ms) at most.
+    let idrs = run.iter().filter(|f| f.flags.is_keyframe()).count();
+    assert!(idrs <= 5, "{idrs} IDRs in {took:?}");
+    let stuck = host
+        .viewers()
+        .into_iter()
+        .find(|v| v.name == "stuck")
+        .unwrap();
+    let sent = stuck.sent.expect("in the fan-out");
+    assert_eq!(sent.frames_sent, 0);
+    assert!(sent.frames_skipped >= 40);
+    host.stop().unwrap();
+}
+
+#[test]
+fn a_slow_event_reader_loses_events_not_the_stream() {
+    if !ipv6_or_skip() {
+        return;
+    }
+    let mut setup = HostSetup::new();
+    setup.settings.event_queue = 1;
+    let host = setup.start();
+    let rt = runtime();
+    let addr = host.local_addr();
+    let mut viewers: Vec<Viewer> = (0..3)
+        .map(|i| {
+            rt.block_on(Viewer::connect(addr, TOKEN, &format!("v{i}")))
+                .unwrap()
+        })
+        .collect();
+    for v in &mut viewers {
+        assert_contiguous(&frames_from_idr(&rt, v, 10), "viewer");
+    }
+    assert!(host.stats().dropped_events >= 1);
+    host.stop().unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// A real encoder: the IDR after a StreamConfig carries that size
+// ---------------------------------------------------------------------------
+
+#[test]
+fn an_openh264_stream_matches_its_stream_config_and_decodes() {
+    if !ipv6_or_skip() {
+        return;
+    }
+    let mut setup = HostSetup::new();
+    setup.factory = Box::new(AutoEncoders(BackendPreference::SoftwareOnly));
+    let host = setup.start();
+    let rt = runtime();
+    let mut v = rt
+        .block_on(Viewer::connect(host.local_addr(), TOKEN, "decoder"))
+        .unwrap();
+    let Got::Config(config) = rt.block_on(v.next()) else {
+        panic!("config first")
+    };
+    assert_eq!((config.width, config.height), (640, 368));
+    let frames = frames_from_idr(&rt, &mut v, 15);
+    let sps = sps_payloads(&frames[0].data);
+    assert_eq!(
+        sps_resolution(sps[0]),
+        Some(r(u32::from(config.width), u32::from(config.height)))
+    );
+    let mut decoder = open_decoder(BackendPreference::SoftwareOnly).unwrap();
+    let mut pictures = 0;
+    for f in &frames {
+        if let Some(p) = decoder.decode(&f.data).expect("decodes") {
+            assert_eq!(p.resolution(), r(640, 368));
+            pictures += 1;
+        }
+    }
+    assert_eq!(pictures, frames.len());
     host.stop().unwrap();
 }
