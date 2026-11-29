@@ -71,9 +71,15 @@ pub struct EncodedVideo {
     /// Annex B access unit.
     pub data: Vec<u8>,
     pub keyframe: bool,
-    /// Microseconds since the media epoch: the tick time.
+    /// Microseconds since the media epoch: the tick time. Strictly
+    /// increasing across the whole stream, rate changes included: order
+    /// frames by it.
     pub timestamp_us: u64,
-    /// Tick number since the epoch.
+    /// Index of the tick on the current frame rate's cadence, counted from
+    /// the epoch. Not an ordering or identity key: a rate change moves it to
+    /// the new cadence's index for the same time, so it can go down (60 at
+    /// 1 s on 60 fps is followed by 31 on 30 fps). For logs and for
+    /// checking spacing within one cadence; use `timestamp_us` for order.
     pub tick: u64,
     /// The pacer repeated the previous captured frame.
     pub repeated: bool,
