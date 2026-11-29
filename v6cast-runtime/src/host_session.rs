@@ -23,7 +23,8 @@
 //!   every viewer is sent the new `StreamConfig` before the
 //!   stream's first frame, an IDR, is broadcast. Control messages and
 //!   datagrams travel separately, so "before" means queued first; a viewer
-//!   still has to cope with an IDR that overtakes its `StreamConfig`.
+//!   still has to cope with an IDR that overtakes its `StreamConfig`, and
+//!   with the last frames of the old stream read after it.
 //! * **Control messages from viewers.** A `KeyframeRequest` that an IDR
 //!   already sent answers is dropped ([`crate::keyframe_cover`]); any other
 //!   asks the encoder for an IDR, within the keyframe spacing. A

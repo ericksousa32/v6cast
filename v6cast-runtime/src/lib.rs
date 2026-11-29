@@ -23,13 +23,21 @@
 //! tested with a [`ManualClock`] and without a GPU or a real network.
 //!
 //! Built so far: [`config`] (host and viewer settings), [`error`],
-//! [`clock`], and the host's video side up to the encoder: a [`source`]
-//! (portal capture or a synthetic script), the [`pacer`], the [`keyframe`]
-//! scheduler, the [`host_video`] pipeline that ties them to an encoder with
-//! size, preset and frame-rate changes, and the [`host_thread`] that runs it
-//! on the clock. The network side and the viewer arrive slice by slice
-//! (Etapa 3 plan); `examples/host_pipeline.rs` runs the host side on a real
-//! capture.
+//! [`clock`], and the host:
+//!
+//! * the video side up to the encoder: a [`source`] (portal capture or a
+//!   synthetic script), the [`pacer`], the [`keyframe`] scheduler, the
+//!   [`host_video`] pipeline that ties them to an encoder with size, preset
+//!   and frame-rate changes, and the [`host_thread`] that runs it on the
+//!   clock (`examples/host_pipeline.rs` runs it on a real capture);
+//! * the network side: the [`host_session`] accepts viewers, sends each the
+//!   `StreamConfig` before its first IDR, fans the stream out through the
+//!   [`broadcast`]er, answers keyframe requests (dropping those an IDR
+//!   already answers, see [`keyframe_cover`]), keeps telemetry and reports
+//!   preset requests without applying them (D6).
+//!
+//! The viewer, audio and the bitrate control arrive slice by slice (Etapa 3
+//! plan).
 
 #![forbid(unsafe_code)]
 
