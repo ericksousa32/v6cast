@@ -58,6 +58,9 @@
 //!   connection and the server, waits (up to 500 ms) until the viewers have
 //!   been sent their close frames, and shuts the runtime down, within a time
 //!   limit. Dropping the session does the same.
+//! * **Scale.** Built for sharing a screen with a few people, one unicast
+//!   copy of the stream per viewer: up to 4 viewers at once, tested with up
+//!   to 6 for headroom. Nothing is promised, tuned or tested above that.
 //!
 //! What happens is reported as [`HostEvent`]s on a bounded queue
 //! ([`SessionSettings::event_queue`]); the host never waits for its reader.

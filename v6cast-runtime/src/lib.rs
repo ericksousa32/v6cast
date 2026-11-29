@@ -34,7 +34,8 @@
 //!   `StreamConfig` before its first IDR, fans the stream out through the
 //!   [`broadcast`]er, answers keyframe requests (dropping those an IDR
 //!   already answers, see [`keyframe_cover`]), keeps telemetry and reports
-//!   preset requests without applying them (D6).
+//!   preset requests without applying them (D6). It is built for up to 4
+//!   viewers at once and tested with up to 6, no more.
 //!
 //! The viewer, audio and the bitrate control arrive slice by slice (Etapa 3
 //! plan).
