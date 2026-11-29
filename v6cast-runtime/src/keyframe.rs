@@ -65,7 +65,12 @@ pub struct KeyframeScheduler {
 }
 
 impl KeyframeScheduler {
-    /// A spacing longer than the interval is shortened to it.
+    /// A scheduler with these settings, taken as they are: they are expected
+    /// to be valid, as [`HostConfig::validate`] checks them (non-zero, an
+    /// interval of at most 10 s and not below the spacing).
+    /// [`KeyframeScheduler::from_config`] is the validated path. The one
+    /// thing corrected here is a spacing longer than the interval, which is
+    /// shortened to it.
     pub fn new(interval: Duration, spacing: Duration) -> Self {
         Self {
             interval,
