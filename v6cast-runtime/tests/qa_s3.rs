@@ -1112,6 +1112,10 @@ fn the_same_viewer_reconnecting_replaces_its_old_session() {
     let _ = rt.block_on(a1.next_frame());
     // The second connection comes before the first one is closed.
     let mut a2 = rt.block_on(Viewer::connect(addr, TOKEN, "same")).unwrap();
+    // `connect` returns at the handshake, before the host lists the viewer.
+    wait_until(STEP, "the second session to be listed", || {
+        host.viewers().len() == 2
+    });
     let ids = host.viewers().iter().map(|v| v.id).collect::<Vec<_>>();
     assert_eq!(ids.len(), 2, "two sessions with the same name");
     assert_ne!(ids[0], ids[1]);
