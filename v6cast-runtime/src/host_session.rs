@@ -31,7 +31,11 @@
 //!   `TelemetryReport` is kept per viewer ([`ViewerInfo::telemetry`]) for the
 //!   bitrate control to come (S6). A `PresetRequest` is reported as
 //!   [`HostEvent::PresetRequested`] and not applied: only the host changes
-//!   the stream (D6). Anything else is ignored and counted.
+//!   the stream (D6). A viewer gets at most one such event per
+//!   [`PRESET_EVENT_INTERVAL`]: requests in between only update
+//!   [`ViewerInfo::preset_request`], and the latest of them is reported
+//!   when the interval ends, so a flood from one viewer cannot fill the
+//!   event queue. Anything else is ignored and counted.
 //! * **Slow viewers** do not hold the host. Datagrams never wait: the fan-out
 //!   skips a frame for a viewer without room. A `StreamConfig` that cannot be
 //!   queued within [`SessionSettings::config_timeout`] (a viewer that stopped
@@ -42,8 +46,12 @@
 //!   connection and the server, and shuts the runtime down, within a time
 //!   limit. Dropping the session does the same.
 //!
-//! What happens is reported as [`HostEvent`]s on a bounded queue; when the
-//! reader falls behind, events are dropped and counted, the host never waits.
+//! What happens is reported as [`HostEvent`]s on a bounded queue
+//! ([`SessionSettings::event_queue`]); the host never waits for its reader.
+//! When the queue is full, the new events are the ones dropped, and counted
+//! ([`SessionStats::dropped_events`]): a reader that sees the count go up
+//! has missed some, and catches up from the current state,
+//! [`HostSession::viewers`] and [`HostSession::stream_config`].
 
 use std::collections::HashMap;
 use std::net::{SocketAddr, SocketAddrV6};
@@ -63,7 +71,9 @@ use v6cast_net::{
     DatagramSink, FanOut, NetError, PathSnapshot, Server, ServerConfig, Session, SubscriberId,
     SubscriberStats, TransportSettings,
 };
-use v6cast_protocol::{ControlMessage, FrameRate, Preset, StreamConfig, TelemetryReport};
+use v6cast_protocol::{
+    ControlMessage, FrameRate, Preset, PresetRequest, StreamConfig, TelemetryReport,
+};
 
 use crate::broadcast::{BroadcastStats, VideoBroadcaster};
 use crate::clock::SharedClock;
@@ -81,6 +91,8 @@ pub const DEFAULT_EVENT_QUEUE: usize = 64;
 /// Longest [`HostSession::stop`]: the video thread's own limit, plus time to
 /// close the connections.
 pub const SESSION_STOP_TIMEOUT: Duration = Duration::from_secs(3);
+/// Shortest time between two [`HostEvent::PresetRequested`] of one viewer.
+pub const PRESET_EVENT_INTERVAL: Duration = Duration::from_secs(1);
 /// Encoded frames between the video thread and the network.
 const VIDEO_QUEUE: usize = 8;
 /// How often the bridge thread looks at the stop flag while no frame comes.
@@ -162,7 +174,8 @@ pub enum HostEvent {
         reason: LeaveReason,
     },
     /// A viewer asked for another preset or frame rate. Only the host
-    /// changes them (D6): the request is reported, not applied.
+    /// changes them (D6): the request is reported, not applied. At most one
+    /// per viewer per [`PRESET_EVENT_INTERVAL`] (see the module docs).
     PresetRequested {
         viewer: ViewerId,
         preset: Preset,
@@ -197,6 +210,8 @@ pub struct ViewerInfo {
     /// Requests an IDR already sent answered (see [`crate::keyframe_cover`]).
     pub covered_requests: u64,
     pub preset_requests: u64,
+    /// The viewer's latest `PresetRequest`, also one not reported yet.
+    pub preset_request: Option<PresetRequest>,
     /// Messages a viewer has no reason to send (`Hello`, `StreamConfig`...).
     pub ignored_messages: u64,
 }
@@ -265,6 +280,10 @@ struct Viewer {
     sub: Option<SubscriberId>,
     /// Set when the host disconnected it, so its task reports this reason.
     kicked: Option<LeaveReason>,
+    /// When its last `PresetRequested` event went out.
+    preset_reported_at: Option<Instant>,
+    /// `info.preset_request` came after that event.
+    preset_unreported: bool,
 }
 
 struct Shared {
@@ -436,19 +455,65 @@ impl Shared {
             }
             ControlMessage::PresetRequest(request) => {
                 info.preset_requests += 1;
-                drop(viewers);
-                tracing::info!("{id} asks for {request:?}; only the host changes the preset");
-                self.emit(HostEvent::PresetRequested {
-                    viewer: id,
-                    preset: request.preset,
-                    frame_rate: request.frame_rate,
-                });
+                info.preset_request = Some(request);
+                tracing::debug!("{id} asks for {request:?}; only the host changes the preset");
+                let due = viewer
+                    .preset_reported_at
+                    .is_none_or(|at| now.saturating_duration_since(at) >= PRESET_EVENT_INTERVAL);
+                if due {
+                    viewer.preset_reported_at = Some(now);
+                    viewer.preset_unreported = false;
+                    drop(viewers);
+                    self.emit_preset(id, request);
+                } else {
+                    viewer.preset_unreported = true;
+                }
             }
             other => {
                 info.ignored_messages += 1;
                 tracing::debug!("{id}: ignored control message {other:?}");
             }
         }
+    }
+
+    fn emit_preset(&self, viewer: ViewerId, request: PresetRequest) {
+        self.emit(HostEvent::PresetRequested {
+            viewer,
+            preset: request.preset,
+            frame_rate: request.frame_rate,
+        });
+    }
+
+    /// When this viewer's latest `PresetRequest`, held back by the event
+    /// limit, is due to be reported.
+    fn preset_due_at(&self, id: ViewerId) -> Option<Instant> {
+        let viewers = lock(&self.viewers);
+        let viewer = viewers.get(&id)?;
+        if !viewer.preset_unreported {
+            return None;
+        }
+        viewer
+            .preset_reported_at
+            .map(|at| at + PRESET_EVENT_INTERVAL)
+    }
+
+    /// Reports the latest `PresetRequest` that was held back.
+    fn report_held_preset(&self, id: ViewerId) {
+        let mut viewers = lock(&self.viewers);
+        let Some(viewer) = viewers.get_mut(&id) else {
+            return;
+        };
+        let Some(request) = viewer
+            .info
+            .preset_request
+            .filter(|_| viewer.preset_unreported)
+        else {
+            return;
+        };
+        viewer.preset_reported_at = Some(Instant::now());
+        viewer.preset_unreported = false;
+        drop(viewers);
+        self.emit_preset(id, request);
     }
 }
 
@@ -739,6 +804,7 @@ async fn serve(shared: Arc<Shared>, session: Arc<Session>, mut stop: watch::Rece
         keyframe_requests: 0,
         covered_requests: 0,
         preset_requests: 0,
+        preset_request: None,
         ignored_messages: 0,
     };
     tracing::info!("{id} ({}) connected from {}", info.name, info.address);
@@ -755,17 +821,25 @@ async fn serve(shared: Arc<Shared>, session: Arc<Session>, mut stop: watch::Rece
             session: Arc::clone(&session),
             sub: None,
             kicked: None,
+            preset_reported_at: None,
+            preset_unreported: false,
         },
     );
 
     let reason = if shared.join(id, &session).await {
         loop {
+            let held_preset = shared.preset_due_at(id);
+            let report_at =
+                tokio::time::Instant::from_std(held_preset.unwrap_or_else(Instant::now));
             tokio::select! {
                 msg = session.recv_control() => match msg {
                     Ok(msg) => shared.on_control(id, &session, msg),
                     Err(NetError::Protocol(_)) => break LeaveReason::Protocol,
                     Err(_) => break LeaveReason::Disconnected,
                 },
+                _ = tokio::time::sleep_until(report_at), if held_preset.is_some() => {
+                    shared.report_held_preset(id);
+                }
                 _ = stop.wait_for(|stopped| *stopped) => {
                     session.close();
                     break LeaveReason::HostStopped;
