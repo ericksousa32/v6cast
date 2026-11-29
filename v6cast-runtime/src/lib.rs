@@ -39,6 +39,7 @@ pub mod error;
 pub mod host_thread;
 pub mod host_video;
 pub mod keyframe;
+pub mod keyframe_cover;
 pub mod pacer;
 pub mod source;
 
@@ -50,5 +51,6 @@ pub use host_video::{
     AutoEncoders, EncodedVideo, EncoderFactory, HostVideo, HostVideoStats, VideoEvent,
 };
 pub use keyframe::{KeyframeScheduler, KeyframeStats};
+pub use keyframe_cover::KeyframeCover;
 pub use pacer::{FramePacer, PacedFrame, PacerStats, Tick};
 pub use source::{Motion, Segment, SyntheticSource, VideoSource};
