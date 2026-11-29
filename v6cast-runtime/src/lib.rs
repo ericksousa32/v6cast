@@ -33,9 +33,11 @@ pub mod config;
 pub mod error;
 pub mod keyframe;
 pub mod pacer;
+pub mod source;
 
 pub use clock::{Clock, ManualClock, SharedClock, SystemClock};
 pub use config::{HostConfig, ViewerConfig};
 pub use error::{ConfigError, Result, RuntimeError};
 pub use keyframe::{KeyframeScheduler, KeyframeStats};
 pub use pacer::{FramePacer, PacedFrame, PacerStats, Tick};
+pub use source::{Motion, Segment, SyntheticSource, VideoSource};
