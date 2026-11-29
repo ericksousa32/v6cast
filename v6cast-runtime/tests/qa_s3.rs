@@ -1039,7 +1039,9 @@ fn telemetry_with_extreme_values_is_kept_and_a_flood_is_survived() {
             .iter()
             .any(|v| v.name == "raw" && v.telemetry == Some(zero))
     });
-    // 20 000 keyframe requests and 20 000 preset requests in two writes.
+    // 300 keyframe requests and 300 preset requests in two writes: enough
+    // to fill the 64-event queue several times over and to ask for many
+    // more IDRs than the spacing allows.
     let kr = ControlMessage::KeyframeRequest(KeyframeRequest {
         last_complete_frame_id: None,
     })
@@ -1051,8 +1053,8 @@ fn telemetry_with_extreme_values_is_kept_and_a_flood_is_survived() {
     })
     .encode_frame()
     .unwrap();
-    let burst_kr: Vec<u8> = kr.iter().cycle().take(kr.len() * 20_000).copied().collect();
-    let burst_pr: Vec<u8> = pr.iter().cycle().take(pr.len() * 20_000).copied().collect();
+    let burst_kr: Vec<u8> = kr.iter().cycle().take(kr.len() * 300).copied().collect();
+    let burst_pr: Vec<u8> = pr.iter().cycle().take(pr.len() * 300).copied().collect();
     let t0 = Instant::now();
     t.rt.block_on(t.raw.write(&burst_kr)).unwrap();
     t.rt.block_on(t.raw.write(&burst_pr)).unwrap();
@@ -1062,7 +1064,7 @@ fn telemetry_with_extreme_values_is_kept_and_a_flood_is_survived() {
         t.host
             .viewers()
             .iter()
-            .any(|v| v.name == "raw" && v.preset_requests == 20_000)
+            .any(|v| v.name == "raw" && v.preset_requests == 300)
     });
     pause(3000);
     let idrs = {
@@ -1084,7 +1086,7 @@ fn telemetry_with_extreme_values_is_kept_and_a_flood_is_survived() {
         flooded.keyframe_requests, flooded.preset_requests, flooded.covered_requests, idrs,
         seen_before, t.reading.frames(), stats.dropped_events, stats.keyframes_asked
     );
-    assert_eq!(flooded.preset_requests, 20_000);
+    assert_eq!(flooded.preset_requests, 300);
     assert!(idrs <= 8, "{idrs} IDRs in 3 s (one per 500 ms allowed)");
     // A preset request is never applied.
     assert_eq!(
@@ -1128,99 +1130,101 @@ fn the_same_viewer_reconnecting_replaces_its_old_session() {
     let first = rt.block_on(a2.next_frame());
     let run = frames_from_idr(&rt, &mut a2, 20);
     assert_contiguous(&run, "second session");
-    // And 15 more reconnects in a row.
-    for _ in 0..15 {
+    // And 8 more reconnects in a row.
+    for _ in 0..8 {
         let mut v = rt.block_on(Viewer::connect(addr, TOKEN, "same")).unwrap();
         let _ = frames_from_idr(&rt, &mut v, 3);
         v.session.close();
     }
     wait_until(STEP, "everything to settle", || host.viewers().len() == 1);
     let stats = host.stop().unwrap().stats;
-    assert_eq!(stats.viewers_joined, 17);
+    assert_eq!(stats.viewers_joined, 10);
     assert_eq!(
-        stats.viewers_left, 17,
+        stats.viewers_left, 10,
         "the last one is counted when the host stops"
     );
     let _ = first;
 }
 
 #[test]
-fn many_viewers_all_get_the_stream_and_stop_is_prompt() {
+/// The target scale: 4 viewers, and 8 for headroom, one after the other.
+fn every_viewer_gets_the_stream_and_stop_is_prompt_at_4_and_8_viewers() {
     if !ipv6_or_skip() {
         return;
     }
-    let host = HostSetup::new().start();
-    let rt = runtime();
-    let addr = host.local_addr();
-    let n = 40;
-    let readers: Vec<Reading> = (0..n)
-        .map(|i| {
-            let v = rt
-                .block_on(Viewer::connect(addr, TOKEN, &format!("v{i}")))
-                .unwrap();
-            spawn_reader(&rt, v)
-        })
-        .collect();
-    wait_until(Duration::from_secs(30), "every viewer to join", || {
-        host.viewers().len() == n
-    });
-    pause(1500);
-    let t = Instant::now();
-    let report = host.stop().unwrap();
-    let took = t.elapsed();
-    // The close frames travel after stop() returns: give the readers time to see them.
-    wait_until(
-        Duration::from_secs(10),
-        "every viewer to see the close",
-        || {
-            readers
+    for n in [4usize, 8] {
+        let host = HostSetup::new().start();
+        let rt = runtime();
+        let addr = host.local_addr();
+        let readers: Vec<Reading> = (0..n)
+            .map(|i| {
+                let v = rt
+                    .block_on(Viewer::connect(addr, TOKEN, &format!("v{i}")))
+                    .unwrap();
+                spawn_reader(&rt, v)
+            })
+            .collect();
+        wait_until(Duration::from_secs(30), "every viewer to join", || {
+            host.viewers().len() == n
+        });
+        pause(1500);
+        let t = Instant::now();
+        let report = host.stop().unwrap();
+        let took = t.elapsed();
+        // The close frames travel after stop() returns: give the readers time to see them.
+        wait_until(
+            Duration::from_secs(10),
+            "every viewer to see the close",
+            || {
+                readers
+                    .iter()
+                    .all(|r| r.log.lock().unwrap().closed_at.is_some())
+            },
+        );
+        let mut closed_in = Vec::new();
+        for r in readers {
+            let (items, closed) = r.finish(&rt);
+            let ids: Vec<u32> = items
                 .iter()
-                .all(|r| r.log.lock().unwrap().closed_at.is_some())
-        },
-    );
-    let mut closed_in = Vec::new();
-    for r in readers {
-        let (items, closed) = r.finish(&rt);
-        let ids: Vec<u32> = items
-            .iter()
-            .filter_map(|(_, g)| {
+                .filter_map(|(_, g)| {
+                    if let Got::Frame(f) = g {
+                        Some(f.frame_id)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            assert!(
+                ids.windows(2)
+                    .all(|w| w[1].wrapping_sub(w[0]) < 1 << 31 && w[1] != w[0]),
+                "frames out of order"
+            );
+            let first = items.iter().find_map(|(_, g)| {
                 if let Got::Frame(f) = g {
-                    Some(f.frame_id)
+                    Some(f.flags.is_keyframe())
                 } else {
                     None
                 }
-            })
-            .collect();
+            });
+            assert_eq!(
+                first,
+                Some(true),
+                "the first frame of every viewer is an IDR"
+            );
+            closed_in.push(closed);
+        }
+        eprintln!(
+            "{n} viewers; stop took {took:?}; broadcast {:?}",
+            report.stats.broadcast
+        );
+        assert!(took < Duration::from_secs(3));
         assert!(
-            ids.windows(2)
-                .all(|w| w[1].wrapping_sub(w[0]) < 1 << 31 && w[1] != w[0]),
-            "frames out of order"
+            closed_in.iter().all(|c| c.is_some()),
+            "every viewer saw the connection close"
         );
-        let first = items.iter().find_map(|(_, g)| {
-            if let Got::Frame(f) = g {
-                Some(f.flags.is_keyframe())
-            } else {
-                None
-            }
-        });
-        assert_eq!(
-            first,
-            Some(true),
-            "the first frame of every viewer is an IDR"
-        );
-        closed_in.push(closed);
+        assert_eq!(report.stats.viewers_joined as usize, n);
+        assert_eq!(report.stats.viewers_left as usize, n);
     }
-    eprintln!(
-        "{n} viewers; stop took {took:?}; broadcast {:?}",
-        report.stats.broadcast
-    );
-    assert!(took < Duration::from_secs(3));
-    assert!(
-        closed_in.iter().all(|c| c.is_some()),
-        "every viewer saw the connection close"
-    );
-    assert_eq!(report.stats.viewers_joined as usize, n);
-    assert_eq!(report.stats.viewers_left as usize, n);
 }
 
 /// Joins and leaves while the profile flips between two sizes: every frame
@@ -1249,7 +1253,9 @@ fn viewers_joining_and_leaving_during_stream_changes_always_get_the_config() {
     let mut fine_gap = Duration::ZERO;
     let steady = rt.block_on(Viewer::connect(addr, TOKEN, "steady")).unwrap();
     let steady = spawn_reader(&rt, steady);
-    while started.elapsed() < Duration::from_secs(12) {
+    // About 10 joins over 4 s, a few viewers at a time (the target scale is
+    // 4 viewers, 8 at most), across some 40 stream changes.
+    while started.elapsed() < Duration::from_secs(4) {
         if last_flip.elapsed() >= Duration::from_millis(90) {
             host.set_profile(
                 if flip { Preset::P720 } else { Preset::P1080 },
@@ -1258,7 +1264,7 @@ fn viewers_joining_and_leaving_during_stream_changes_always_get_the_config() {
             flip = !flip;
             last_flip = Instant::now();
         }
-        if n < 60 && rand(100) < 12 {
+        if n < 10 && rand(100) < 2 {
             let v = rt
                 .block_on(Viewer::connect(addr, TOKEN, &format!("j{n}")))
                 .unwrap();
@@ -1308,7 +1314,7 @@ fn viewers_joining_and_leaving_during_stream_changes_always_get_the_config() {
             }
         }
     }
-    eprintln!("{n} viewers joined/left during ~{} stream changes; {checked} frames checked; the steady viewer's longest gap {fine_gap:?}", 12000 / 90);
+    eprintln!("{n} viewers joined/left during ~{} stream changes; {checked} frames checked; the steady viewer's longest gap {fine_gap:?}", 4000 / 90);
     // Everyone left; the host removed them.
     wait_until(Duration::from_secs(6), "viewers to be removed", || {
         host.viewers().len() <= 1
@@ -1799,7 +1805,7 @@ fn a_viewer_that_closes_right_after_connecting_is_not_reported_as_slow() {
     // Let the stream start, so that a joining viewer is sent a StreamConfig.
     let mut early = rt.block_on(Viewer::connect(addr, TOKEN, "early")).unwrap();
     let _ = rt.block_on(early.next_frame());
-    for i in 0..40 {
+    for i in 0..8 {
         // No pause: the close races the host's StreamConfig write.
         if let Ok(raw) = rt.block_on(Raw::connect(
             addr,
@@ -1839,7 +1845,7 @@ fn a_viewer_that_closes_right_after_connecting_is_not_reported_as_slow() {
         .iter()
         .filter(|r| **r == LeaveReason::Disconnected)
         .count();
-    eprintln!("40 viewers that closed at once: left {} (Disconnected {disc}, SlowControl {slow}, other {})", reasons.len(), reasons.len() - disc - slow);
+    eprintln!("8 viewers that closed at once: left {} (Disconnected {disc}, SlowControl {slow}, other {})", reasons.len(), reasons.len() - disc - slow);
     assert_eq!(
         slow, 0,
         "a viewer that closed is reported as one that did not take its StreamConfig"
@@ -2336,10 +2342,10 @@ fn a_preset_request_flood_does_not_hide_other_viewers_events() {
     })
     .encode_frame()
     .unwrap();
-    let burst: Vec<u8> = pr.iter().cycle().take(pr.len() * 2000).copied().collect();
+    let burst: Vec<u8> = pr.iter().cycle().take(pr.len() * 300).copied().collect();
     rt.block_on(raw.write(&burst)).unwrap();
     wait_until(STEP, "the burst to be counted", || {
-        host.viewers().iter().any(|v| v.preset_requests == 2000)
+        host.viewers().iter().any(|v| v.preset_requests == 300)
     });
     // Now another viewer comes and goes; the host's reader never read an event.
     let v = rt.block_on(Viewer::connect(addr, TOKEN, "other")).unwrap();

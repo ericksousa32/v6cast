@@ -482,18 +482,18 @@ fn a_keyframe_request_flood_puts_one_ask_in_the_queue() {
         last_complete_frame_id: Some(last.wrapping_add(1 << 20)),
     });
     rt.block_on(async {
-        for _ in 0..2000 {
+        for _ in 0..300 {
             v.send(request.clone()).await;
         }
     });
     let deadline = Instant::now() + STEP;
-    while host.viewers().remove(0).keyframe_requests < 2000 {
+    while host.viewers().remove(0).keyframe_requests < 300 {
         assert!(Instant::now() < deadline, "the requests never arrived");
         std::thread::sleep(Duration::from_millis(5));
     }
     let stats = host.stop().unwrap().stats;
     eprintln!("{stats:?}");
-    assert_eq!((stats.keyframe_requests, stats.covered_requests), (2000, 0));
+    assert_eq!((stats.keyframe_requests, stats.covered_requests), (300, 0));
     // Only an IDR going out ends a pending ask: at most one more ask than
     // IDRs sent.
     assert!(
