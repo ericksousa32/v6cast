@@ -223,7 +223,9 @@ pub struct SessionStats {
     pub viewers_left: u64,
     /// `StreamConfig`s queued, over all viewers.
     pub configs_sent: u64,
-    /// Keyframes asked of the video thread (joins, fan-out, requests).
+    /// Keyframes asked of the video thread (joins, fan-out, requests). An
+    /// ask while one is still pending (no IDR went out since) is merged into
+    /// it, so this counts commands sent, not reasons to ask.
     pub keyframes_asked: u64,
     /// `KeyframeRequest`s received, over all viewers.
     pub keyframe_requests: u64,
@@ -299,6 +301,9 @@ struct Shared {
     stats: Mutex<SessionStats>,
     events: SyncSender<HostEvent>,
     commands: Sender<VideoCommand>,
+    /// A keyframe was asked of the video thread and no IDR went out since;
+    /// see [`Shared::ask_keyframe`].
+    keyframe_pending: AtomicBool,
     stop: watch::Sender<bool>,
 }
 
@@ -314,7 +319,15 @@ impl Shared {
         }
     }
 
+    /// Asks the video thread for an IDR, unless an ask is still pending: the
+    /// IDR that answers it answers this one too, as the pump clears the flag
+    /// before broadcasting an IDR (whoever asked before that gets it). So a
+    /// viewer flooding requests puts one command in the queue, not one per
+    /// request.
     fn ask_keyframe(&self) {
+        if self.keyframe_pending.swap(true, Ordering::SeqCst) {
+            return;
+        }
         let _ = self.commands.send(VideoCommand::RequestKeyframe);
         lock(&self.stats).keyframes_asked += 1;
     }
@@ -574,6 +587,7 @@ impl HostSession {
             stats: Mutex::new(SessionStats::default()),
             events: event_tx,
             commands: thread.commands(),
+            keyframe_pending: AtomicBool::new(false),
             stop,
         });
 
@@ -737,22 +751,22 @@ fn bridge(
 /// Sends what the video thread produces.
 async fn pump(shared: Arc<Shared>, mut video: async_mpsc::Receiver<VideoEvent>) {
     let mut broadcaster = VideoBroadcaster::new(Arc::clone(&shared.fanout));
-    // A keyframe was asked for because a viewer waits; not again until one
-    // goes out.
-    let mut asked = false;
     while let Some(event) = video.recv().await {
         match event {
             VideoEvent::Config(config) => shared.announce(config).await,
             VideoEvent::Frame(frame) => {
+                if frame.keyframe {
+                    // Before the broadcast: an ask from now on needs another IDR.
+                    shared.keyframe_pending.store(false, Ordering::SeqCst);
+                }
                 match broadcaster.send(&frame) {
                     Ok(sent) => {
                         if sent.keyframe {
                             lock(&shared.cover).on_keyframe_sent(sent.frame_id, Instant::now());
-                            asked = false;
                         }
-                        if sent.report.keyframe_wanted && !asked {
+                        // A viewer waits for an IDR (merged while one is pending).
+                        if sent.report.keyframe_wanted {
                             shared.ask_keyframe();
-                            asked = true;
                         }
                     }
                     Err(e) => tracing::warn!("an encoded frame was not sent: {e}"),
