@@ -41,8 +41,17 @@
 //!   event queue. Anything else is ignored and counted.
 //! * **Slow viewers** do not hold the host. Datagrams never wait: the fan-out
 //!   skips a frame for a viewer without room. A `StreamConfig` that cannot be
-//!   queued within [`SessionSettings::config_timeout`] (a viewer that stopped
-//!   reading its control stream) disconnects that viewer.
+//!   queued within [`SessionSettings::config_timeout`] disconnects that
+//!   viewer. That only happens once its control stream's flow-control
+//!   window is full: a viewer that stopped reading is found out at the
+//!   first stream change that no longer fits, not before (a config is a few
+//!   bytes, the window holds many).
+//!
+//!   Not handled yet, left to the bitrate control (S6): a viewer whose
+//!   datagram buffer is always full skips frames and waits for an IDR
+//!   again and again, so it makes the host send one per keyframe spacing
+//!   (500 ms) for everyone; and a `TelemetryReport` is kept as the viewer
+//!   sent it, unchecked, so S6 has to bound its values before using them.
 //! * **Leaving.** A viewer that closes, times out or breaks the protocol is
 //!   removed; the others are not affected.
 //! * **Stopping.** [`HostSession::stop`] stops the video thread, closes every
@@ -103,8 +112,10 @@ const BRIDGE_POLL: Duration = Duration::from_millis(10);
 /// Time given to the connections' close frames before the runtime stops.
 const CLOSE_GRACE: Duration = Duration::from_millis(50);
 
-/// Wraps a viewer's datagram sink. For network emulation in tests (loss, a
-/// full buffer); a real session uses the QUIC connection as it is.
+/// Wraps a viewer's datagram sink. **Unstable, for tests only**: network
+/// emulation (loss, a full buffer); a real session uses the QUIC connection
+/// as it is. It may change or go away without notice.
+#[doc(hidden)]
 pub type SinkWrapper = Arc<dyn Fn(Arc<Session>) -> Arc<dyn DatagramSink> + Send + Sync>;
 
 /// Network settings of a host session.
@@ -119,7 +130,9 @@ pub struct SessionSettings {
     /// ([`crate::keyframe_cover`]); capped at
     /// [`MAX_COVER_WINDOW`](crate::keyframe_cover::MAX_COVER_WINDOW).
     pub min_cover_window: Duration,
-    /// `None`: datagrams go straight to the connection.
+    /// Unstable, for tests only (see [`SinkWrapper`]). `None`, the default:
+    /// datagrams go straight to the connection.
+    #[doc(hidden)]
     pub sink: Option<SinkWrapper>,
 }
 
