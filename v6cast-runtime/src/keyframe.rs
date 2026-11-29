@@ -122,7 +122,9 @@ impl KeyframeScheduler {
         if self.asked_at.is_none() {
             self.stats.unrequested += 1;
         }
-        self.last_keyframe = Some(now);
+        // An output reported with an older time (out of order) must not move
+        // the period back and bring the next periodic IDR forward.
+        self.last_keyframe = Some(self.last_keyframe.map_or(now, |last| last.max(now)));
         self.asked_at = None;
         self.requested = false;
     }
