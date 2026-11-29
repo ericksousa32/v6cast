@@ -335,16 +335,14 @@ impl Shared {
         lock(&self.stats).keyframes_asked += 1;
     }
 
-    async fn send_config(&self, session: &Session, config: StreamConfig) -> bool {
-        let msg = ControlMessage::StreamConfig(config);
-        let sent = matches!(
-            tokio::time::timeout(self.settings.config_timeout, session.send_control(&msg)).await,
-            Ok(Ok(()))
-        );
-        if sent {
-            lock(&self.stats).configs_sent += 1;
-        }
-        sent
+    async fn send_config(
+        &self,
+        session: &Session,
+        config: StreamConfig,
+    ) -> Result<(), LeaveReason> {
+        write_config(session, config, self.settings.config_timeout).await?;
+        lock(&self.stats).configs_sent += 1;
+        Ok(())
     }
 
     /// Disconnects a viewer; its task reports `reason` when it ends.
@@ -362,47 +360,47 @@ impl Shared {
         let mut sends = JoinSet::new();
         for r in registry.iter() {
             let (id, session) = (r.id, Arc::clone(&r.session));
-            let msg = ControlMessage::StreamConfig(config);
             let timeout = self.settings.config_timeout;
-            sends.spawn(async move {
-                let sent = matches!(
-                    tokio::time::timeout(timeout, session.send_control(&msg)).await,
-                    Ok(Ok(()))
-                );
-                (id, sent)
-            });
+            sends.spawn(async move { (id, write_config(&session, config, timeout).await) });
         }
-        let mut late = Vec::new();
+        let mut failed = HashMap::new();
         while let Some(done) = sends.join_next().await {
             match done {
-                Ok((_, true)) => lock(&self.stats).configs_sent += 1,
-                Ok((id, false)) => late.push(id),
+                Ok((_, Ok(()))) => lock(&self.stats).configs_sent += 1,
+                Ok((id, Err(reason))) => {
+                    failed.insert(id, reason);
+                }
                 Err(e) => tracing::warn!("a StreamConfig send task failed: {e}"),
             }
         }
         registry.retain(|r| {
-            if !late.contains(&r.id) {
+            let Some(&reason) = failed.get(&r.id) else {
                 return true;
-            }
-            tracing::info!("{}: StreamConfig not taken in time, disconnecting", r.id);
+            };
             self.fanout.remove(r.sub);
-            self.kick(r.id, &r.session, LeaveReason::SlowControl);
+            if reason == LeaveReason::SlowControl {
+                tracing::info!("{}: StreamConfig not taken in time, disconnecting", r.id);
+                self.kick(r.id, &r.session, reason);
+            }
+            // Else the connection is gone: its task sees that and leaves.
             false
         });
         drop(registry);
         self.emit(HostEvent::StreamStarted(config));
     }
 
-    /// Adds a viewer to the fan-out after its `StreamConfig`. `false` if it
-    /// did not take the config.
-    async fn join(&self, id: ViewerId, session: &Arc<Session>) -> bool {
+    /// Adds a viewer to the fan-out after its `StreamConfig`. The reason to
+    /// leave if it did not take the config.
+    async fn join(&self, id: ViewerId, session: &Arc<Session>) -> Result<(), LeaveReason> {
         let mut registry = self.registry.lock().await;
         let current = *lock(&self.stream);
         if let Some(config) = current {
-            if !self.send_config(session, config).await {
+            if let Err(reason) = self.send_config(session, config).await {
                 drop(registry);
-                self.kick(id, session, LeaveReason::SlowControl);
-                return false;
+                if reason == LeaveReason::SlowControl {
+                    self.kick(id, session, reason);
+                }
+                return Err(reason);
             }
         }
         let sink: Arc<dyn DatagramSink> = match &self.settings.sink {
@@ -422,7 +420,7 @@ impl Shared {
         }
         // The fan-out holds this viewer's video until an IDR.
         self.ask_keyframe();
-        true
+        Ok(())
     }
 
     async fn leave(&self, id: ViewerId, reason: LeaveReason) {
@@ -812,6 +810,27 @@ async fn accept(shared: Arc<Shared>, mut server: Server, mut stop: watch::Receiv
     server.close();
 }
 
+/// Queues a `StreamConfig` on a viewer's control stream. Only a viewer that
+/// does not take it in time (its control window stays full) is
+/// [`LeaveReason::SlowControl`]; a connection that failed or closed
+/// meanwhile is [`LeaveReason::Disconnected`].
+async fn write_config(
+    session: &Session,
+    config: StreamConfig,
+    timeout: Duration,
+) -> Result<(), LeaveReason> {
+    let msg = ControlMessage::StreamConfig(config);
+    match tokio::time::timeout(timeout, session.send_control(&msg)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err(LeaveReason::Disconnected),
+        // The write may have waited on a connection that closed meanwhile.
+        Err(_elapsed) if session.connection().close_reason().is_some() => {
+            Err(LeaveReason::Disconnected)
+        }
+        Err(_elapsed) => Err(LeaveReason::SlowControl),
+    }
+}
+
 /// Removes a viewer whose task did not end normally: it panicked, or the
 /// runtime dropped it while shutting down. Without it the viewer would stay
 /// listed and in the fan-out, its connection open, with no `ViewerLeft`.
@@ -897,8 +916,9 @@ async fn serve(shared: Arc<Shared>, session: Arc<Session>, mut stop: watch::Rece
         },
     );
 
-    let reason = if shared.join(id, &session).await {
-        loop {
+    let reason = match shared.join(id, &session).await {
+        Err(reason) => reason,
+        Ok(()) => loop {
             let held_preset = shared.preset_due_at(id);
             let report_at =
                 tokio::time::Instant::from_std(held_preset.unwrap_or_else(Instant::now));
@@ -916,9 +936,7 @@ async fn serve(shared: Arc<Shared>, session: Arc<Session>, mut stop: watch::Rece
                     break LeaveReason::HostStopped;
                 }
             }
-        }
-    } else {
-        LeaveReason::SlowControl
+        },
     };
     shared.leave(id, reason).await;
     guard.armed = false;
