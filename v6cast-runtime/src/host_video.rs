@@ -717,6 +717,174 @@ pub(crate) mod tests {
         assert_eq!(idrs, vec![15], "500 ms after the first IDR");
     }
 
+    impl Rig {
+        pub(crate) fn set_profile(&mut self, preset: Preset, rate: FrameRate) {
+            let now = self.clock.now();
+            self.video.set_profile(preset, rate, &mut self.source, now);
+        }
+    }
+
+    fn assert_increasing(events: &[VideoEvent]) {
+        let ts: Vec<u64> = frames(events).iter().map(|f| f.timestamp_us).collect();
+        assert!(
+            ts.windows(2).all(|w| w[1] > w[0]),
+            "timestamps go back: {ts:?}"
+        );
+    }
+
+    #[test]
+    fn a_preset_and_rate_change_opens_one_new_encoder() {
+        let (factory, log) = fake();
+        let script = vec![Segment::moving(Duration::ZERO, r(1920, 1080), 30)];
+        let mut rig = Rig::new(Preset::P1080, FrameRate::Fps60, script, factory);
+        let mut events = rig.run(Duration::from_secs(1));
+        let before = events.len();
+        rig.set_profile(Preset::P720, FrameRate::Fps30);
+        events.extend(rig.run(Duration::from_secs(1)));
+        let streams: Vec<_> = configs(&events)
+            .iter()
+            .map(|c| (c.width, c.height, c.preset, c.frame_rate))
+            .collect();
+        assert_eq!(
+            streams,
+            vec![
+                (1920, 1080, Preset::P1080, FrameRate::Fps60),
+                (1280, 720, Preset::P720, FrameRate::Fps30),
+            ],
+            "no encoder for the frames still in flight"
+        );
+        let opened: Vec<_> = log
+            .opened
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|c| (c.resolution, c.frame_rate))
+            .collect();
+        assert_eq!(
+            opened,
+            vec![
+                (r(1920, 1080), FrameRate::Fps60),
+                (r(1280, 720), FrameRate::Fps30)
+            ]
+        );
+        assert_increasing(&events);
+        // After the change: ticks 33.3 ms apart, and the new stream starts
+        // with an IDR right after its Config.
+        let after: Vec<&EncodedVideo> = frames(&events[before..]);
+        assert!(after
+            .windows(2)
+            .all(|w| (33_333..=33_334).contains(&(w[1].timestamp_us - w[0].timestamp_us))));
+        let config_at = events
+            .iter()
+            .rposition(|e| matches!(e, VideoEvent::Config(_)))
+            .unwrap();
+        assert!(matches!(&events[config_at + 1], VideoEvent::Frame(f) if f.keyframe));
+        assert_eq!(rig.video.profile(), (Preset::P720, FrameRate::Fps30));
+    }
+
+    #[test]
+    fn a_rate_change_on_a_still_screen_keeps_sending_the_frame() {
+        let (factory, log) = fake();
+        let script = vec![Segment::still(Duration::ZERO, r(1280, 720))];
+        let mut rig = Rig::new(Preset::P720, FrameRate::Fps60, script, factory);
+        let mut events = rig.run(Duration::from_millis(500));
+        rig.set_profile(Preset::P720, FrameRate::Fps30);
+        events.extend(rig.run(Duration::from_millis(500)));
+        assert_eq!(
+            frames(&events).len(),
+            30 + 15,
+            "the carried frame keeps going"
+        );
+        assert_increasing(&events);
+        let rates: Vec<_> = configs(&events).iter().map(|c| c.frame_rate).collect();
+        assert_eq!(rates, vec![FrameRate::Fps60, FrameRate::Fps30]);
+        assert_eq!(log.opened.lock().unwrap().len(), 2);
+        let s = rig.video.pacer_stats();
+        assert_eq!(
+            (s.ticks, s.skipped_ticks, s.idle_ticks),
+            (45, 0, 0),
+            "{s:?}"
+        );
+    }
+
+    #[test]
+    fn a_preset_change_at_the_same_size_rebuilds_at_once() {
+        let (factory, _) = fake();
+        let script = vec![Segment::still(Duration::ZERO, r(2560, 1440))];
+        let mut rig = Rig::new(Preset::Native, FrameRate::Fps30, script, factory);
+        rig.run(Duration::from_millis(100));
+        rig.set_profile(Preset::P1440, FrameRate::Fps30);
+        let events = rig.run(Duration::from_millis(100));
+        let c = configs(&events);
+        assert_eq!(c.len(), 1, "2560x1440 at 1440p is the same size: no wait");
+        assert_eq!((c[0].preset, c[0].width), (Preset::P1440, 2560));
+    }
+
+    #[test]
+    fn a_preset_change_on_a_still_screen_waits_for_the_next_update() {
+        // Compositors send nothing while the screen is still, so the old
+        // stream goes on until the next update brings a frame of the new size.
+        let (factory, _) = fake();
+        let script = vec![
+            Segment::still(Duration::from_secs(1), r(1920, 1080)),
+            Segment::still(Duration::ZERO, r(1920, 1080)),
+        ];
+        let mut rig = Rig::new(Preset::P1080, FrameRate::Fps30, script, factory);
+        rig.run(Duration::from_millis(500));
+        rig.set_profile(Preset::P720, FrameRate::Fps30);
+        let waiting = rig.run(Duration::from_millis(400));
+        assert!(configs(&waiting).is_empty());
+        assert!(frames(&waiting).iter().all(|f| f.repeated));
+        let updated = rig.run(Duration::from_millis(200));
+        let c = configs(&updated);
+        assert_eq!((c.len(), c[0].width, c[0].height), (1, 1280, 720));
+    }
+
+    #[test]
+    fn switching_from_1080p60_to_720p30_starts_a_720p_stream() {
+        // Real encoders: openh264 in CI; with a VA-API device both sizes are
+        // above its 320x192 minimum and run on VA-API.
+        let backends = Arc::new(Mutex::new(Vec::new()));
+        let factory = Box::new(Recording {
+            inner: AutoEncoders(BackendPreference::Auto),
+            backends: Arc::clone(&backends),
+        });
+        let script = vec![Segment::moving(Duration::ZERO, r(1920, 1080), 30)];
+        let mut rig = Rig::new(Preset::P1080, FrameRate::Fps60, script, factory);
+        let mut events = rig.run(Duration::from_millis(300));
+        rig.set_profile(Preset::P720, FrameRate::Fps30);
+        events.extend(rig.run(Duration::from_millis(300)));
+        assert_increasing(&events);
+        let config_at = events
+            .iter()
+            .rposition(|e| matches!(e, VideoEvent::Config(_)))
+            .unwrap();
+        let VideoEvent::Config(c) = &events[config_at] else {
+            unreachable!()
+        };
+        assert_eq!(
+            (c.width, c.height, c.frame_rate),
+            (1280, 720, FrameRate::Fps30)
+        );
+        let VideoEvent::Frame(first) = &events[config_at + 1] else {
+            panic!("a frame follows the config")
+        };
+        assert!(first.keyframe, "the 720p stream starts with an IDR");
+        let sps = sps_payloads(&first.data);
+        assert_eq!(sps_resolution(sps[0]), Some(r(1280, 720)), "a new SPS");
+        let opened = backends.lock().unwrap().clone();
+        assert_eq!(opened.len(), 2, "{opened:?}");
+        let vaapi = v6cast_media::codec::probe()
+            .iter()
+            .any(|c| c.backend == Backend::Vaapi && c.encode);
+        if vaapi {
+            assert!(
+                opened.iter().all(|(_, b)| *b == Backend::Vaapi),
+                "{opened:?}"
+            );
+        }
+    }
+
     #[test]
     fn repeated_frames_of_a_still_screen_are_small() {
         let script = vec![Segment::still(Duration::ZERO, r(640, 368))];
