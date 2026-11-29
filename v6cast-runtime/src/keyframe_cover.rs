@@ -210,4 +210,20 @@ mod tests {
         assert_eq!(cover_window(ms(400)), MAX_COVER_WINDOW);
         assert_eq!(cover_window(Duration::MAX), MAX_COVER_WINDOW);
     }
+
+    #[test]
+    fn the_floor_can_be_set_and_is_capped_at_the_longest_window() {
+        assert_eq!(cover_window_with(Duration::ZERO, ms(300)), ms(300));
+        assert_eq!(cover_window_with(ms(200), ms(300)), ms(400));
+        assert_eq!(cover_window_with(ms(10), Duration::ZERO), ms(20));
+        assert_eq!(
+            cover_window_with(Duration::ZERO, Duration::ZERO),
+            Duration::ZERO
+        );
+        assert_eq!(
+            cover_window_with(Duration::ZERO, Duration::from_secs(9)),
+            MAX_COVER_WINDOW
+        );
+        assert_eq!(cover_window_with(Duration::MAX, ms(1)), MAX_COVER_WINDOW);
+    }
 }

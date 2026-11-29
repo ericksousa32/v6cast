@@ -411,7 +411,11 @@ fn a_keyframe_request_is_served_and_one_an_idr_answered_is_dropped() {
     if !ipv6_or_skip() {
         return;
     }
-    let host = HostSetup::new().start();
+    // A wide floor: the covered request below is read well inside it even
+    // on a loaded machine (with the default 100 ms it was not, on one CPU).
+    let mut setup = HostSetup::new();
+    setup.settings.min_cover_window = Duration::from_millis(400);
+    let host = setup.start();
     let rt = runtime();
     let mut v = rt
         .block_on(Viewer::connect(host.local_addr(), TOKEN, "asker"))
@@ -498,6 +502,56 @@ fn a_keyframe_request_flood_puts_one_ask_in_the_queue() {
         stats.keyframes_asked,
         stats.broadcast.keyframes
     );
+}
+
+#[test]
+fn the_cover_window_floor_comes_from_the_settings() {
+    if !ipv6_or_skip() {
+        return;
+    }
+    // A stale request, 150 ms after an IDR newer than its last frame:
+    // inside a 500 ms floor it is covered, with no floor (loopback, a
+    // window of twice a sub-millisecond RTT) it is served.
+    for (floor, covered) in [(Duration::from_millis(500), 1), (Duration::ZERO, 0)] {
+        let mut setup = HostSetup::new();
+        setup.settings.min_cover_window = floor;
+        let host = setup.start();
+        let rt = runtime();
+        let mut v = rt
+            .block_on(Viewer::connect(host.local_addr(), TOKEN, "asker"))
+            .unwrap();
+        idr_within(&rt, &mut v, STEP).expect("the joining IDR");
+        // An IDR sent for sure after the join: asked for once the spacing
+        // has passed (as in the test above).
+        let mut last_idr = Instant::now();
+        let mut last = 0;
+        while last_idr.elapsed() < Duration::from_millis(700) {
+            let f = rt.block_on(v.next_frame());
+            if f.flags.is_keyframe() {
+                last_idr = Instant::now();
+            }
+            last = f.frame_id;
+        }
+        rt.block_on(v.send(ControlMessage::KeyframeRequest(KeyframeRequest {
+            last_complete_frame_id: Some(last),
+        })));
+        let idr = idr_within(&rt, &mut v, Duration::from_millis(400)).expect("an IDR on request");
+        assert!(idrs_during(&rt, &mut v, Duration::from_millis(150)).is_empty());
+        rt.block_on(v.send(ControlMessage::KeyframeRequest(KeyframeRequest {
+            last_complete_frame_id: Some(idr.frame_id.wrapping_sub(1)),
+        })));
+        let deadline = Instant::now() + STEP;
+        let info = loop {
+            let info = host.viewers().remove(0);
+            if info.keyframe_requests == 2 {
+                break info;
+            }
+            assert!(Instant::now() < deadline, "the request never arrived");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(info.covered_requests, covered, "floor {floor:?}");
+        host.stop().unwrap();
+    }
 }
 
 #[test]
