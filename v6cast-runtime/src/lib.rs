@@ -31,6 +31,7 @@
 pub mod clock;
 pub mod config;
 pub mod error;
+pub mod host_thread;
 pub mod host_video;
 pub mod keyframe;
 pub mod pacer;
@@ -39,6 +40,7 @@ pub mod source;
 pub use clock::{Clock, ManualClock, SharedClock, SystemClock};
 pub use config::{HostConfig, ViewerConfig};
 pub use error::{ConfigError, Result, RuntimeError};
+pub use host_thread::{HostVideoThread, VideoCommand};
 pub use host_video::{
     AutoEncoders, EncodedVideo, EncoderFactory, HostVideo, HostVideoStats, VideoEvent,
 };
