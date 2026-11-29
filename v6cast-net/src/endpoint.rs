@@ -178,6 +178,14 @@ impl Server {
         self.endpoint
             .close(VarInt::from_u32(close_code::NORMAL), b"shutdown");
     }
+
+    /// Waits until every connection of the server has ended, its close
+    /// frames sent. After [`Server::close`], this is when the peers have been
+    /// told. A connection drains for a few round trips: bound the wait with a
+    /// timeout.
+    pub async fn wait_idle(&self) {
+        self.endpoint.wait_idle().await;
+    }
 }
 
 /// Dropping the server shuts it down: the endpoint is closed, so sessions
@@ -457,6 +465,18 @@ pub(crate) mod tests {
         let (mut send, recv) = conn.open_bi().await.unwrap();
         send.write_all(bytes).await.unwrap();
         (send, recv)
+    }
+
+    #[tokio::test]
+    async fn after_close_the_server_goes_idle_once_its_peers_are_told() {
+        let (server, _client, streamer, viewer) = pair().await;
+        server.close();
+        tokio::time::timeout(Duration::from_secs(5), server.wait_idle())
+            .await
+            .expect("the server did not go idle");
+        assert!(streamer.connection().close_reason().is_some());
+        // The close frame went out before the server went idle.
+        assert_eq!(close_code_of(viewer.connection()).await, 0);
     }
 
     #[tokio::test]
