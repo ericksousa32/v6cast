@@ -126,7 +126,9 @@ and executes, in order:
 3. `cargo test --workspace`
 
 On Windows it then builds the `view` program in release mode and publishes it as the
-`v6cast-view-windows` artifact of the run (kept 14 days).
+`v6cast-view-windows` artifact of the run. The `hardware-features` job does the same for the
+Linux `host` and `view` programs (with VA-API and PipeWire), as `v6cast-linux`, a tarball that
+keeps the executable bits. Artifacts are kept 14 days.
 
 A second job, `hardware-features`, runs only on `ubuntu-latest`. It installs the VA-API,
 GBM, DRM, PipeWire and clang development packages and runs clippy and the tests of
@@ -281,14 +283,16 @@ least 16 bytes long.
 
 ### On the Fedora host
 
-Build in the container (`dev/build-manual-tests.sh` writes `target/manual/host` and
-`target/manual/view`), open the UDP port (see [Network setup](#network-setup)), and run in your
-Wayland session:
+Get the programs without a Rust toolchain: download the `v6cast-linux` artifact of the latest
+CI run (GitHub, Actions tab) and unpack it (`tar -xzf v6cast-linux.tar.gz`); they need
+glibc 2.39 or newer (Fedora 40+). Or build them in the container: `dev/build-manual-tests.sh`
+writes `target/manual/host` and `target/manual/view` (only podman is needed on the machine).
+Open the UDP port (see [Network setup](#network-setup)), and run in your Wayland session:
 
 ```bash
 export V6CAST_TOKEN='a long secret shared with the group'
-target/manual/host --port 47600                     # monitor, 1080p60
-target/manual/host --window --preset 720p --fps 30  # one window
+./host --port 47600                     # monitor, 1080p60
+./host --window --preset 720p --fps 30  # one window
 ```
 
 The portal asks what to share. The program then prints the address to give the viewers,
@@ -309,8 +313,8 @@ $env:V6CAST_TOKEN = 'a long secret shared with the group'
 .\view.exe '[2001:db8::1]:47600'     # the address the host printed
 ```
 
-A viewer needs no inbound firewall rule: it opens the connection. On Linux,
-`target/manual/view ADDRESS` works the same way.
+A viewer needs no inbound firewall rule: it opens the connection. On Linux, `./view ADDRESS`
+works the same way.
 
 In the window: `F11` or `F` toggles full screen, `Esc` leaves full screen or quits, `1` to `4`
 ask the host for 720p, 1080p, 1440p or native and `R` for the other frame rate (the host
