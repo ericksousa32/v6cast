@@ -81,6 +81,7 @@ use bytes::Bytes;
 use thiserror::Error;
 use tokio::sync::{mpsc as async_mpsc, watch};
 use tokio::task::JoinSet;
+use v6cast_media::codec::bitrate_range;
 use v6cast_media::{Backend, Resolution};
 use v6cast_net::fanout::SinkError;
 use v6cast_net::{
@@ -91,6 +92,9 @@ use v6cast_protocol::{
     ControlMessage, FrameRate, Preset, PresetRequest, StreamConfig, TelemetryReport,
 };
 
+use crate::bitrate_control::{
+    BitrateController, BitrateReason, EncoderKind, PathSignal, STALE_REPORT, UPDATE_INTERVAL,
+};
 use crate::broadcast::{BroadcastStats, VideoBroadcaster};
 use crate::clock::SharedClock;
 use crate::config::HostConfig;
@@ -137,6 +141,9 @@ pub struct SessionSettings {
     /// ([`crate::keyframe_cover`]); capped at
     /// [`MAX_COVER_WINDOW`](crate::keyframe_cover::MAX_COVER_WINDOW).
     pub min_cover_window: Duration,
+    /// Adapt the bitrate to the viewers' paths ([`crate::bitrate_control`])
+    /// while no fixed bitrate is set. On by default.
+    pub adaptive_bitrate: bool,
     /// Unstable, for tests only (see [`SinkWrapper`]). `None`, the default:
     /// datagrams go straight to the connection.
     #[doc(hidden)]
@@ -150,6 +157,7 @@ impl Default for SessionSettings {
             config_timeout: DEFAULT_CONFIG_TIMEOUT,
             event_queue: DEFAULT_EVENT_QUEUE,
             min_cover_window: MIN_COVER_WINDOW,
+            adaptive_bitrate: true,
             sink: None,
         }
     }
@@ -162,6 +170,7 @@ impl std::fmt::Debug for SessionSettings {
             .field("config_timeout", &self.config_timeout)
             .field("event_queue", &self.event_queue)
             .field("min_cover_window", &self.min_cover_window)
+            .field("adaptive_bitrate", &self.adaptive_bitrate)
             .field("sink", &self.sink.as_ref().map(|_| "wrapped"))
             .finish()
     }
@@ -220,6 +229,11 @@ pub enum HostEvent {
     /// The video pipeline ended on its own (the capture closed or failed).
     /// Viewers stay connected, without video.
     VideoEnded { error: Option<String> },
+    /// The adaptive control set a new target bitrate.
+    BitrateChanged {
+        bitrate_bps: u32,
+        reason: BitrateReason,
+    },
 }
 
 /// A viewer as the host sees it.
@@ -348,6 +362,8 @@ struct Shared {
     /// A keyframe was asked of the video thread and no IDR went out since;
     /// see [`Shared::ask_keyframe`].
     keyframe_pending: AtomicBool,
+    /// A bitrate the host fixed; `None`: adaptive (or the preset's default).
+    fixed_bitrate: Mutex<Option<u32>>,
     stop: watch::Sender<bool>,
 }
 
@@ -685,6 +701,7 @@ impl HostSession {
             events: event_tx,
             commands: thread.commands(),
             keyframe_pending: AtomicBool::new(false),
+            fixed_bitrate: Mutex::new(None),
             stop,
         });
 
@@ -697,6 +714,9 @@ impl HostSession {
                 .spawn(move || bridge(thread, video_tx, flag, shared))?
         };
         runtime.spawn(pump(Arc::clone(&shared), video_rx));
+        if shared.settings.adaptive_bitrate {
+            runtime.spawn(adapt_bitrate(Arc::clone(&shared), shared.stop.subscribe()));
+        }
         let accept = runtime.spawn(accept(Arc::clone(&shared), server, stop_rx));
         Ok(Self {
             shared,
@@ -723,17 +743,29 @@ impl HostSession {
     /// (D6). The pipeline rebuilds the encoder when the new frames come, and
     /// every viewer is sent the new `StreamConfig` before the new stream's
     /// first frame, an IDR.
+    /// A fixed bitrate ends here: the new profile starts at its preset's
+    /// default, then adapts.
     pub fn set_profile(&self, preset: Preset, frame_rate: FrameRate) {
+        *lock(&self.shared.fixed_bitrate) = None;
         let _ = self
             .shared
             .commands
             .send(VideoCommand::SetProfile(preset, frame_rate));
     }
 
-    /// Sets the stream's target bitrate in bit/s, or back to the preset's
-    /// default with `None`. It holds until the preset or frame rate changes.
+    /// Fixes the stream's bitrate in bit/s, which turns the adaptive control
+    /// off; `None` turns it back on, from the preset's default (or just goes
+    /// back to the default when [`SessionSettings::adaptive_bitrate`] is
+    /// off). A fixed bitrate holds until the preset or frame rate changes.
     pub fn set_bitrate(&self, bps: Option<u32>) {
+        let bps = bps.filter(|&b| b > 0);
+        *lock(&self.shared.fixed_bitrate) = bps;
         let _ = self.shared.commands.send(VideoCommand::SetBitrate(bps));
+    }
+
+    /// The bitrate the host fixed, if any.
+    pub fn fixed_bitrate(&self) -> Option<u32> {
+        *lock(&self.shared.fixed_bitrate)
     }
 
     /// The video pipeline's counters and bitrate, as of its last tick.
@@ -901,6 +933,75 @@ async fn pump(shared: Arc<Shared>, mut video: async_mpsc::Receiver<VideoEvent>) 
                     message: error.to_string(),
                 });
             }
+        }
+    }
+}
+
+/// Adapts the bitrate once per [`UPDATE_INTERVAL`] until the session stops.
+async fn adapt_bitrate(shared: Arc<Shared>, mut stop: watch::Receiver<bool>) {
+    let mut interval = tokio::time::interval(UPDATE_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The profile the controller was made for.
+    let mut control: Option<((Preset, FrameRate), BitrateController)> = None;
+    loop {
+        tokio::select! {
+            _ = interval.tick() => {}
+            _ = stop.wait_for(|stopped| *stopped) => return,
+        }
+        if lock(&shared.fixed_bitrate).is_some() {
+            control = None;
+            continue;
+        }
+        let Some(stream) = lock(&shared.stream).config else {
+            continue;
+        };
+        let profile = (stream.preset, stream.frame_rate);
+        if control.as_ref().is_none_or(|(p, _)| *p != profile) {
+            // A new profile starts at its default, as the pipeline does. Say
+            // so to the pipeline too: a target sent for the old profile just
+            // before the change would otherwise stay (a no-op when it did
+            // not).
+            let range = bitrate_range(stream.preset, stream.frame_rate);
+            control = Some((profile, BitrateController::new(range)));
+            let _ = shared.commands.send(VideoCommand::SetBitrate(None));
+        }
+        let Some((_, controller)) = control.as_mut() else {
+            continue;
+        };
+        let now = Instant::now();
+        let paths: Vec<PathSignal> = lock(&shared.viewers)
+            .values()
+            .filter(|v| v.info.joined_at.is_some())
+            .filter_map(|v| {
+                let at = v.info.telemetry_at?;
+                if now.saturating_duration_since(at) > STALE_REPORT {
+                    return None;
+                }
+                let path = PathSnapshot::of(v.session.connection());
+                Some(PathSignal {
+                    loss_ppm: v.info.telemetry?.loss_ppm,
+                    rtt: path.rtt,
+                    min_rtt: path.min_rtt,
+                })
+            })
+            .collect();
+        let encoder = match lock(&shared.stats).encoder {
+            Some(Backend::Software) => EncoderKind::Software,
+            _ => EncoderKind::Hardware,
+        };
+        if let Some(change) = controller.update(now, &paths, encoder) {
+            // A fixed bitrate set meanwhile wins.
+            if lock(&shared.fixed_bitrate).is_some() {
+                continue;
+            }
+            tracing::info!("bitrate {} bit/s ({:?})", change.bitrate_bps, change.reason);
+            let _ = shared
+                .commands
+                .send(VideoCommand::SetBitrate(Some(change.bitrate_bps)));
+            shared.emit(HostEvent::BitrateChanged {
+                bitrate_bps: change.bitrate_bps,
+                reason: change.reason,
+            });
         }
     }
 }
