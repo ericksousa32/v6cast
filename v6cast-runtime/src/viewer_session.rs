@@ -120,6 +120,8 @@ pub enum ViewerEvent {
 /// Counters since the session started.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ViewerStats {
+    /// The QUIC round trip time to the host, as last measured.
+    pub rtt: Duration,
     pub datagrams: u64,
     pub bytes: u64,
     /// Video frames reassembled.
@@ -538,6 +540,7 @@ impl<L: Link> Receiving<L> {
                 },
             };
             let mut stats = lock(&self.shared.stats);
+            stats.rtt = rtt;
             stats.reassembly = self.reassembler.stats();
             stats.gate = self.gate.stats();
             drop(stats);
@@ -927,7 +930,9 @@ mod tests {
         };
         wait_until("two reports", || reports(&host).len() >= 2);
         assert_eq!(reports(&host)[0].rtt_us, 10_000);
-        assert!(viewer.stats().telemetry_reports >= 2);
+        let stats = viewer.stats();
+        assert!(stats.telemetry_reports >= 2);
+        assert_eq!(stats.rtt, Duration::from_millis(10));
     }
 
     #[test]
