@@ -31,8 +31,8 @@
 //! * **Control messages from viewers.** A `KeyframeRequest` that an IDR
 //!   already sent answers is dropped ([`crate::keyframe_cover`]); any other
 //!   asks the encoder for an IDR, within the keyframe spacing. A
-//!   `TelemetryReport` is kept per viewer ([`ViewerInfo::telemetry`]) for the
-//!   bitrate control to come (S6). A `PresetRequest` is reported as
+//!   `TelemetryReport` is kept per viewer ([`ViewerInfo::telemetry`]) and
+//!   feeds the bitrate control (below). A `PresetRequest` is reported as
 //!   [`HostEvent::PresetRequested`] and not applied: only the host changes
 //!   the stream (D6). A viewer gets at most one such event per
 //!   [`PRESET_EVENT_INTERVAL`]: requests in between only update
@@ -47,11 +47,17 @@
 //!   first stream change that no longer fits, not before (a config is a few
 //!   bytes, the window holds many).
 //!
-//!   Not handled yet, left to the bitrate control (S6): a viewer whose
-//!   datagram buffer is always full skips frames and waits for an IDR
-//!   again and again, so it makes the host send one per keyframe spacing
-//!   (500 ms) for everyone; and a `TelemetryReport` is kept as the viewer
-//!   sent it, unchecked, so S6 has to bound its values before using them.
+//!   A viewer whose datagram buffer stays full skips frames, and its
+//!   report then shows the loss: the bitrate control lowers the stream
+//!   for everyone until that viewer keeps up (one stream, the worst path
+//!   sets it). Until then it waits for an IDR again and again, so the host
+//!   sends one per keyframe spacing (500 ms).
+//! * **Bitrate.** Unless [`SessionSettings::adaptive_bitrate`] is off or the
+//!   host fixed one ([`HostSession::set_bitrate`]), a task updates a
+//!   [`BitrateController`] once a second with each
+//!   joined viewer's fresh loss report (bounded there) and QUIC round trip,
+//!   and reports each change as [`HostEvent::BitrateChanged`]. See
+//!   [`crate::bitrate_control`].
 //! * **Leaving.** A viewer that closes, times out or breaks the protocol is
 //!   removed; the others are not affected.
 //! * **Stopping.** [`HostSession::stop`] stops the video thread, closes every
@@ -249,7 +255,7 @@ pub struct ViewerInfo {
     /// QUIC path counters (RTT, congestion window, losses).
     pub path: PathSnapshot,
     /// The viewer's last `TelemetryReport` and when it came, kept for the
-    /// bitrate control (S6).
+    /// bitrate control.
     pub telemetry: Option<TelemetryReport>,
     pub telemetry_at: Option<Instant>,
     pub keyframe_requests: u64,

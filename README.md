@@ -14,7 +14,7 @@ v6cast is being built in four stages (see the technical plan in the issue tracke
 | 1 | Network engine: wire format, QUIC over IPv6, group-token auth, IPv6 discovery, telemetry | Done; validated between a Fedora host and a Windows viewer on different networks over the internet (the host behind IPv4 CGNAT, direct IPv6) |
 | 2A | Media pipeline on Linux: capture, scaling, H.264 encode/decode, rendering, conditional audio | Code done and tested in a container; live capture not yet tested on a real session |
 | 2B | Hardware H.264 and capture on Windows (NVIDIA, Intel, AMD) | Deferred: no Windows GPU hardware to test on; software encoding is used on Windows. See [Windows hardware acceleration](docs/windows-hardware-acceleration.md) |
-| 3 | Runtime: connects the network engine to the media pipeline | S0–S4 merged in dev (host pipeline, host session, viewer session); S5 (host and view programs) in review; S6 (bitrate control) and S7 (audio) pending |
+| 3 | Runtime: connects the network engine to the media pipeline | S0–S5 merged in dev (host pipeline, host and viewer sessions, host and view programs); S6 (bitrate control) in review; S7 (audio) pending |
 | 4 | Graphical interface | Not implemented |
 
 Today the repository contains the network engine, the Linux media pipeline (see
@@ -80,6 +80,25 @@ active interface. Selection rules:
 
 Receivers measure RTT, packet loss, jitter and bandwidth, and report them on the control
 stream.
+
+### Bitrate
+
+The host encodes one stream for every viewer, so the worst viewer's path sets its bitrate.
+Once a second the host looks at each viewer's last report and QUIC round trip:
+
+- **Congestion** (over 2% loss, or a round trip well above the least seen on that path,
+  which means a queue is filling): the bitrate drops at once by a quarter (by half over 10%
+  loss), never below the preset's minimum, and does not rise again for 10 seconds.
+- **A clean path** (under 0.5% loss): the bitrate rises by a tenth every 5 seconds (every
+  10 seconds with openh264, which needs an IDR per change), up to the preset's maximum.
+
+The frame rate is never lowered: it has priority over quality. Ranges per preset (Mbit/s,
+minimum / start / maximum): 720p30 1/3/5, 720p60 2/4/8, 1080p30 2/5/10, 1080p60 3/8/15,
+1440p and Native 4/10/18 at 30 fps and 6/14/25 at 60 fps. A fixed bitrate set by the host turns
+the adaptation off until the host lets it adapt again or changes the preset.
+
+With VA-API the stream is H.264 Main with CABAC, which codes the same picture in about 10%
+fewer bits than Constrained Baseline; openh264 only codes Constrained Baseline.
 
 ## Build and test
 
@@ -309,10 +328,27 @@ export V6CAST_TOKEN='a long secret shared with the group'
 ```
 
 The portal asks what to share. The program then prints the address to give the viewers,
-`[2001:db8::1]:47600` for example, every viewer that joins or leaves, and every 5 seconds each
-viewer's round trip, loss and jitter. Type a line to act on the stream: `720p 30`, `1080p 60`,
-`1440p 60` or `native 30` change the preset and frame rate for everyone, `k` sends a keyframe,
-`q` stops.
+`[2001:db8::1]:47600` for example, every viewer that joins or leaves, every bitrate change
+of the adaptive control, and every 5 seconds:
+
+- the frames sent per second against the target, the encoder (`vaapi` or `software
+  (openh264)`), the bitrate sent and its target (`auto` or `fixed`);
+- the capture pace: frames captured per second, those replaced before a tick could send
+  them, frames sent twice (a still screen) and late ticks (the encoder did not keep up);
+- each viewer's round trip, loss and jitter.
+
+Type a line to act on the stream: `720p 30`, `1080p 60`, `1440p 60` or `native 30` change the
+preset and frame rate for everyone; `bitrate 15` fixes the bitrate at 15 Mbit/s and
+`bitrate auto` lets it adapt again; `k` sends a keyframe; `q` (or Ctrl+C) stops.
+
+Options: `--bitrate MBIT` starts with a fixed bitrate, `--baseline` codes Constrained Baseline
+instead of Main on VA-API (if a viewer cannot decode Main), `--keyframe-interval SECONDS` sets
+the periodic IDR (2 s by default, 1 to 10 s), `--software` uses openh264 only.
+
+**Smooth motion needs the host's screen at 60 Hz** (or 120 Hz) when sending 60 fps. At 75 Hz,
+for example, the compositor draws 75 frames a second and v6cast sends 60, so one frame in five
+is skipped and fast motion stutters; the capture line shows it as about 15 frames replaced a
+second. v6cast sends 30 or 60 fps only.
 
 ### On the Windows viewer
 
@@ -333,7 +369,10 @@ In the window: `F11` or `F` toggles full screen, `Esc` leaves full screen or qui
 ask the host for 720p, 1080p, 1440p or native and `R` for the other frame rate (the host
 decides: it sees the request and can type it). The title shows the stream size, the frames
 shown per second, the round trip, the bitrate and the decoder; the terminal adds the losses
-and keyframe requests every 5 seconds.
+and keyframe requests every 5 seconds, and the pace: the interval between pictures as they
+arrive and as they are shown (mean, spread, worst) and the display's refresh rate. 60 fps
+cannot show evenly on a 144 Hz display (each picture stays 2 or 3 refreshes); a variable
+refresh rate (G-SYNC, FreeSync) or 120 Hz fixes that.
 
 What to check on a first test: the picture appears within a second or two of connecting; the
 frame rate in the title stays at the host's (30 or 60); a preset change on the host shows a
@@ -400,9 +439,11 @@ The menu names depend on the router, so follow its own documentation.
 - **No Windows hardware encoding.** Windows uses the software encoder (openh264) only. The
   Stage 2B status and how to resume it are in [Windows hardware acceleration](docs/windows-hardware-acceleration.md).
 - **No application yet.** Only the `host` and `view` test programs exist; the interface is
-  Stage 4. Windows can only view (no Windows capture, Stage 2B), there is no audio (S7) and the
-  bitrate does not adapt to the network yet (S6). The Windows firewall example refers to a
-  `v6cast.exe` that does not exist yet; a Windows viewer needs no inbound rule.
+  Stage 4. Windows can only view (no Windows capture, Stage 2B) and there is no audio (S7). The
+  Windows firewall example refers to a `v6cast.exe` that does not exist yet; a Windows viewer
+  needs no inbound rule.
+- **The bitrate adapts, the size does not.** When the encoder cannot keep the frame rate
+  (openh264 at large sizes), the host says so but does not lower the preset itself.
 
 ## Development
 

@@ -47,7 +47,11 @@
 //! * the [`viewer_video`] thread decodes and keeps the newest [`Picture`]
 //!   for the renderer, which draws it (S5 adds a window).
 //!
-//! Audio and the bitrate control arrive slice by slice (Etapa 3 plan).
+//! The host's bitrate follows the viewers' paths ([`bitrate_control`]):
+//! down at once on loss or a growing queue, up slowly on clean paths, the
+//! frame rate untouched.
+//!
+//! Audio arrives in the next slice (Etapa 3 plan).
 
 #![forbid(unsafe_code)]
 
