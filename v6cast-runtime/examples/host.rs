@@ -32,6 +32,7 @@ use std::time::{Duration, Instant};
 
 use v6cast_media::capture::{CaptureRequest, CaptureSource, ScreenCapture};
 use v6cast_media::codec::BackendPreference;
+use v6cast_media::Backend;
 use v6cast_net::discovery::{select_gua, system_snapshot};
 use v6cast_protocol::{FrameRate, Preset};
 use v6cast_runtime::source::output_for;
@@ -148,18 +149,46 @@ fn print_address(port: u16) -> Option<Ipv6Addr> {
     }
 }
 
-fn print_viewers(host: &HostSession, last: &mut (Instant, u64)) {
+/// Counters at the last report, for rates.
+struct Last {
+    at: Instant,
+    bytes: u64,
+    frames: u64,
+}
+
+fn print_viewers(host: &HostSession, last: &mut Last) {
     let stats = host.stats();
     let now = Instant::now();
-    let bytes = stats.broadcast.bytes;
-    let rate = common::mbits(bytes - last.1, (now - last.0).as_secs_f64());
-    *last = (now, bytes);
+    let secs = (now - last.at).as_secs_f64();
+    let (bytes, frames) = (stats.broadcast.bytes, stats.broadcast.frames);
+    let rate = common::mbits(bytes - last.bytes, secs);
+    let fps = (frames - last.frames) as f64 / secs;
+    *last = Last {
+        at: now,
+        bytes,
+        frames,
+    };
+    let encoder = stats.encoder.map_or("-".to_string(), |b| b.to_string());
+    let target = host.stream_config().map(|c| common::fps(c.frame_rate));
+    let target_text = target.map_or(String::new(), |t| format!(" of {t}"));
     let viewers = host.viewers();
     println!(
-        "{} viewer(s), sending {rate:.2} Mbit/s per viewer, {} keyframes asked",
+        "{} viewer(s), sending {fps:.0}{target_text} fps with {encoder}, {rate:.2} Mbit/s per viewer, {} keyframes asked",
         viewers.len(),
         stats.keyframes_asked
     );
+    if let Some(target) = target.filter(|&t| frames > 0 && fps < f64::from(t) * 0.9) {
+        println!(
+            "  the encoder does not keep up with {target} fps: try a smaller preset or 30 fps \
+             ('720p 30'){}",
+            if stats.encoder == Some(Backend::Software) {
+                "; software encoding (openh264) is slow at large sizes, see the README \
+                 (Hardware encode on Fedora)"
+            } else {
+                ""
+            }
+        );
+    }
     for v in viewers {
         let (loss, jitter) = v
             .telemetry
@@ -245,7 +274,11 @@ fn main() -> ExitCode {
 
     let commands = read_commands();
     let mut last_report = Instant::now();
-    let mut last_bytes = (Instant::now(), 0);
+    let mut last = Last {
+        at: Instant::now(),
+        bytes: 0,
+        frames: 0,
+    };
     let mut last_address_check = Instant::now();
     let failed = loop {
         match commands.try_recv() {
@@ -301,7 +334,7 @@ fn main() -> ExitCode {
         }
         if last_report.elapsed() >= REPORT_EVERY {
             last_report = Instant::now();
-            print_viewers(&host, &mut last_bytes);
+            print_viewers(&host, &mut last);
         }
         if last_address_check.elapsed() >= REPORT_EVERY {
             last_address_check = Instant::now();
