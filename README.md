@@ -14,12 +14,13 @@ v6cast is being built in four stages (see the technical plan in the issue tracke
 | 1 | Network engine: wire format, QUIC over IPv6, group-token auth, IPv6 discovery, telemetry | Code done; the real Fedora–Windows test is not done yet |
 | 2A | Media pipeline on Linux: capture, scaling, H.264 encode/decode, rendering, conditional audio | Code done and tested in a container; live capture not yet tested on a real session |
 | 2B | Hardware H.264 and capture on Windows (NVIDIA, Intel, AMD) | Deferred: no Windows GPU hardware to test on; software encoding is used on Windows. See [Windows hardware acceleration](docs/windows-hardware-acceleration.md) |
-| 3 | Runtime: connects the network engine to the media pipeline | S0, S1 and S2 merged in dev (host video pipeline; manual test only, no network session yet); S3 and later pending |
+| 3 | Runtime: connects the network engine to the media pipeline | S0–S2 merged in dev (host video pipeline); S3 (host session) and S4 (viewer session) in review; S5 (host/view programs), S6 (bitrate control) and S7 (audio) pending |
 | 4 | Graphical interface | Not implemented |
 
 Today the repository contains the network engine, the Linux media pipeline (see
-[Media pipeline](#media-pipeline)), the host video pipeline of Stage 3 and a skeleton for the interface.
-There is no working screen-sharing application yet.
+[Media pipeline](#media-pipeline)), the host and viewer sessions of Stage 3 (as a library, tested
+end to end on IPv6 loopback) and a skeleton for the interface. There is no program that shares a
+screen yet: the host and viewer programs are Stage 3, S5.
 
 ## Supported platforms
 
@@ -35,7 +36,7 @@ The code is a Cargo workspace with five crates:
 | `v6cast-protocol` | Binary wire format: media datagram header, control messages, frame fragmentation and reassembly. No I/O, no async. | Implemented |
 | `v6cast-net` | Network engine: QUIC (`quinn`) server and client over IPv6-only sockets, multi-viewer fan-out, IPv6 discovery, telemetry | Implemented |
 | `v6cast-media` | Screen/window capture, scaling, H.264 codec, local rendering | Linux implemented (Stage 2A) |
-| `v6cast-runtime` | Ties the network and media crates together, session management | Host video pipeline (Stage 3, S0–S2 merged); no network session yet |
+| `v6cast-runtime` | Ties the network and media crates together, session management | Host video pipeline and host session; viewer session (receive, keyframe recovery, decode); no audio or bitrate control yet |
 | `v6cast-ui` | Graphical interface | Skeleton (Stage 4) |
 
 ### Transport

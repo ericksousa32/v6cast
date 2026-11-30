@@ -21,7 +21,7 @@
 //! * **Stream changes.** A `StreamConfig` is kept
 //!   ([`ViewerSession::stream_config`]) and reported. The decoder does not
 //!   need it (it reads the size from the SPS), so an IDR that overtakes its
-//!   config, or old-size frames read after it, are fine: each [`Picture`]
+//!   config, or old-size frames read after it, are fine: each [`Picture`](crate::Picture)
 //!   says its own size.
 //! * **Telemetry.** RTT, jitter, loss and bandwidth go to the host every
 //!   `ViewerConfig::telemetry_interval`, for its bitrate control (S6).
