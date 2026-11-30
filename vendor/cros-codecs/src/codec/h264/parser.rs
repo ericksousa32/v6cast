@@ -1630,6 +1630,13 @@ impl PpsBuilder {
         self
     }
 
+    // v6cast patch: lets the encoder ask for CABAC, which Main and higher
+    // profiles allow; upstream always wrote CAVLC.
+    pub fn entropy_coding_mode_flag(mut self, value: bool) -> Self {
+        self.0.entropy_coding_mode_flag = value;
+        self
+    }
+
     pub fn pic_init_qp(self, value: u8) -> Self {
         self.pic_init_qp_minus26(value as i8 - 26)
     }
