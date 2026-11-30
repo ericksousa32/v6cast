@@ -27,6 +27,11 @@
 //!   old encoder until frames of the new size arrive, so the change opens
 //!   one encoder, not two. On a still screen that can take until the next
 //!   screen update: compositors send nothing until something changes;
+//! * [`HostVideo::set_bitrate`] changes the target bitrate of the running
+//!   encoder (the bitrate control, or the host by hand). It holds until the
+//!   preset or frame rate changes, which starts again from the new preset's
+//!   default. VA-API retunes in place; openh264 is rebuilt, which costs an
+//!   IDR, so the caller should not change it often;
 //! * per-buffer capture errors and single encode errors are counted and the
 //!   stream goes on; an encoder that cannot be opened for a size drops the
 //!   frames of that size until the size changes.
@@ -38,7 +43,7 @@
 use std::time::Instant;
 
 use v6cast_media::capture::{CaptureError, CapturedFrame, MediaEpoch};
-use v6cast_media::codec::BackendPreference;
+use v6cast_media::codec::{bitrate_range, BackendPreference, H264Profile};
 use v6cast_media::{
     open_encoder, Backend, CodecError, EncoderConfig, FrameRate, Preset, Resolution, VideoEncoder,
     VideoProfile,
@@ -113,6 +118,9 @@ pub struct HostVideoStats {
     pub open_errors: u64,
     /// Capture errors for single buffers (empty, zero-size), skipped.
     pub skipped_buffers: u64,
+    /// Bitrate changes applied to a running encoder.
+    pub bitrate_changes: u64,
+    pub bitrate_errors: u64,
 }
 
 /// What an encoder was opened for.
@@ -150,6 +158,9 @@ pub struct HostVideo {
     /// Profile for which no encoder opened; not retried until it changes.
     failed: Option<Profile>,
     stream: Option<StreamConfig>,
+    /// Bitrate asked for (bit/s); `None`: the preset's default.
+    bitrate: Option<u32>,
+    h264_profile: H264Profile,
     stats: HostVideoStats,
 }
 
@@ -174,8 +185,44 @@ impl HostVideo {
             encoder: None,
             failed: None,
             stream: None,
+            bitrate: None,
+            h264_profile: config.h264_profile,
             stats: HostVideoStats::default(),
         }
+    }
+
+    /// The bitrate the next encoder gets, and the running one should have.
+    fn target_bitrate(&self) -> u32 {
+        self.bitrate
+            .unwrap_or_else(|| bitrate_range(self.preset, self.frame_rate).default_bps)
+    }
+
+    /// Sets the target bitrate in bit/s (`None`: the preset's default) for
+    /// the running encoder and the next ones, until the preset or frame rate
+    /// changes. Zero counts as `None`.
+    pub fn set_bitrate(&mut self, bps: Option<u32>) {
+        self.bitrate = bps.filter(|&b| b > 0);
+        let target = self.target_bitrate();
+        let Some(open) = self.encoder.as_mut() else {
+            return;
+        };
+        if open.encoder.config().bitrate_bps == target {
+            return;
+        }
+        match open.encoder.set_bitrate(target) {
+            Ok(()) => self.stats.bitrate_changes += 1,
+            Err(e) => {
+                tracing::warn!("bitrate {target} not applied: {e}");
+                self.stats.bitrate_errors += 1;
+            }
+        }
+    }
+
+    /// The running encoder's bitrate, else the target of the next one.
+    pub fn bitrate(&self) -> u32 {
+        self.encoder
+            .as_ref()
+            .map_or_else(|| self.target_bitrate(), |e| e.encoder.config().bitrate_bps)
     }
 
     /// Hands over a captured frame.
@@ -215,6 +262,10 @@ impl HostVideo {
         source: &mut dyn VideoSource,
         now: Instant,
     ) {
+        if (preset, rate) != (self.preset, self.frame_rate) {
+            // A bitrate asked for the old profile does not fit the new one.
+            self.bitrate = None;
+        }
         if preset != self.preset {
             source.set_output(output_for(preset));
             self.preset = preset;
@@ -249,6 +300,7 @@ impl HostVideo {
     /// Runs the tick due at `now`, if any.
     pub fn tick(&mut self, now: Instant) -> Vec<VideoEvent> {
         let mut events = Vec::new();
+        let bitrate = self.target_bitrate();
         let Some(tick) = self.pacer.tick(now) else {
             return events;
         };
@@ -275,6 +327,8 @@ impl HostVideo {
             let mut config =
                 EncoderConfig::new(size, VideoProfile::new(self.preset, self.frame_rate));
             config.keyframe_interval = self.scheduler.encoder_backstop();
+            config.bitrate_bps = bitrate;
+            config.profile = self.h264_profile;
             match self.factory.open(&config) {
                 Ok(encoder) => {
                     self.stats.encoders_opened += 1;
@@ -398,6 +452,7 @@ pub(crate) mod tests {
         wants_idr: bool,
         count: u64,
         fail: Vec<u64>,
+        retuned: Arc<Mutex<Vec<u32>>>,
     }
 
     impl VideoEncoder for FakeEncoder {
@@ -430,16 +485,23 @@ pub(crate) mod tests {
         fn request_keyframe(&mut self) {
             self.wants_idr = true;
         }
-        fn set_bitrate(&mut self, _bps: u32) -> Result<(), CodecError> {
+        fn set_bitrate(&mut self, bps: u32) -> Result<(), CodecError> {
+            if bps == 13 {
+                return Err(CodecError::InvalidConfig("fake refuses 13 bit/s"));
+            }
+            self.config.bitrate_bps = bps;
+            self.retuned.lock().unwrap().push(bps);
             Ok(())
         }
     }
 
-    /// Opens fake encoders and records their configs; sizes listed in
-    /// `refuse` fail to open, and `fail` goes to every encoder.
+    /// Opens fake encoders and records their configs and bitrate changes;
+    /// sizes listed in `refuse` fail to open, and `fail` goes to every
+    /// encoder.
     #[derive(Clone, Default)]
     pub(crate) struct FakeEncoders {
         pub opened: Arc<Mutex<Vec<EncoderConfig>>>,
+        pub retuned: Arc<Mutex<Vec<u32>>>,
         pub refuse: Vec<Resolution>,
         pub fail: Vec<u64>,
     }
@@ -455,6 +517,7 @@ pub(crate) mod tests {
                 wants_idr: true,
                 count: 0,
                 fail: self.fail.clone(),
+                retuned: Arc::clone(&self.retuned),
             }))
         }
     }
@@ -574,6 +637,87 @@ pub(crate) mod tests {
             "the backstop"
         );
         assert_eq!(rig.video.stats().frames, 300);
+    }
+
+    #[test]
+    fn encoders_open_at_the_preset_bitrate_with_the_configured_profile() {
+        let (factory, log) = fake();
+        let script = vec![Segment::moving(Duration::ZERO, r(1280, 720), 30)];
+        let mut rig = Rig::new(Preset::P720, FrameRate::Fps60, script, factory);
+        let default = bitrate_range(Preset::P720, FrameRate::Fps60).default_bps;
+        assert_eq!(rig.video.bitrate(), default, "before any encoder");
+        rig.run(Duration::from_millis(100));
+        let opened = log.opened.lock().unwrap();
+        assert_eq!(opened[0].bitrate_bps, default);
+        assert_eq!(
+            opened[0].profile,
+            H264Profile::Main,
+            "the HostConfig default"
+        );
+        assert_eq!(rig.video.bitrate(), default);
+    }
+
+    #[test]
+    fn a_bitrate_change_retunes_the_running_encoder_and_the_next_ones() {
+        let (factory, log) = fake();
+        let script = vec![
+            Segment::moving(Duration::from_secs(1), r(640, 368), 30),
+            Segment::moving(Duration::from_secs(1), r(1280, 720), 30),
+        ];
+        let mut rig = Rig::new(Preset::Native, FrameRate::Fps30, script, factory);
+        rig.run(Duration::from_millis(500));
+        rig.video.set_bitrate(Some(12_000_000));
+        assert_eq!(rig.video.bitrate(), 12_000_000);
+        assert_eq!(*log.retuned.lock().unwrap(), vec![12_000_000]);
+        // The same value again changes nothing.
+        rig.video.set_bitrate(Some(12_000_000));
+        assert_eq!(rig.video.stats().bitrate_changes, 1);
+        // A new size opens a new encoder with the bitrate asked for.
+        rig.run(Duration::from_secs(1));
+        let opened = log.opened.lock().unwrap().clone();
+        assert_eq!(opened.len(), 2);
+        assert_eq!(opened[1].bitrate_bps, 12_000_000);
+        // Back to the preset's default.
+        rig.video.set_bitrate(None);
+        let default = bitrate_range(Preset::Native, FrameRate::Fps30).default_bps;
+        assert_eq!(rig.video.bitrate(), default);
+        assert_eq!(log.retuned.lock().unwrap().last(), Some(&default));
+    }
+
+    #[test]
+    fn a_profile_change_starts_from_the_new_presets_default_bitrate() {
+        let (factory, log) = fake();
+        let script = vec![Segment::moving(Duration::ZERO, r(1920, 1080), 30)];
+        let mut rig = Rig::new(Preset::P1080, FrameRate::Fps60, script, factory);
+        rig.run(Duration::from_millis(200));
+        rig.video.set_bitrate(Some(20_000_000));
+        let now = rig.clock.now();
+        rig.video
+            .set_profile(Preset::P720, FrameRate::Fps30, &mut rig.source, now);
+        rig.run(Duration::from_secs(1));
+        let opened = log.opened.lock().unwrap();
+        let last = opened.last().unwrap();
+        assert_eq!(last.resolution, r(1280, 720));
+        assert_eq!(
+            last.bitrate_bps,
+            bitrate_range(Preset::P720, FrameRate::Fps30).default_bps
+        );
+    }
+
+    #[test]
+    fn a_refused_bitrate_is_counted_and_the_stream_goes_on() {
+        let (factory, _) = fake();
+        let script = vec![Segment::moving(Duration::ZERO, r(640, 368), 30)];
+        let mut rig = Rig::new(Preset::Native, FrameRate::Fps30, script, factory);
+        rig.run(Duration::from_millis(200));
+        let before = rig.video.bitrate();
+        rig.video.set_bitrate(Some(13));
+        assert_eq!(rig.video.stats().bitrate_errors, 1);
+        assert_eq!(rig.video.bitrate(), before, "the encoder kept its bitrate");
+        assert!(!frames(&rig.run(Duration::from_millis(200))).is_empty());
+        // Zero means the default.
+        rig.video.set_bitrate(Some(0));
+        assert_eq!(rig.video.bitrate(), before);
     }
 
     #[test]
