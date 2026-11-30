@@ -34,3 +34,7 @@ pipewire = ["v6cast-media/pipewire"]
 [[example]]
 name = "host_pipeline"
 required-features = ["pipewire"]
+
+[[example]]
+name = "host"
+required-features = ["pipewire"]
