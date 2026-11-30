@@ -102,13 +102,20 @@ enum Command {
     Quit,
 }
 
-/// Reads commands from standard input on its own thread.
+/// Reads commands from standard input on its own thread. Ctrl+C is `q`, so
+/// the viewers are told the host stopped instead of waiting for a timeout.
 fn read_commands() -> mpsc::Receiver<Command> {
     let (tx, rx) = mpsc::channel();
+    let on_interrupt = tx.clone();
+    if let Err(e) = ctrlc::set_handler(move || {
+        let _ = on_interrupt.send(Command::Quit);
+    }) {
+        eprintln!("Ctrl+C will not stop cleanly ({e}); type 'q' instead");
+    }
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines() {
             let Ok(line) = line else { break };
-            let line = line.trim();
+            let line = line.trim().trim_matches(['\'', '"']).trim();
             let command = match line {
                 "" => continue,
                 "q" | "quit" => Command::Quit,

@@ -25,6 +25,8 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 winit = "0.30.13"
 wgpu = "30.0.2"
 pollster = "1.0.3"
+# The `host` example: Ctrl+C stops the session cleanly.
+ctrlc = "3.5.3"
 
 [features]
 default = []

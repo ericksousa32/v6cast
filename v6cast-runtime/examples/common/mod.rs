@@ -29,9 +29,10 @@ pub fn rate(fps: &str) -> Result<FrameRate, String> {
     }
 }
 
-/// `720p 30`, `1080p:60`: a preset and a frame rate.
+/// `720p 30`, `1080p:60`, `'1440p 60'`: a preset and a frame rate. Quotes,
+/// as in the examples of the help text, are ignored.
 pub fn profile(text: &str) -> Result<(Preset, FrameRate), String> {
-    let mut parts = text.split([' ', ':']).filter(|p| !p.is_empty());
+    let mut parts = text.split([' ', ':', '\'', '"']).filter(|p| !p.is_empty());
     let p = preset(parts.next().ok_or("give a preset and a frame rate")?)?;
     let f = rate(parts.next().ok_or("give a frame rate (30 or 60)")?)?;
     Ok((p, f))
