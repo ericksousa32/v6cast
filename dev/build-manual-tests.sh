@@ -5,6 +5,8 @@
 #   dev/build-manual-tests.sh
 #   target/manual/capture_portal --help
 #   target/manual/host_pipeline --help
+#   target/manual/host --help
+#   target/manual/view --help
 #
 # The programs need the host's Wayland session and xdg-desktop-portal, so they
 # run on the host, not in the container. Runtime libraries they use are part
@@ -19,7 +21,7 @@ mkdir -p "$ROOT/target/manual"
     set -euo pipefail
     cargo build --release -p v6cast-media --features pipewire --examples
     cargo build --release -p v6cast-runtime --features pipewire --examples
-    for example in capture_portal host_pipeline; do
+    for example in capture_portal host_pipeline host view; do
         cp "$CARGO_TARGET_DIR/release/examples/$example" /work/target/manual/
         echo "built target/manual/$example"
     done
