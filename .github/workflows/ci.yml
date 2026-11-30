@@ -80,3 +80,20 @@ jobs:
 
       - name: Test (vaapi, pipewire)
         run: cargo test -p v6cast-media -p v6cast-runtime --features vaapi,pipewire
+
+      # The host and view programs for Linux, so testing does not need a Rust
+      # toolchain. Built on Ubuntu: they need glibc 2.39 or newer (Fedora 40+)
+      # and the libpipewire, libva, libgbm and libdrm of a normal desktop.
+      - name: Build the Linux host and view programs
+        run: |
+          cargo build --release -p v6cast-runtime --features vaapi,pipewire --example host --example view
+          # A tarball keeps the executable bits, which artifacts drop.
+          tar -czf v6cast-linux.tar.gz -C target/release/examples host view
+
+      - name: Upload the Linux host and view programs
+        uses: actions/upload-artifact@v4
+        with:
+          name: v6cast-linux
+          path: v6cast-linux.tar.gz
+          if-no-files-found: error
+          retention-days: 14
