@@ -52,6 +52,9 @@ pub enum RuntimeError {
     /// context; it needs a plain thread.
     #[error("called inside an async context; call it from a plain thread")]
     AsyncContext,
+    /// The host did not answer, or did not accept the token, in time.
+    #[error("the host did not answer within {0:?}")]
+    ConnectTimeout(std::time::Duration),
 }
 
 /// Result of the runtime.

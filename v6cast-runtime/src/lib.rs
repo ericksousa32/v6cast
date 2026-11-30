@@ -9,7 +9,7 @@
 //!                     ^          ^                        |
 //!                     |    keyframe scheduler <-----------+  (keyframe wanted,
 //!                     |          ^                            viewer requests)
-//! viewer: QUIC datagrams -> telemetry -> reassembler -> decoder -> renderer
+//! viewer: QUIC datagrams -> telemetry -> reassembler -> gate -> decoder -> renderer
 //!         control stream: StreamConfig (host -> viewer),
 //!                         KeyframeRequest, TelemetryReport (viewer -> host)
 //! ```
@@ -23,7 +23,7 @@
 //! tested with a [`ManualClock`] and without a GPU or a real network.
 //!
 //! Built so far: [`config`] (host and viewer settings), [`error`],
-//! [`clock`], and the host:
+//! [`clock`], the host:
 //!
 //! * the video side up to the encoder: a [`source`] (portal capture or a
 //!   synthetic script), the [`pacer`], the [`keyframe`] scheduler, the
@@ -35,10 +35,19 @@
 //!   [`broadcast`]er, answers keyframe requests (dropping those an IDR
 //!   already answers, see [`keyframe_cover`]), keeps telemetry and reports
 //!   preset requests without applying them (D6). It is built for up to 4
-//!   viewers at once and tested with up to 6, no more.
+//!   viewers at once and tested with up to 6, no more;
 //!
-//! The viewer, audio and the bitrate control arrive slice by slice (Etapa 3
-//! plan).
+//! and the viewer:
+//!
+//! * the [`viewer_session`] connects to a host, reassembles its datagrams,
+//!   keeps and reports its `StreamConfig`, sends telemetry and forwards
+//!   preset requests (the host decides, D6);
+//! * the [`frame_gate`] passes only frames the decoder can use and asks the
+//!   host for an IDR after a gap, a full decode queue or a decode failure;
+//! * the [`viewer_video`] thread decodes and keeps the newest [`Picture`]
+//!   for the renderer, which draws it (S5 adds a window).
+//!
+//! Audio and the bitrate control arrive slice by slice (Etapa 3 plan).
 
 #![forbid(unsafe_code)]
 
@@ -46,6 +55,7 @@ pub mod broadcast;
 pub mod clock;
 pub mod config;
 pub mod error;
+pub mod frame_gate;
 pub mod host_session;
 pub mod host_thread;
 pub mod host_video;
@@ -53,11 +63,14 @@ pub mod keyframe;
 pub mod keyframe_cover;
 pub mod pacer;
 pub mod source;
+pub mod viewer_session;
+pub mod viewer_video;
 
 pub use broadcast::{BroadcastStats, SentFrame, VideoBroadcaster};
 pub use clock::{Clock, ManualClock, SharedClock, SystemClock};
 pub use config::{HostConfig, ViewerConfig};
 pub use error::{ConfigError, Result, RuntimeError};
+pub use frame_gate::{FrameGate, GateStats, Verdict};
 pub use host_session::{
     HostEvent, HostSession, LeaveReason, SessionError, SessionReport, SessionSettings,
     SessionStats, SinkWrapper, ViewerId, ViewerInfo,
@@ -70,3 +83,9 @@ pub use keyframe::{KeyframeScheduler, KeyframeStats};
 pub use keyframe_cover::KeyframeCover;
 pub use pacer::{FramePacer, PacedFrame, PacerStats, Tick};
 pub use source::{Motion, Segment, SyntheticSource, VideoSource};
+pub use viewer_session::{
+    EndReason, ViewerEvent, ViewerReport, ViewerSession, ViewerSettings, ViewerStats,
+};
+pub use viewer_video::{
+    DecodeStats, DecodeThreadError, Picture, Pictures, ReceivedFrame, ViewerVideoThread,
+};
