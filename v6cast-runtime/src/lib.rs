@@ -54,6 +54,7 @@ pub mod keyframe;
 pub mod keyframe_cover;
 pub mod pacer;
 pub mod source;
+pub mod viewer_video;
 
 pub use broadcast::{BroadcastStats, SentFrame, VideoBroadcaster};
 pub use clock::{Clock, ManualClock, SharedClock, SystemClock};
@@ -72,3 +73,6 @@ pub use keyframe::{KeyframeScheduler, KeyframeStats};
 pub use keyframe_cover::KeyframeCover;
 pub use pacer::{FramePacer, PacedFrame, PacerStats, Tick};
 pub use source::{Motion, Segment, SyntheticSource, VideoSource};
+pub use viewer_video::{
+    DecodeStats, DecodeThreadError, Picture, Pictures, ReceivedFrame, ViewerVideoThread,
+};
