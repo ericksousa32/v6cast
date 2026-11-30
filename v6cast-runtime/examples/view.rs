@@ -7,6 +7,9 @@
 //! ```
 //!
 //! The address is the one the `host` program prints; without a port, 47600.
+//! Every few seconds the terminal also shows the pace: the interval between
+//! pictures as they arrive and as they are shown (mean, spread, worst), and
+//! the display's refresh rate. 60 fps on a 144 Hz display cannot be even.
 //! The title bar shows the stream size, the frame rate shown, the round trip
 //! time, the bitrate received and the decoder backend; the terminal prints
 //! the same with the losses and keyframe requests every few seconds.
@@ -178,7 +181,8 @@ impl Gpu {
         self.surface.configure(self.renderer.device(), &self.config);
     }
 
-    fn draw(&mut self) {
+    /// Draws the last uploaded picture; `true` when it was presented.
+    fn draw(&mut self) -> bool {
         let target = Resolution::new(self.config.width, self.config.height);
         let texture = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t) => t,
@@ -188,18 +192,58 @@ impl Gpu {
                 self.renderer.render(&view, target);
                 self.renderer.queue().present(t);
                 self.surface.configure(self.renderer.device(), &self.config);
-                return;
+                return true;
             }
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 self.surface.configure(self.renderer.device(), &self.config);
-                return;
+                return false;
             }
             // Minimised, busy or a validation error: skip this frame.
-            _ => return,
+            _ => return false,
         };
         let view = texture.texture.create_view(&Default::default());
         self.renderer.render(&view, target);
         self.renderer.queue().present(texture);
+        true
+    }
+}
+
+/// Intervals between events since the last [`Pace::take`]: mean, spread
+/// and worst. Even motion has the spread near zero.
+#[derive(Default)]
+struct Pace {
+    last: Option<Instant>,
+    count: u32,
+    sum_ms: f64,
+    sum_sq: f64,
+    worst_ms: f64,
+}
+
+impl Pace {
+    fn record(&mut self, at: Instant) {
+        if let Some(prev) = self.last {
+            let ms = at.saturating_duration_since(prev).as_secs_f64() * 1000.0;
+            self.count += 1;
+            self.sum_ms += ms;
+            self.sum_sq += ms * ms;
+            self.worst_ms = self.worst_ms.max(ms);
+        }
+        self.last = Some(at);
+    }
+
+    fn take(&mut self) -> String {
+        if self.count == 0 {
+            return "-".into();
+        }
+        let n = f64::from(self.count);
+        let mean = self.sum_ms / n;
+        let spread = (self.sum_sq / n - mean * mean).max(0.0).sqrt();
+        let text = format!("{mean:.1} ms ±{spread:.1}, worst {:.1}", self.worst_ms);
+        *self = Self {
+            last: self.last,
+            ..Self::default()
+        };
+        text
     }
 }
 
@@ -225,6 +269,13 @@ struct App {
     last_title: Instant,
     last_print: Instant,
     last_stats: (Instant, ViewerStats),
+    /// When pictures arrived, and when new ones were shown.
+    arrived: Pace,
+    presented: Pace,
+    /// A picture was uploaded and not shown yet.
+    fresh: bool,
+    /// The display's refresh rate, when the system says.
+    display_hz: Option<f64>,
     ended: Option<EndReason>,
     error: Option<String>,
 }
@@ -250,6 +301,8 @@ impl App {
         self.shown.decode += picture
             .decoded_at
             .saturating_duration_since(picture.received_at);
+        self.arrived.record(picture.received_at);
+        self.fresh = true;
         if let Some(gpu) = &mut self.gpu {
             gpu.renderer.upload(&picture.frame);
         }
@@ -292,9 +345,21 @@ impl App {
         if self.last_title.elapsed() >= TITLE_EVERY {
             self.refresh_title();
         }
-        let print_due = self.last_print.elapsed() >= PRINT_EVERY;
-        if let Some(viewer) = self.viewer.as_ref().filter(|_| print_due) {
-            self.last_print = Instant::now();
+        if self.last_print.elapsed() < PRINT_EVERY {
+            return;
+        }
+        self.last_print = Instant::now();
+        let display = self
+            .display_hz
+            .map_or("display rate unknown".to_string(), |hz| {
+                format!("display {hz:.0} Hz")
+            });
+        println!(
+            "pace: arrived {}, shown {}, {display}",
+            self.arrived.take(),
+            self.presented.take()
+        );
+        if let Some(viewer) = &self.viewer {
             let s = viewer.stats();
             println!(
                 "rtt {:.1} ms, {} frames, {} gaps, {} keyframe requests, {} decode errors, {} replaced",
@@ -441,6 +506,13 @@ impl ApplicationHandler<Wake> for App {
             }
         }
         window.request_redraw();
+        self.display_hz = window
+            .current_monitor()
+            .and_then(|m| m.refresh_rate_millihertz())
+            .map(|mhz| f64::from(mhz) / 1000.0);
+        if let Some(hz) = self.display_hz {
+            println!("display: {hz:.0} Hz");
+        }
         self.window = Some(window);
     }
 
@@ -463,8 +535,9 @@ impl ApplicationHandler<Wake> for App {
                 }
             }
             WindowEvent::RedrawRequested => {
-                if let Some(gpu) = &mut self.gpu {
-                    gpu.draw();
+                let presented = self.gpu.as_mut().is_some_and(Gpu::draw);
+                if presented && std::mem::take(&mut self.fresh) {
+                    self.presented.record(Instant::now());
                 }
             }
             WindowEvent::KeyboardInput {
@@ -625,6 +698,10 @@ fn main() -> ExitCode {
         stream: None,
         last_title: now,
         last_print: now,
+        arrived: Pace::default(),
+        presented: Pace::default(),
+        fresh: false,
+        display_hz: None,
         ended: None,
         error: None,
     };
