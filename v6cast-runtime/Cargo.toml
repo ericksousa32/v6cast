@@ -21,6 +21,12 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "
 # window, malformed control frames.
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+# The `view` example: a window and the GPU surface it draws into.
+winit = "0.30.13"
+wgpu = "30.0.2"
+pollster = "1.0.3"
+# The `host` example: Ctrl+C stops the session cleanly.
+ctrlc = "3.5.3"
 
 [features]
 default = []
@@ -33,4 +39,8 @@ pipewire = ["v6cast-media/pipewire"]
 
 [[example]]
 name = "host_pipeline"
+required-features = ["pipewire"]
+
+[[example]]
+name = "host"
 required-features = ["pipewire"]

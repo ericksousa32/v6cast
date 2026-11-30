@@ -11,21 +11,22 @@ v6cast is being built in four stages (see the technical plan in the issue tracke
 
 | Stage | Scope | Status |
 |-------|-------|--------|
-| 1 | Network engine: wire format, QUIC over IPv6, group-token auth, IPv6 discovery, telemetry | Code done; the real Fedora–Windows test is not done yet |
+| 1 | Network engine: wire format, QUIC over IPv6, group-token auth, IPv6 discovery, telemetry | Done; validated between a Fedora host and a Windows viewer on different networks over the internet (the host behind IPv4 CGNAT, direct IPv6) |
 | 2A | Media pipeline on Linux: capture, scaling, H.264 encode/decode, rendering, conditional audio | Code done and tested in a container; live capture not yet tested on a real session |
 | 2B | Hardware H.264 and capture on Windows (NVIDIA, Intel, AMD) | Deferred: no Windows GPU hardware to test on; software encoding is used on Windows. See [Windows hardware acceleration](docs/windows-hardware-acceleration.md) |
-| 3 | Runtime: connects the network engine to the media pipeline | S0–S2 merged in dev (host video pipeline); S3 (host session) and S4 (viewer session) in review; S5 (host/view programs), S6 (bitrate control) and S7 (audio) pending |
+| 3 | Runtime: connects the network engine to the media pipeline | S0–S4 merged in dev (host pipeline, host session, viewer session); S5 (host and view programs) in review; S6 (bitrate control) and S7 (audio) pending |
 | 4 | Graphical interface | Not implemented |
 
 Today the repository contains the network engine, the Linux media pipeline (see
-[Media pipeline](#media-pipeline)), the host and viewer sessions of Stage 3 (as a library, tested
-end to end on IPv6 loopback) and a skeleton for the interface. There is no program that shares a
-screen yet: the host and viewer programs are Stage 3, S5.
+[Media pipeline](#media-pipeline)), the host and viewer sessions of Stage 3 and two test programs
+that use them, `host` (Linux) and `view` (Linux and Windows): see
+[Sharing a screen](#sharing-a-screen-test-programs). There is no graphical application yet
+(Stage 4), and no audio (Stage 3, S7).
 
 ## Supported platforms
 
 - Fedora Linux
-- Windows (CI builds and tests it; no test on real Windows hardware has been run yet)
+- Windows, as a viewer (CI builds and tests it; the `view` program was tested on a real Windows machine, watching a Fedora host over the internet)
 
 ## Architecture
 
@@ -124,6 +125,11 @@ and executes, in order:
 2. `cargo clippy --workspace --all-targets -- -D warnings`
 3. `cargo test --workspace`
 
+On Windows it then builds the `view` program in release mode and publishes it as the
+`v6cast-view-windows` artifact of the run. The `hardware-features` job does the same for the
+Linux `host` and `view` programs (with VA-API and PipeWire), as `v6cast-linux`, a tarball that
+keeps the executable bits. Artifacts are kept 14 days.
+
 A second job, `hardware-features`, runs only on `ubuntu-latest`. It installs the VA-API,
 GBM, DRM, PipeWire and clang development packages and runs clippy and the tests of
 `v6cast-media` with the `vaapi` and `pipewire` features. Tests that need `/dev/dri` skip
@@ -165,9 +171,22 @@ pkg-config libpipewire-0.3-dev libspa-0.2-dev`. On Fedora, `libva-devel`, `mesa-
 
 ### Hardware encode on Fedora
 
-Stock Fedora Mesa does not provide H.264 VA-API. To use the hardware encoder on the host,
-install `mesa-va-drivers-freeworld` from RPM Fusion. The build container already includes
-it. Check with `vainfo`: it should list `VAEntrypointEncSlice` for `H264`.
+Stock Fedora Mesa does not provide H.264 VA-API, so without it the host falls back to
+openh264, which cannot keep 1080p at 60 fps (the `host` program says so). To use the hardware
+encoder on an AMD or Intel GPU, enable RPM Fusion (free) and **install**
+`mesa-va-drivers-freeworld`. Do not `dnf swap` it for `mesa-va-drivers`: on Fedora 45 that
+package no longer exists on its own (the VA-API driver is part of `mesa-dri-drivers`), and the
+swap fails with a `mesa-libGL` / `mesa-dri-drivers` conflict. The freeworld driver installs in
+`/usr/lib64/dri-freeworld/`, which libva searches by itself; no reboot is needed.
+
+```bash
+sudo dnf install https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm
+sudo dnf install mesa-va-drivers-freeworld
+vainfo | grep -i h264   # should list VAEntrypointEncSlice
+```
+
+The freeworld package must match the Fedora Mesa version; right after a Mesa update RPM Fusion
+can lag a few days. The build container already includes it.
 
 ### Manual capture test
 
@@ -264,6 +283,63 @@ What it does not cover:
 - PipeWire and XDG portal screen capture need the host's Wayland session. Run the
   compiled binary on the host for manual capture tests.
 
+## Sharing a screen (test programs)
+
+Two programs in `v6cast-runtime/examples` run a real session until the interface exists:
+
+- `host` (Linux, Wayland): shares a monitor or a window through the portal;
+- `view` (Linux and Windows): shows a host's stream in a window.
+
+Both read the group token from `--token` or, better (it then stays out of the shell history),
+from the `V6CAST_TOKEN` environment variable. It must be the same secret on every machine, at
+least 16 bytes long.
+
+### On the Fedora host
+
+Get the programs without a Rust toolchain: download the `v6cast-linux` artifact of the latest
+CI run (GitHub, Actions tab) and unpack it (`tar -xzf v6cast-linux.tar.gz`); they need
+glibc 2.39 or newer (Fedora 40+). Or build them in the container: `dev/build-manual-tests.sh`
+writes `target/manual/host` and `target/manual/view` (only podman is needed on the machine).
+Open the UDP port (see [Network setup](#network-setup)), and run in your Wayland session:
+
+```bash
+export V6CAST_TOKEN='a long secret shared with the group'
+./host --port 47600                     # monitor, 1080p60
+./host --window --preset 720p --fps 30  # one window
+```
+
+The portal asks what to share. The program then prints the address to give the viewers,
+`[2001:db8::1]:47600` for example, every viewer that joins or leaves, and every 5 seconds each
+viewer's round trip, loss and jitter. Type a line to act on the stream: `720p 30`, `1080p 60`,
+`1440p 60` or `native 30` change the preset and frame rate for everyone, `k` sends a keyframe,
+`q` stops.
+
+### On the Windows viewer
+
+Download `view.exe` from the `v6cast-view-windows` artifact of the latest CI run (GitHub,
+Actions tab), or build it with `cargo build --release -p v6cast-runtime --example view`. Then,
+in PowerShell:
+
+```powershell
+$env:V6CAST_TOKEN = 'a long secret shared with the group'
+.\view.exe --test-pattern            # first: checks the window and the GPU, no network
+.\view.exe '[2001:db8::1]:47600'     # the address the host printed
+```
+
+A viewer needs no inbound firewall rule: it opens the connection. On Linux, `./view ADDRESS`
+works the same way.
+
+In the window: `F11` or `F` toggles full screen, `Esc` leaves full screen or quits, `1` to `4`
+ask the host for 720p, 1080p, 1440p or native and `R` for the other frame rate (the host
+decides: it sees the request and can type it). The title shows the stream size, the frames
+shown per second, the round trip, the bitrate and the decoder; the terminal adds the losses
+and keyframe requests every 5 seconds.
+
+What to check on a first test: the picture appears within a second or two of connecting; the
+frame rate in the title stays at the host's (30 or 60); a preset change on the host shows a
+new `stream:` line on both sides and the picture goes on; closing the host ends the viewer
+with `HostClosed`.
+
 ## Network setup
 
 v6cast does not pick a port for you. The server is started with a bind address such as
@@ -323,8 +399,10 @@ The menu names depend on the router, so follow its own documentation.
   There is no relay or alternative transport.
 - **No Windows hardware encoding.** Windows uses the software encoder (openh264) only. The
   Stage 2B status and how to resume it are in [Windows hardware acceleration](docs/windows-hardware-acceleration.md).
-- **No application yet.** Stage 2B and stages 3 and 4 (Windows and other GPUs, runtime,
-  interface) are not implemented. The Windows firewall example refers to a binary that does not exist yet.
+- **No application yet.** Only the `host` and `view` test programs exist; the interface is
+  Stage 4. Windows can only view (no Windows capture, Stage 2B), there is no audio (S7) and the
+  bitrate does not adapt to the network yet (S6). The Windows firewall example refers to a
+  `v6cast.exe` that does not exist yet; a Windows viewer needs no inbound rule.
 
 ## Development
 

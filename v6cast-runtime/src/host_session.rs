@@ -81,7 +81,7 @@ use bytes::Bytes;
 use thiserror::Error;
 use tokio::sync::{mpsc as async_mpsc, watch};
 use tokio::task::JoinSet;
-use v6cast_media::Resolution;
+use v6cast_media::{Backend, Resolution};
 use v6cast_net::fanout::SinkError;
 use v6cast_net::{
     DatagramSink, FanOut, NetError, PathSnapshot, Server, ServerConfig, Session, SubscriberId,
@@ -265,6 +265,8 @@ pub struct SessionStats {
     /// Events dropped because the reader fell behind.
     pub dropped_events: u64,
     pub broadcast: BroadcastStats,
+    /// The backend that encoded the last frame (`None` before the first).
+    pub encoder: Option<Backend>,
 }
 
 /// What [`HostSession::stop`] returns.
@@ -869,7 +871,9 @@ async fn pump(shared: Arc<Shared>, mut video: async_mpsc::Receiver<VideoEvent>) 
                     }
                     Err(e) => tracing::warn!("an encoded frame was not sent: {e}"),
                 }
-                lock(&shared.stats).broadcast = broadcaster.stats();
+                let mut stats = lock(&shared.stats);
+                stats.broadcast = broadcaster.stats();
+                stats.encoder = Some(frame.backend);
             }
             VideoEvent::EncodeFailed(e) => {
                 tracing::debug!("encode failed: {e}");
