@@ -171,9 +171,22 @@ pkg-config libpipewire-0.3-dev libspa-0.2-dev`. On Fedora, `libva-devel`, `mesa-
 
 ### Hardware encode on Fedora
 
-Stock Fedora Mesa does not provide H.264 VA-API. To use the hardware encoder on the host,
-install `mesa-va-drivers-freeworld` from RPM Fusion. The build container already includes
-it. Check with `vainfo`: it should list `VAEntrypointEncSlice` for `H264`.
+Stock Fedora Mesa does not provide H.264 VA-API, so without it the host falls back to
+openh264, which cannot keep 1080p at 60 fps (the `host` program says so). To use the hardware
+encoder on an AMD or Intel GPU, enable RPM Fusion (free) and **install**
+`mesa-va-drivers-freeworld`. Do not `dnf swap` it for `mesa-va-drivers`: on Fedora 45 that
+package no longer exists on its own (the VA-API driver is part of `mesa-dri-drivers`), and the
+swap fails with a `mesa-libGL` / `mesa-dri-drivers` conflict. The freeworld driver installs in
+`/usr/lib64/dri-freeworld/`, which libva searches by itself; no reboot is needed.
+
+```bash
+sudo dnf install https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm
+sudo dnf install mesa-va-drivers-freeworld
+vainfo | grep -i h264   # should list VAEntrypointEncSlice
+```
+
+The freeworld package must match the Fedora Mesa version; right after a Mesa update RPM Fusion
+can lag a few days. The build container already includes it.
 
 ### Manual capture test
 
