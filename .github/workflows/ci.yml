@@ -37,6 +37,21 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
+      # The view program for a Windows viewer, so testing does not need a
+      # Rust toolchain on that machine.
+      - name: Build the Windows view program
+        if: runner.os == 'Windows'
+        run: cargo build --release -p v6cast-runtime --example view
+
+      - name: Upload the Windows view program
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: v6cast-view-windows
+          path: target/release/examples/view.exe
+          if-no-files-found: error
+          retention-days: 14
+
   hardware-features:
     name: vaapi and pipewire features (ubuntu-latest)
     runs-on: ubuntu-latest
