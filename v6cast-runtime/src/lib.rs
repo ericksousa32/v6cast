@@ -75,7 +75,7 @@ pub use host_session::{
     HostEvent, HostSession, LeaveReason, SessionError, SessionReport, SessionSettings,
     SessionStats, SinkWrapper, ViewerId, ViewerInfo,
 };
-pub use host_thread::{HostVideoThread, ThreadError, VideoCommand};
+pub use host_thread::{HostVideoThread, ThreadError, VideoCommand, VideoSnapshot};
 pub use host_video::{
     AutoEncoders, EncodedVideo, EncoderFactory, HostVideo, HostVideoStats, VideoEvent,
 };

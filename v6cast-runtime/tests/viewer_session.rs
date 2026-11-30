@@ -223,6 +223,28 @@ fn a_host_profile_change_reaches_the_viewer() {
 }
 
 #[test]
+fn a_bitrate_change_reaches_the_encoder_and_the_viewer_goes_on() {
+    if !ipv6_or_skip() {
+        return;
+    }
+    let host = host(SessionSettings::default());
+    let viewer = connect(&host, "alice");
+    picture(&viewer);
+    host.set_bitrate(Some(1_500_000));
+    let deadline = Instant::now() + STEP;
+    while host.video_snapshot().bitrate_bps != 1_500_000 {
+        assert!(Instant::now() < deadline, "the bitrate was not applied");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(host.video_snapshot().video.bitrate_changes, 1);
+    // openh264 is rebuilt for a new bitrate: the viewer gets an IDR and goes on.
+    let after = pictures(&viewer, 10);
+    assert!(after.iter().all(|p| p.frame.resolution() == SCREEN));
+    assert_eq!(viewer.stop().unwrap().stats.decode.errors, 0);
+    host.stop().unwrap();
+}
+
+#[test]
 fn a_viewer_preset_request_reaches_the_host() {
     if !ipv6_or_skip() {
         return;

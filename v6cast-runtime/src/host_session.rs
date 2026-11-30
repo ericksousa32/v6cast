@@ -95,7 +95,9 @@ use crate::broadcast::{BroadcastStats, VideoBroadcaster};
 use crate::clock::SharedClock;
 use crate::config::HostConfig;
 use crate::error::RuntimeError;
-use crate::host_thread::{HostVideoThread, ThreadError, ThreadResult, VideoCommand};
+use crate::host_thread::{
+    HostVideoThread, SharedSnapshot, ThreadError, ThreadResult, VideoCommand, VideoSnapshot,
+};
 use crate::host_video::{HostVideo, HostVideoStats, VideoEvent};
 use crate::keyframe_cover::{cover_window_with, KeyframeCover, MIN_COVER_WINDOW};
 use crate::source::VideoSource;
@@ -626,6 +628,7 @@ pub struct HostSession {
     bridge_stop: Arc<AtomicBool>,
     events: Receiver<HostEvent>,
     local_addr: SocketAddrV6,
+    video: SharedSnapshot,
 }
 
 impl std::fmt::Debug for HostSession {
@@ -668,6 +671,7 @@ impl HostSession {
         let local_addr = server.local_addr()?;
 
         let thread = HostVideoThread::spawn(video, source, clock)?;
+        let video = thread.shared_snapshot();
         let (event_tx, events) = mpsc::sync_channel(settings.event_queue.max(1));
         let (stop, stop_rx) = watch::channel(false);
         let shared = Arc::new(Shared {
@@ -702,6 +706,7 @@ impl HostSession {
             bridge_stop,
             events,
             local_addr,
+            video,
         })
     }
 
@@ -723,6 +728,17 @@ impl HostSession {
             .shared
             .commands
             .send(VideoCommand::SetProfile(preset, frame_rate));
+    }
+
+    /// Sets the stream's target bitrate in bit/s, or back to the preset's
+    /// default with `None`. It holds until the preset or frame rate changes.
+    pub fn set_bitrate(&self, bps: Option<u32>) {
+        let _ = self.shared.commands.send(VideoCommand::SetBitrate(bps));
+    }
+
+    /// The video pipeline's counters and bitrate, as of its last tick.
+    pub fn video_snapshot(&self) -> VideoSnapshot {
+        *lock(&self.video)
     }
 
     /// Asks for an IDR for everyone, within the keyframe spacing.
