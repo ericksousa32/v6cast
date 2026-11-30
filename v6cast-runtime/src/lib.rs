@@ -51,6 +51,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod bitrate_control;
 pub mod broadcast;
 pub mod clock;
 pub mod config;
@@ -66,6 +67,7 @@ pub mod source;
 pub mod viewer_session;
 pub mod viewer_video;
 
+pub use bitrate_control::{BitrateChange, BitrateController, BitrateReason, PathSignal};
 pub use broadcast::{BroadcastStats, SentFrame, VideoBroadcaster};
 pub use clock::{Clock, ManualClock, SharedClock, SystemClock};
 pub use config::{HostConfig, ViewerConfig};
