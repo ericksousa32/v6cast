@@ -1,0 +1,351 @@
+//! Viewer and host sessions end to end: QUIC on `[::1]`, a synthetic source
+//! on the system clock, openh264 on both sides.
+//!
+//! Tests start with `if !ipv6_or_skip() { return; }`; with
+//! `V6CAST_REQUIRE_IPV6=1` (CI) a missing IPv6 loopback fails them instead.
+
+use std::io::Write;
+use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use v6cast_media::codec::{open_decoder, BackendPreference};
+use v6cast_media::Resolution;
+use v6cast_net::fanout::SinkError;
+use v6cast_net::{DatagramSink, GroupToken, NetError, Session};
+use v6cast_protocol::{FrameRate, Preset};
+use v6cast_runtime::source::output_for;
+use v6cast_runtime::{
+    AutoEncoders, EndReason, HostConfig, HostEvent, HostSession, HostVideo, Picture, RuntimeError,
+    Segment, SessionSettings, SharedClock, SinkWrapper, SyntheticSource, SystemClock, ViewerConfig,
+    ViewerEvent, ViewerSession, ViewerSettings,
+};
+
+const TOKEN: &str = "a group token for the tests";
+/// Longest wait for anything on loopback before a test fails.
+const STEP: Duration = Duration::from_secs(10);
+/// The synthetic screen: small, so openh264 keeps up on a busy runner.
+const SCREEN: Resolution = Resolution {
+    width: 640,
+    height: 368,
+};
+
+fn ipv6_or_skip() -> bool {
+    let ok = std::net::UdpSocket::bind(SocketAddr::V6(loopback(0))).is_ok();
+    if !ok {
+        let message = "IPv6 loopback ([::1]) is not available";
+        if std::env::var_os("V6CAST_REQUIRE_IPV6").is_some_and(|v| v != "0") {
+            panic!("{message} and V6CAST_REQUIRE_IPV6 is set");
+        }
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: {message}; the test did not run"
+        );
+    }
+    ok
+}
+
+fn loopback(port: u16) -> SocketAddrV6 {
+    SocketAddrV6::new(Ipv6Addr::LOCALHOST, port, 0, 0)
+}
+
+/// A host sending the moving synthetic screen at Native 30 fps, software
+/// encoder.
+fn host(settings: SessionSettings) -> HostSession {
+    let clock: SharedClock = Arc::new(SystemClock);
+    let mut config = HostConfig::new(0, GroupToken::new(TOKEN).unwrap(), "test host");
+    config.bind = loopback(0);
+    config.preset = Preset::Native;
+    config.frame_rate = FrameRate::Fps30;
+    let epoch = clock.epoch_now();
+    let video = HostVideo::new(
+        &config,
+        epoch,
+        Box::new(AutoEncoders(BackendPreference::SoftwareOnly)),
+        clock.now(),
+    );
+    let source = SyntheticSource::new(
+        Arc::clone(&clock),
+        epoch,
+        vec![Segment::moving(Duration::ZERO, SCREEN, 30)],
+        output_for(Preset::Native),
+    );
+    HostSession::start(&config, settings, video, Box::new(source), clock)
+        .expect("host session starts")
+}
+
+fn viewer_config(host: &HostSession, token: &str, name: &str) -> ViewerConfig {
+    ViewerConfig::new(
+        loopback(host.local_addr().port()),
+        GroupToken::new(token).unwrap(),
+        name,
+    )
+}
+
+fn connect(host: &HostSession, name: &str) -> ViewerSession {
+    let decoder = open_decoder(BackendPreference::SoftwareOnly).unwrap();
+    ViewerSession::connect(
+        &viewer_config(host, TOKEN, name),
+        ViewerSettings::default(),
+        Box::new(decoder),
+    )
+    .expect("viewer connects")
+}
+
+fn picture(viewer: &ViewerSession) -> Picture {
+    viewer.pictures().wait_timeout(STEP).expect("a picture")
+}
+
+/// Viewer events until `want` matches one (returned), within `STEP`.
+fn viewer_event(viewer: &ViewerSession, want: impl Fn(&ViewerEvent) -> bool) -> ViewerEvent {
+    let deadline = Instant::now() + STEP;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match viewer.events().recv_timeout(left) {
+            Ok(e) if want(&e) => return e,
+            Ok(_) => {}
+            Err(_) => panic!("no such viewer event within {STEP:?}"),
+        }
+    }
+}
+
+fn host_event(host: &HostSession, want: impl Fn(&HostEvent) -> bool) -> HostEvent {
+    let deadline = Instant::now() + STEP;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match host.events().recv_timeout(left) {
+            Ok(e) if want(&e) => return e,
+            Ok(_) => {}
+            Err(_) => panic!("no such host event within {STEP:?}"),
+        }
+    }
+}
+
+/// `n` pictures, waiting for each.
+fn pictures(viewer: &ViewerSession, n: usize) -> Vec<Picture> {
+    (0..n).map(|_| picture(viewer)).collect()
+}
+
+#[test]
+fn a_viewer_shows_the_host_stream() {
+    if !ipv6_or_skip() {
+        return;
+    }
+    let host = host(SessionSettings::default());
+    let viewer = connect(&host, "alice");
+    assert_eq!(viewer.host_name(), "test host");
+    let ViewerEvent::StreamStarted(config) =
+        viewer_event(&viewer, |e| matches!(e, ViewerEvent::StreamStarted(_)))
+    else {
+        unreachable!()
+    };
+    assert_eq!((config.width, config.height), (640, 368));
+    assert_eq!(viewer.stream_config(), Some(config));
+
+    let first = picture(&viewer);
+    assert!(first.keyframe, "the first picture is the joining IDR");
+    assert_eq!(first.frame.resolution(), SCREEN);
+    let later = pictures(&viewer, 20);
+    // In order, on the host's clock.
+    for pair in later.windows(2) {
+        assert!(pair[1].timestamp_us > pair[0].timestamp_us);
+    }
+    let report = viewer.stop().unwrap();
+    assert_eq!(report.ended, Some(EndReason::Stopped));
+    let s = report.stats;
+    assert_eq!(s.decode.errors, 0);
+    assert!(s.decode.pictures >= 21);
+    host_event(&host, |e| matches!(e, HostEvent::ViewerLeft { .. }));
+    host.stop().unwrap();
+}
+
+#[test]
+fn a_wrong_token_is_refused() {
+    if !ipv6_or_skip() {
+        return;
+    }
+    let host = host(SessionSettings::default());
+    let decoder = open_decoder(BackendPreference::SoftwareOnly).unwrap();
+    let refused = ViewerSession::connect(
+        &viewer_config(&host, "not the group token at all", "mallory"),
+        ViewerSettings::default(),
+        Box::new(decoder),
+    );
+    assert!(
+        matches!(refused, Err(RuntimeError::Net(NetError::AuthRejected))),
+        "{refused:?}"
+    );
+    host.stop().unwrap();
+}
+
+#[test]
+fn several_viewers_see_the_same_stream() {
+    if !ipv6_or_skip() {
+        return;
+    }
+    let host = host(SessionSettings::default());
+    let viewers: Vec<ViewerSession> = ["a", "b", "c"].iter().map(|n| connect(&host, n)).collect();
+    for viewer in &viewers {
+        let p = pictures(viewer, 10);
+        assert_eq!(p[0].frame.resolution(), SCREEN);
+    }
+    assert_eq!(host.viewers().len(), 3);
+    for viewer in viewers {
+        assert_eq!(viewer.stop().unwrap().stats.decode.errors, 0);
+    }
+    host.stop().unwrap();
+}
+
+#[test]
+fn a_host_profile_change_reaches_the_viewer() {
+    if !ipv6_or_skip() {
+        return;
+    }
+    let host = host(SessionSettings::default());
+    let viewer = connect(&host, "alice");
+    picture(&viewer);
+    host.set_profile(Preset::P720, FrameRate::Fps60);
+    let ViewerEvent::StreamStarted(config) = viewer_event(
+        &viewer,
+        |e| matches!(e, ViewerEvent::StreamStarted(c) if c.frame_rate == FrameRate::Fps60),
+    ) else {
+        unreachable!()
+    };
+    assert_eq!(config.preset, Preset::P720);
+    // Pictures go on after the new stream's IDR.
+    let after = pictures(&viewer, 10);
+    assert!(after.iter().all(|p| p.frame.resolution() == SCREEN));
+    assert_eq!(viewer.stop().unwrap().stats.decode.errors, 0);
+    host.stop().unwrap();
+}
+
+#[test]
+fn a_viewer_preset_request_reaches_the_host() {
+    if !ipv6_or_skip() {
+        return;
+    }
+    let host = host(SessionSettings::default());
+    let viewer = connect(&host, "alice");
+    picture(&viewer);
+    viewer.request_preset(Preset::P1080, FrameRate::Fps60);
+    let event = host_event(&host, |e| matches!(e, HostEvent::PresetRequested { .. }));
+    assert!(matches!(
+        event,
+        HostEvent::PresetRequested {
+            preset: Preset::P1080,
+            frame_rate: FrameRate::Fps60,
+            ..
+        }
+    ));
+    drop(viewer);
+    host.stop().unwrap();
+}
+
+#[test]
+fn the_viewer_sends_telemetry() {
+    if !ipv6_or_skip() {
+        return;
+    }
+    let host = host(SessionSettings::default());
+    let mut config = viewer_config(&host, TOKEN, "alice");
+    config.telemetry_interval = Duration::from_millis(100);
+    let decoder = open_decoder(BackendPreference::SoftwareOnly).unwrap();
+    let viewer =
+        ViewerSession::connect(&config, ViewerSettings::default(), Box::new(decoder)).unwrap();
+    picture(&viewer);
+    let deadline = Instant::now() + STEP;
+    loop {
+        // The first report may come before the bandwidth is measured.
+        let got = host
+            .viewers()
+            .iter()
+            .find_map(|v| v.telemetry.filter(|r| r.bandwidth_bps > 0));
+        if let Some(report) = got {
+            assert!(report.loss_ppm <= 1_000_000, "{report:?}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "no telemetry within {STEP:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(viewer);
+    host.stop().unwrap();
+}
+
+#[test]
+fn the_host_stopping_ends_the_viewer() {
+    if !ipv6_or_skip() {
+        return;
+    }
+    let host = host(SessionSettings::default());
+    let viewer = connect(&host, "alice");
+    picture(&viewer);
+    host.stop().unwrap();
+    assert_eq!(
+        viewer_event(&viewer, |e| matches!(e, ViewerEvent::Ended(_))),
+        ViewerEvent::Ended(EndReason::HostClosed)
+    );
+    assert_eq!(viewer.ended(), Some(EndReason::HostClosed));
+    // The renderer is told no more pictures come once the viewer stops.
+    let pictures = Arc::clone(viewer.pictures());
+    viewer.stop().unwrap();
+    assert!(pictures.is_closed());
+}
+
+/// Drops one datagram in `every`.
+struct Lossy {
+    inner: Arc<Session>,
+    every: usize,
+    count: AtomicUsize,
+}
+
+impl DatagramSink for Lossy {
+    fn send_space(&self) -> usize {
+        self.inner.send_space()
+    }
+    fn send(&self, datagram: Bytes) -> Result<(), SinkError> {
+        if self.count.fetch_add(1, Ordering::Relaxed) % self.every == self.every / 2 {
+            return Ok(());
+        }
+        DatagramSink::send(&*self.inner, datagram)
+    }
+    fn is_closed(&self) -> bool {
+        DatagramSink::is_closed(&*self.inner)
+    }
+}
+
+#[test]
+fn under_loss_the_viewer_asks_for_idrs_and_recovers() {
+    if !ipv6_or_skip() {
+        return;
+    }
+    // Rare enough that most IDRs (tens of datagrams) arrive whole.
+    let wrap: SinkWrapper = Arc::new(|session| {
+        Arc::new(Lossy {
+            inner: session,
+            every: 150,
+            count: AtomicUsize::new(0),
+        })
+    });
+    let host = host(SessionSettings {
+        sink: Some(wrap),
+        ..SessionSettings::default()
+    });
+    let viewer = connect(&host, "alice");
+    picture(&viewer);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    // Two losses seen, then an IDR picture after them: the viewer recovered.
+    while viewer.stats().gate.gaps < 2 {
+        assert!(Instant::now() < deadline, "no losses seen");
+        picture(&viewer);
+    }
+    while !picture(&viewer).keyframe {
+        assert!(Instant::now() < deadline, "the viewer did not recover");
+    }
+    let s = viewer.stop().unwrap().stats;
+    assert!(s.keyframe_requests > 0, "{s:?}");
+    assert_eq!(s.decode.errors, 0, "nothing broken reached the decoder");
+    assert!(host.stats().keyframe_requests > 0);
+    host.stop().unwrap();
+}
