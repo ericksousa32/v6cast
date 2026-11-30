@@ -157,6 +157,7 @@ fn a_viewer_shows_the_host_stream() {
     let s = report.stats;
     assert_eq!(s.decode.errors, 0);
     assert!(s.decode.pictures >= 21);
+    assert_eq!(host.stats().encoder, Some(v6cast_media::Backend::Software));
     host_event(&host, |e| matches!(e, HostEvent::ViewerLeft { .. }));
     host.stop().unwrap();
 }
