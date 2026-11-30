@@ -11,7 +11,7 @@ v6cast is being built in four stages (see the technical plan in the issue tracke
 
 | Stage | Scope | Status |
 |-------|-------|--------|
-| 1 | Network engine: wire format, QUIC over IPv6, group-token auth, IPv6 discovery, telemetry | Code done; the real Fedora–Windows test is not done yet |
+| 1 | Network engine: wire format, QUIC over IPv6, group-token auth, IPv6 discovery, telemetry | Done; validated between a Fedora host and a Windows viewer on different networks over the internet (the host behind IPv4 CGNAT, direct IPv6) |
 | 2A | Media pipeline on Linux: capture, scaling, H.264 encode/decode, rendering, conditional audio | Code done and tested in a container; live capture not yet tested on a real session |
 | 2B | Hardware H.264 and capture on Windows (NVIDIA, Intel, AMD) | Deferred: no Windows GPU hardware to test on; software encoding is used on Windows. See [Windows hardware acceleration](docs/windows-hardware-acceleration.md) |
 | 3 | Runtime: connects the network engine to the media pipeline | S0–S4 merged in dev (host pipeline, host session, viewer session); S5 (host and view programs) in review; S6 (bitrate control) and S7 (audio) pending |
@@ -26,7 +26,7 @@ that use them, `host` (Linux) and `view` (Linux and Windows): see
 ## Supported platforms
 
 - Fedora Linux
-- Windows (CI builds and tests it; no test on real Windows hardware has been run yet)
+- Windows, as a viewer (CI builds and tests it; the `view` program was tested on a real Windows machine, watching a Fedora host over the internet)
 
 ## Architecture
 
