@@ -46,6 +46,7 @@ pub mod broadcast;
 pub mod clock;
 pub mod config;
 pub mod error;
+pub mod frame_gate;
 pub mod host_session;
 pub mod host_thread;
 pub mod host_video;
@@ -58,6 +59,7 @@ pub use broadcast::{BroadcastStats, SentFrame, VideoBroadcaster};
 pub use clock::{Clock, ManualClock, SharedClock, SystemClock};
 pub use config::{HostConfig, ViewerConfig};
 pub use error::{ConfigError, Result, RuntimeError};
+pub use frame_gate::{FrameGate, GateStats, Verdict};
 pub use host_session::{
     HostEvent, HostSession, LeaveReason, SessionError, SessionReport, SessionSettings,
     SessionStats, SinkWrapper, ViewerId, ViewerInfo,
