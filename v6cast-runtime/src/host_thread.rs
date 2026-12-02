@@ -27,6 +27,7 @@
 //!   pipeline cannot hang the program that shuts it down.
 
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -37,6 +38,7 @@ use v6cast_media::{FrameRate, Preset};
 
 use crate::clock::SharedClock;
 use crate::host_video::{HostVideo, HostVideoStats, VideoEvent};
+use crate::pacer::PacerStats;
 use crate::source::VideoSource;
 
 /// Events buffered between the pipeline thread and its consumer.
@@ -49,6 +51,9 @@ pub enum VideoCommand {
     RequestKeyframe,
     /// Change the preset and frame rate (host only).
     SetProfile(Preset, FrameRate),
+    /// Change the target bitrate in bit/s; `None` for the preset's default
+    /// (see [`HostVideo::set_bitrate`]).
+    SetBitrate(Option<u32>),
     Stop,
 }
 
@@ -69,10 +74,23 @@ pub enum ThreadError {
 /// How the pipeline thread ended.
 pub type ThreadResult = Result<HostVideoStats, ThreadError>;
 
+/// The pipeline's counters and bitrate, as of its last tick.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VideoSnapshot {
+    pub video: HostVideoStats,
+    pub pacer: PacerStats,
+    /// The encoder's bitrate (or the next encoder's), bit/s.
+    pub bitrate_bps: u32,
+}
+
+/// Where the pipeline thread leaves its [`VideoSnapshot`].
+pub type SharedSnapshot = Arc<Mutex<VideoSnapshot>>;
+
 /// A running host video pipeline. See the module docs.
 pub struct HostVideoThread {
     commands: Sender<VideoCommand>,
     events: Receiver<VideoEvent>,
+    snapshot: SharedSnapshot,
     thread: Option<JoinHandle<ThreadResult>>,
 }
 
@@ -84,14 +102,27 @@ impl HostVideoThread {
     ) -> std::io::Result<Self> {
         let (commands, command_rx) = mpsc::channel();
         let (event_tx, events) = mpsc::sync_channel(EVENT_QUEUE);
+        let snapshot = Arc::new(Mutex::new(snapshot_of(&video)));
+        let shared = Arc::clone(&snapshot);
         let thread = std::thread::Builder::new()
             .name("v6cast-host-video".into())
-            .spawn(move || run(video, source, clock, command_rx, event_tx))?;
+            .spawn(move || run(video, source, clock, command_rx, event_tx, shared))?;
         Ok(Self {
             commands,
             events,
+            snapshot,
             thread: Some(thread),
         })
+    }
+
+    /// The pipeline's counters as of its last tick.
+    pub fn snapshot(&self) -> VideoSnapshot {
+        *self.snapshot.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The same, for another thread.
+    pub fn shared_snapshot(&self) -> SharedSnapshot {
+        Arc::clone(&self.snapshot)
     }
 
     /// A sender for commands, for other threads.
@@ -160,8 +191,10 @@ fn run(
     clock: SharedClock,
     commands: Receiver<VideoCommand>,
     events: SyncSender<VideoEvent>,
+    snapshot: SharedSnapshot,
 ) -> ThreadResult {
     loop {
+        *snapshot.lock().unwrap_or_else(|p| p.into_inner()) = snapshot_of(&video);
         if !apply_commands(&commands, &mut video, source.as_mut(), &clock) {
             return Ok(video.stats());
         }
@@ -182,6 +215,14 @@ fn run(
     }
 }
 
+fn snapshot_of(video: &HostVideo) -> VideoSnapshot {
+    VideoSnapshot {
+        video: video.stats(),
+        pacer: video.pacer_stats(),
+        bitrate_bps: video.bitrate(),
+    }
+}
+
 /// Applies the waiting commands. `false` when the thread must stop.
 fn apply_commands(
     commands: &Receiver<VideoCommand>,
@@ -195,6 +236,7 @@ fn apply_commands(
             Ok(VideoCommand::SetProfile(preset, rate)) => {
                 video.set_profile(preset, rate, source, clock.now());
             }
+            Ok(VideoCommand::SetBitrate(bps)) => video.set_bitrate(bps),
             Ok(VideoCommand::Stop) | Err(TryRecvError::Disconnected) => return false,
             Err(TryRecvError::Empty) => return true,
         }
@@ -289,6 +331,34 @@ mod tests {
         assert!(matches!(other[..], [VideoEvent::Config(_)]), "{other:?}");
         let stats = stop(thread, &clock, period).unwrap();
         assert!(stats.frames >= 30);
+    }
+
+    #[test]
+    fn a_bitrate_command_reaches_the_encoder_and_the_snapshot() {
+        let clock = ManualClock::new();
+        let shared: SharedClock = Arc::new(clock.clone());
+        let script = vec![Segment::still(Duration::ZERO, r(640, 368))];
+        let thread = spawn_on(shared, Preset::Native, FrameRate::Fps30, script);
+        let period = Duration::from_nanos(33_333_334);
+        let mut other = Vec::new();
+        next_frame(&thread, &mut other);
+        thread.send(VideoCommand::SetBitrate(Some(9_000_000)));
+        // The snapshot is taken before each tick, after the commands.
+        for _ in 0..2 {
+            clock.advance(period);
+            next_frame(&thread, &mut other);
+        }
+        let snap = thread.snapshot();
+        assert_eq!(snap.bitrate_bps, 9_000_000);
+        assert_eq!(snap.video.bitrate_changes, 1);
+        assert!(snap.video.frames >= 2);
+        assert_eq!(snap.pacer.ticks, snap.video.frames);
+        // The thread may have ticked again since: compare what holds.
+        assert_eq!(
+            thread.shared_snapshot().lock().unwrap().bitrate_bps,
+            9_000_000
+        );
+        stop(thread, &clock, period).unwrap();
     }
 
     #[test]

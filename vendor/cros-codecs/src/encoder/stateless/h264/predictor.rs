@@ -117,8 +117,15 @@ impl<Picture, Reference> LowDelayH264<Picture, Reference> {
             ((min_qp + max_qp) / 2) as u8
         };
 
+        // v6cast patch: CABAC for the profiles that allow it (not Baseline or
+        // Extended). It codes the same picture in about 10% fewer bits.
+        let cabac = !matches!(
+            self.delegate.config.profile,
+            Profile::Baseline | Profile::Extended
+        );
         let pps = PpsBuilder::new(Rc::clone(&sps))
             .pic_parameter_set_id(0)
+            .entropy_coding_mode_flag(cabac)
             .pic_init_qp(init_qp)
             .deblocking_filter_control_present_flag(true)
             .num_ref_idx_l0_default_active(1)

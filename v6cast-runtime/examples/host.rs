@@ -13,7 +13,9 @@
 //! bitrate sent. Commands on standard input, one per line:
 //!
 //! * `720p 30`, `1080p 60`, `1440p 60`, `native 30`: change the preset and
-//!   frame rate for everyone;
+//!   frame rate for everyone (the bitrate goes back to automatic);
+//! * `bitrate 15`: fix the bitrate at 15 Mbit/s; `bitrate auto`: let it adapt
+//!   to the viewers' paths again (the default);
 //! * `k`: send a keyframe now;
 //! * `q` (or end of input): stop.
 //!
@@ -31,14 +33,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use v6cast_media::capture::{CaptureRequest, CaptureSource, ScreenCapture};
-use v6cast_media::codec::BackendPreference;
+use v6cast_media::codec::{BackendPreference, H264Profile};
 use v6cast_media::Backend;
 use v6cast_net::discovery::{select_gua, system_snapshot};
 use v6cast_protocol::{FrameRate, Preset};
+use v6cast_runtime::pacer::PacerStats;
 use v6cast_runtime::source::output_for;
 use v6cast_runtime::{
-    AutoEncoders, HostConfig, HostEvent, HostSession, HostVideo, SessionSettings, SharedClock,
-    SystemClock,
+    AutoEncoders, BitrateReason, HostConfig, HostEvent, HostSession, HostVideo, SessionSettings,
+    SharedClock, SystemClock,
 };
 
 const DEFAULT_PORT: u16 = 47600;
@@ -53,11 +56,30 @@ struct Args {
     preset: Preset,
     rate: FrameRate,
     encoder: BackendPreference,
+    /// Fixed bitrate, bit/s; `None`: adaptive.
+    bitrate: Option<u32>,
+    baseline: bool,
+    keyframe_interval: Option<Duration>,
 }
 
 const USAGE: &str = "usage: host [--port N] [--token T] [--name NAME] [--monitor|--window] \
-    [--preset 720p|1080p|1440p|native] [--fps 30|60] [--software]\n\
-    The group token can also come from V6CAST_TOKEN.";
+    [--preset 720p|1080p|1440p|native] [--fps 30|60] [--software] [--bitrate MBIT] \
+    [--baseline] [--keyframe-interval SECONDS]\n\
+    The group token can also come from V6CAST_TOKEN.\n\
+    --bitrate fixes the bitrate (Mbit/s); without it the bitrate adapts to the viewers.\n\
+    --baseline codes H.264 Constrained Baseline instead of Main (CABAC) on VA-API.\n\
+    --keyframe-interval sets the periodic IDR (default 2 s, 1 to 10 s).";
+
+/// `15` or `7.5`: Mbit/s, as bit/s.
+fn mbit(text: &str) -> Result<u32, String> {
+    let m: f64 = text
+        .parse()
+        .map_err(|_| format!("{text} is not a bitrate in Mbit/s"))?;
+    if !(0.1..=200.0).contains(&m) {
+        return Err(format!("{text} Mbit/s is out of 0.1..=200"));
+    }
+    Ok((m * 1e6) as u32)
+}
 
 fn parse_args() -> Result<Args, String> {
     let mut args = Args {
@@ -68,6 +90,9 @@ fn parse_args() -> Result<Args, String> {
         preset: Preset::P1080,
         rate: FrameRate::Fps60,
         encoder: BackendPreference::Auto,
+        bitrate: None,
+        baseline: false,
+        keyframe_interval: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -85,6 +110,18 @@ fn parse_args() -> Result<Args, String> {
             "--preset" => args.preset = common::preset(&value()?)?,
             "--fps" => args.rate = common::rate(&value()?)?,
             "--software" => args.encoder = BackendPreference::SoftwareOnly,
+            "--bitrate" => args.bitrate = Some(mbit(&value()?)?),
+            "--baseline" => args.baseline = true,
+            "--keyframe-interval" => {
+                let secs: f64 = value()?
+                    .parse()
+                    .map_err(|_| "--keyframe-interval needs seconds".to_string())?;
+                // Under 1 s (16 frames at 30 fps) VA-API refuses the period.
+                if !(1.0..=10.0).contains(&secs) {
+                    return Err("--keyframe-interval must be 1 to 10 seconds".into());
+                }
+                args.keyframe_interval = Some(Duration::from_secs_f64(secs));
+            }
             "-h" | "--help" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
@@ -98,9 +135,14 @@ fn parse_args() -> Result<Args, String> {
 /// What the operator typed.
 enum Command {
     Profile(Preset, FrameRate),
+    /// `None`: adaptive.
+    Bitrate(Option<u32>),
     Keyframe,
     Quit,
 }
+
+const COMMANDS: &str =
+    "commands: '1080p 60' (preset and fps), 'bitrate 15' or 'bitrate auto', 'k' keyframe, 'q' quit";
 
 /// Reads commands from standard input on its own thread. Ctrl+C is `q`, so
 /// the viewers are told the host stopped instead of waiting for a timeout.
@@ -120,10 +162,18 @@ fn read_commands() -> mpsc::Receiver<Command> {
                 "" => continue,
                 "q" | "quit" => Command::Quit,
                 "k" => Command::Keyframe,
+                "bitrate auto" => Command::Bitrate(None),
+                other if other.starts_with("bitrate ") => match mbit(other[8..].trim()) {
+                    Ok(bps) => Command::Bitrate(Some(bps)),
+                    Err(e) => {
+                        eprintln!("{e}; {COMMANDS}");
+                        continue;
+                    }
+                },
                 other => match common::profile(other) {
                     Ok((p, f)) => Command::Profile(p, f),
                     Err(e) => {
-                        eprintln!("{e}; commands: '1080p 60', 'k', 'q'");
+                        eprintln!("{e}; {COMMANDS}");
                         continue;
                     }
                 },
@@ -161,6 +211,7 @@ struct Last {
     at: Instant,
     bytes: u64,
     frames: u64,
+    pacer: PacerStats,
 }
 
 fn print_viewers(host: &HostSession, last: &mut Last) {
@@ -170,19 +221,42 @@ fn print_viewers(host: &HostSession, last: &mut Last) {
     let (bytes, frames) = (stats.broadcast.bytes, stats.broadcast.frames);
     let rate = common::mbits(bytes - last.bytes, secs);
     let fps = (frames - last.frames) as f64 / secs;
+    let video = host.video_snapshot();
+    let (p, q) = (video.pacer, last.pacer);
+    let per_sec = |a: u64, b: u64| a.saturating_sub(b) as f64 / secs;
+    // Every captured frame is either sent by a tick or replaced before one.
+    let captured = per_sec(
+        p.ticks - p.repeated + p.dropped_frames,
+        q.ticks - q.repeated + q.dropped_frames,
+    );
+    let repeats = per_sec(p.repeated, q.repeated);
+    let replaced = per_sec(p.dropped_frames, q.dropped_frames);
+    let late = per_sec(p.skipped_ticks, q.skipped_ticks);
     *last = Last {
         at: now,
         bytes,
         frames,
+        pacer: p,
+    };
+    let mode = if host.fixed_bitrate().is_some() {
+        "fixed"
+    } else {
+        "auto"
     };
     let encoder = stats.encoder.map_or("-".to_string(), |b| b.to_string());
     let target = host.stream_config().map(|c| common::fps(c.frame_rate));
     let target_text = target.map_or(String::new(), |t| format!(" of {t}"));
     let viewers = host.viewers();
     println!(
-        "{} viewer(s), sending {fps:.0}{target_text} fps with {encoder}, {rate:.2} Mbit/s per viewer, {} keyframes asked",
+        "{} viewer(s), sending {fps:.0}{target_text} fps with {encoder}, {rate:.2} Mbit/s per viewer \
+         (target {:.1}, {mode}), {} keyframes asked",
         viewers.len(),
+        f64::from(video.bitrate_bps) / 1e6,
         stats.keyframes_asked
+    );
+    println!(
+        "  capture {captured:.0} fps: {replaced:.0}/s replaced before sending, {repeats:.0}/s sent twice, \
+         {late:.0}/s ticks late"
     );
     if let Some(target) = target.filter(|&t| frames > 0 && fps < f64::from(t) * 0.9) {
         println!(
@@ -237,6 +311,12 @@ fn main() -> ExitCode {
     config.preset = args.preset;
     config.frame_rate = args.rate;
     config.encoder = args.encoder;
+    if args.baseline {
+        config.h264_profile = H264Profile::ConstrainedBaseline;
+    }
+    if let Some(interval) = args.keyframe_interval {
+        config.keyframe_interval = interval;
+    }
     if let Err(e) = config.validate() {
         eprintln!("{e}");
         return ExitCode::from(2);
@@ -274,10 +354,13 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if let Some(bps) = args.bitrate {
+        host.set_bitrate(Some(bps));
+    }
     let bound: SocketAddrV6 = host.local_addr();
     println!("listening on UDP {bound}");
     let mut published = print_address(bound.port());
-    println!("commands: '720p 30' / '1080p 60' / '1440p 60' / 'native 30', 'k' keyframe, 'q' quit");
+    println!("{COMMANDS}");
 
     let commands = read_commands();
     let mut last_report = Instant::now();
@@ -285,6 +368,7 @@ fn main() -> ExitCode {
         at: Instant::now(),
         bytes: 0,
         frames: 0,
+        pacer: PacerStats::default(),
     };
     let mut last_address_check = Instant::now();
     let failed = loop {
@@ -298,6 +382,13 @@ fn main() -> ExitCode {
                     common::fps(f)
                 );
                 host.set_profile(p, f);
+            }
+            Ok(Command::Bitrate(bps)) => {
+                match bps {
+                    Some(b) => println!("bitrate fixed at {:.1} Mbit/s", f64::from(b) / 1e6),
+                    None => println!("bitrate adapts to the viewers again"),
+                }
+                host.set_bitrate(bps);
             }
             Err(_) => {}
         }
@@ -330,6 +421,17 @@ fn main() -> ExitCode {
             Ok(HostEvent::EncoderUnavailable { size, message }) => {
                 eprintln!("no encoder for {size}: {message}")
             }
+            Ok(HostEvent::BitrateChanged {
+                bitrate_bps,
+                reason,
+            }) => println!(
+                "bitrate -> {:.1} Mbit/s ({})",
+                f64::from(bitrate_bps) / 1e6,
+                match reason {
+                    BitrateReason::Congestion => "loss or a growing round trip",
+                    BitrateReason::Headroom => "the paths are clean",
+                }
+            ),
             Ok(HostEvent::VideoEnded { error }) => {
                 eprintln!(
                     "the capture ended: {}",

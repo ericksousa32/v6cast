@@ -24,7 +24,7 @@
 //!   config, or old-size frames read after it, are fine: each [`Picture`](crate::Picture)
 //!   says its own size.
 //! * **Telemetry.** RTT, jitter, loss and bandwidth go to the host every
-//!   `ViewerConfig::telemetry_interval`, for its bitrate control (S6).
+//!   `ViewerConfig::telemetry_interval`, for its bitrate control.
 //! * **Presets.** [`ViewerSession::request_preset`] asks the host for another
 //!   preset or frame rate; only the host decides (D6).
 //! * **Control messages to the host** are written by their own task from a

@@ -9,6 +9,7 @@ use std::net::{Ipv6Addr, SocketAddrV6};
 use std::time::Duration;
 
 use v6cast_media::capture::CaptureSource;
+use v6cast_media::codec::H264Profile;
 use v6cast_media::BackendPreference;
 use v6cast_net::GroupToken;
 use v6cast_protocol::control::MAX_PEER_NAME_LEN;
@@ -47,6 +48,9 @@ pub struct HostConfig {
     pub keyframe_interval: Duration,
     pub keyframe_spacing: Duration,
     pub encoder: BackendPreference,
+    /// H.264 profile asked of the encoder. Main (CABAC) by default: VA-API
+    /// codes it; openh264 only codes Constrained Baseline and uses that.
+    pub h264_profile: H264Profile,
 }
 
 impl HostConfig {
@@ -63,6 +67,7 @@ impl HostConfig {
             keyframe_interval: DEFAULT_KEYFRAME_INTERVAL,
             keyframe_spacing: DEFAULT_KEYFRAME_SPACING,
             encoder: BackendPreference::Auto,
+            h264_profile: H264Profile::Main,
         }
     }
 
@@ -175,6 +180,7 @@ mod tests {
         );
         assert_eq!(host.source, CaptureSource::Monitor);
         assert_eq!(host.keyframe_interval, Duration::from_secs(2));
+        assert_eq!(host.h264_profile, H264Profile::Main);
         assert_eq!(host.keyframe_spacing, Duration::from_millis(500));
         assert_eq!(host.encoder, BackendPreference::Auto);
         assert_eq!(host.validate(), Ok(()));

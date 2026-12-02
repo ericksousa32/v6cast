@@ -47,10 +47,15 @@
 //! * the [`viewer_video`] thread decodes and keeps the newest [`Picture`]
 //!   for the renderer, which draws it (S5 adds a window).
 //!
-//! Audio and the bitrate control arrive slice by slice (Etapa 3 plan).
+//! The host's bitrate follows the viewers' paths ([`bitrate_control`]):
+//! down at once on loss or a growing queue, up slowly on clean paths, the
+//! frame rate untouched.
+//!
+//! Audio arrives in the next slice (Etapa 3 plan).
 
 #![forbid(unsafe_code)]
 
+pub mod bitrate_control;
 pub mod broadcast;
 pub mod clock;
 pub mod config;
@@ -66,6 +71,7 @@ pub mod source;
 pub mod viewer_session;
 pub mod viewer_video;
 
+pub use bitrate_control::{BitrateChange, BitrateController, BitrateReason, PathSignal};
 pub use broadcast::{BroadcastStats, SentFrame, VideoBroadcaster};
 pub use clock::{Clock, ManualClock, SharedClock, SystemClock};
 pub use config::{HostConfig, ViewerConfig};
@@ -75,7 +81,7 @@ pub use host_session::{
     HostEvent, HostSession, LeaveReason, SessionError, SessionReport, SessionSettings,
     SessionStats, SinkWrapper, ViewerId, ViewerInfo,
 };
-pub use host_thread::{HostVideoThread, ThreadError, VideoCommand};
+pub use host_thread::{HostVideoThread, ThreadError, VideoCommand, VideoSnapshot};
 pub use host_video::{
     AutoEncoders, EncodedVideo, EncoderFactory, HostVideo, HostVideoStats, VideoEvent,
 };

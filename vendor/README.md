@@ -49,6 +49,12 @@ cros-libva 0.0.12, so there is no newer release to use instead.
   9060 XT). What keeps two IDRs in a row distinct (H.264 7.4.3) is
   `VaapiEncoder::encode`, which never emits two IDRs in a row; the patch stays
   for drivers that do use the value.
+- `src/codec/h264/parser.rs` and `src/encoder/stateless/h264/predictor.rs`:
+  `PpsBuilder::entropy_coding_mode_flag`, and the encoder sets it (CABAC) for
+  every profile but Baseline and Extended. Upstream always wrote CAVLC, so a
+  Main stream cost as many bits as a Baseline one. The flag reaches the driver
+  through the VA picture parameters, and Mesa writes the slice headers to
+  match. Checked so far only by building: the VA-API encode tests need a GPU.
 - `src/lib.rs`: same lint allowance as above.
 - The `test_data` directories and the `test/` and `ci/` folders were removed
   (about 3 MB); they are only used by the crate's own tests.

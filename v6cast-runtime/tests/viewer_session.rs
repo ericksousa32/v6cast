@@ -18,9 +18,9 @@ use v6cast_net::{DatagramSink, GroupToken, NetError, Session};
 use v6cast_protocol::{FrameRate, Preset};
 use v6cast_runtime::source::output_for;
 use v6cast_runtime::{
-    AutoEncoders, EndReason, HostConfig, HostEvent, HostSession, HostVideo, Picture, RuntimeError,
-    Segment, SessionSettings, SharedClock, SinkWrapper, SyntheticSource, SystemClock, ViewerConfig,
-    ViewerEvent, ViewerSession, ViewerSettings,
+    AutoEncoders, BitrateReason, EndReason, HostConfig, HostEvent, HostSession, HostVideo, Picture,
+    RuntimeError, Segment, SessionSettings, SharedClock, SinkWrapper, SyntheticSource, SystemClock,
+    ViewerConfig, ViewerEvent, ViewerSession, ViewerSettings,
 };
 
 const TOKEN: &str = "a group token for the tests";
@@ -223,6 +223,28 @@ fn a_host_profile_change_reaches_the_viewer() {
 }
 
 #[test]
+fn a_bitrate_change_reaches_the_encoder_and_the_viewer_goes_on() {
+    if !ipv6_or_skip() {
+        return;
+    }
+    let host = host(SessionSettings::default());
+    let viewer = connect(&host, "alice");
+    picture(&viewer);
+    host.set_bitrate(Some(1_500_000));
+    let deadline = Instant::now() + STEP;
+    while host.video_snapshot().bitrate_bps != 1_500_000 {
+        assert!(Instant::now() < deadline, "the bitrate was not applied");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(host.video_snapshot().video.bitrate_changes, 1);
+    // openh264 is rebuilt for a new bitrate: the viewer gets an IDR and goes on.
+    let after = pictures(&viewer, 10);
+    assert!(after.iter().all(|p| p.frame.resolution() == SCREEN));
+    assert_eq!(viewer.stop().unwrap().stats.decode.errors, 0);
+    host.stop().unwrap();
+}
+
+#[test]
 fn a_viewer_preset_request_reaches_the_host() {
     if !ipv6_or_skip() {
         return;
@@ -316,21 +338,86 @@ impl DatagramSink for Lossy {
     }
 }
 
+fn lossy(every: usize) -> SinkWrapper {
+    Arc::new(move |session| {
+        Arc::new(Lossy {
+            inner: session,
+            every,
+            count: AtomicUsize::new(0),
+        })
+    })
+}
+
+#[test]
+fn heavy_loss_makes_the_host_lower_its_bitrate() {
+    if !ipv6_or_skip() {
+        return;
+    }
+    let host = host(SessionSettings {
+        sink: Some(lossy(10)),
+        ..SessionSettings::default()
+    });
+    let start = host.video_snapshot().bitrate_bps;
+    let viewer = connect(&host, "alice");
+    let event = host_event(&host, |e| matches!(e, HostEvent::BitrateChanged { .. }));
+    let HostEvent::BitrateChanged {
+        bitrate_bps,
+        reason,
+    } = event
+    else {
+        unreachable!()
+    };
+    assert_eq!(reason, BitrateReason::Congestion);
+    assert!(bitrate_bps < start, "{bitrate_bps} not below {start}");
+    let deadline = Instant::now() + STEP;
+    while host.video_snapshot().bitrate_bps != bitrate_bps {
+        assert!(Instant::now() < deadline, "the new bitrate was not applied");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(viewer);
+    host.stop().unwrap();
+}
+
+#[test]
+fn a_fixed_bitrate_or_the_setting_turns_the_adaptation_off() {
+    if !ipv6_or_skip() {
+        return;
+    }
+    for fixed in [false, true] {
+        let host = host(SessionSettings {
+            sink: Some(lossy(10)),
+            adaptive_bitrate: fixed,
+            ..SessionSettings::default()
+        });
+        if fixed {
+            host.set_bitrate(Some(5_000_000));
+            assert_eq!(host.fixed_bitrate(), Some(5_000_000));
+        }
+        let viewer = connect(&host, "alice");
+        // Loss is reported every second; the adaptation would act within 4 s.
+        let until = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < until {
+            if let Ok(e) = host.events().recv_timeout(Duration::from_millis(100)) {
+                assert!(
+                    !matches!(e, HostEvent::BitrateChanged { .. }),
+                    "adapted although {}",
+                    if fixed { "fixed" } else { "turned off" }
+                );
+            }
+        }
+        drop(viewer);
+        host.stop().unwrap();
+    }
+}
+
 #[test]
 fn under_loss_the_viewer_asks_for_idrs_and_recovers() {
     if !ipv6_or_skip() {
         return;
     }
     // Rare enough that most IDRs (tens of datagrams) arrive whole.
-    let wrap: SinkWrapper = Arc::new(|session| {
-        Arc::new(Lossy {
-            inner: session,
-            every: 150,
-            count: AtomicUsize::new(0),
-        })
-    });
     let host = host(SessionSettings {
-        sink: Some(wrap),
+        sink: Some(lossy(150)),
         ..SessionSettings::default()
     });
     let viewer = connect(&host, "alice");
