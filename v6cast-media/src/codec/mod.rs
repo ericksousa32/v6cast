@@ -2,8 +2,9 @@
 //!
 //! [`open_encoder`] and [`open_decoder`] pick the best available backend for a
 //! [`BackendPreference`]: hardware first (VA-API on Linux, when compiled in and
-//! when the device reports the needed H.264 profile), then the software
-//! backend (openh264). The returned [`FallbackEncoder`] and [`FallbackDecoder`]
+//! when the device reports the needed H.264 profile; on Windows, decoding
+//! only, Media Foundation with DXVA on a GPU), then the software backend
+//! (openh264). The returned [`FallbackEncoder`] and [`FallbackDecoder`]
 //! also switch to software if a hardware backend fails while running.
 //!
 //! Low-latency settings on every backend: Constrained Baseline or Main, no
@@ -245,6 +246,9 @@ pub struct BackendCaps {
     /// decode (see [`VAAPI_MIN_ENCODE_RESOLUTION`]). Smaller streams go to
     /// software.
     pub min_resolution: Option<Resolution>,
+    /// What the backend runs on, for people (for example "DXVA on NVIDIA
+    /// GeForce RTX 3060"), when there is something to say.
+    pub device: Option<String>,
 }
 
 /// Smallest stream sent to the VA-API encoder; smaller ones use openh264.
@@ -258,6 +262,12 @@ pub struct BackendCaps {
 /// The VA-API decoder gets the same minimum: only streams of these sizes are
 /// known to be safe on the device.
 pub const VAAPI_MIN_ENCODE_RESOLUTION: Resolution = Resolution::new(320, 192);
+
+/// Smallest stream sent to the Media Foundation (DXVA) decoder; smaller ones
+/// use openh264. `codec_check` measured DXVA decoding at 720p and 1080p on
+/// AMD and NVIDIA GPUs; smaller sizes were not measured, so the VA-API
+/// minimum is kept as a guard.
+pub const MF_MIN_DECODE_RESOLUTION: Resolution = VAAPI_MIN_ENCODE_RESOLUTION;
 
 impl BackendCaps {
     /// Whether a stream of size `r` (from its SPS) may go to this decoder. The
@@ -293,8 +303,15 @@ fn hardware_caps() -> Vec<BackendCaps> {
     crate::vaapi::probe().into_iter().collect()
 }
 
+/// Hardware backends on Windows: Media Foundation, for decoding only (the
+/// encoders are still being measured with `codec_check`).
+#[cfg(windows)]
+fn hardware_caps() -> Vec<BackendCaps> {
+    crate::mf::decoder_caps().into_iter().collect()
+}
+
 /// Hardware backends compiled into this build: none without the `vaapi` feature.
-#[cfg(not(all(target_os = "linux", feature = "vaapi")))]
+#[cfg(not(any(all(target_os = "linux", feature = "vaapi"), windows)))]
 fn hardware_caps() -> Vec<BackendCaps> {
     Vec::new()
 }
@@ -329,6 +346,8 @@ fn open_hardware_decoder(backend: Backend) -> Result<Box<dyn VideoDecoder>, Code
     match backend {
         #[cfg(all(target_os = "linux", feature = "vaapi"))]
         Backend::Vaapi => Ok(Box::new(crate::vaapi::VaapiDecoder::new()?)),
+        #[cfg(windows)]
+        Backend::MediaFoundation => Ok(Box::new(crate::mf::open_dxva_decoder()?)),
         _ => Err(CodecError::Unavailable("hardware decoder")),
     }
 }
@@ -879,6 +898,7 @@ mod tests {
                 decode: true,
                 max_resolution: None,
                 min_resolution: Some(VAAPI_MIN_ENCODE_RESOLUTION),
+                device: None,
             },
             open: Box::new(move || {
                 opened.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -914,6 +934,7 @@ mod tests {
             decode: true,
             max_resolution: None,
             min_resolution: Some(VAAPI_MIN_ENCODE_RESOLUTION),
+            device: None,
         };
         let size = |w, h| Some(Resolution::new(w, h));
         for required in [false, true] {
@@ -1079,6 +1100,7 @@ mod tests {
             decode: true,
             max_resolution: Some(Resolution::new(4096, 4096)),
             min_resolution: Some(VAAPI_MIN_ENCODE_RESOLUTION),
+            device: None,
         };
         assert!(caps.can_encode(Resolution::new(320, 192)));
         assert!(caps.can_encode(Resolution::new(2560, 1440)));

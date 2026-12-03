@@ -5,24 +5,32 @@ repository knows what exists, what does not, and what is needed to continue.
 
 ## 1. Status
 
-Stage 2B is **in progress**. A Media Foundation backend exists in code (`v6cast_media::mf`) but
-is **not used** by the host or the viewer yet: on Windows the software H.264 codec (openh264)
-is still the one in use. The backend is first measured on real GPUs with `codec_check` (below);
-it is wired into the programs only after those measurements, in this order: hardware decode in
-the viewer, then hardware encode, then Windows capture (Windows Graphics Capture).
+Stage 2B is **in progress**. A Media Foundation backend exists in code (`v6cast_media::mf`) and
+is measured on real GPUs with `codec_check` (below) before it is wired into the programs, in
+this order: hardware decode in the viewer, then hardware encode, then Windows capture (Windows
+Graphics Capture).
+
+- **Decode: in use.** On Windows, `open_decoder` gives the viewer Microsoft's H.264 decoder with
+  DXVA on the first real GPU in DXGI order (the GPU of the main display comes first; Microsoft's
+  Basic Render Driver is never used). It is opened at the first SPS of 320x192 or larger; smaller
+  streams, a GPU that refuses DXVA and any decoding error go to openh264, as on VA-API. Pictures
+  are copied to system memory and drawn by the same wgpu renderer as before.
+- **Encode: not used yet.** Windows encodes with openh264 while the encoders are measured.
+- **Capture: not written.**
 
 Testers lined up: an AMD Radeon RX 9060 XT and an NVIDIA GeForce GTX 1060 6GB in one PC, and an
 NVIDIA GeForce RTX 3060.
 
 ## 2. What works today
 
+- **Windows decoding with DXVA** (Media Foundation), in the viewer, with openh264 as fallback.
 - **Linux with VA-API** (AMD and Intel), behind the opt-in `vaapi` feature of `v6cast-media`.
   Tested in a container on an AMD GPU; see the [media pipeline](../README.md#media-pipeline).
 - **Software H.264 with openh264** on all platforms, including Windows. It is built from the
   bundled source and is the automatic fallback whenever a hardware backend is missing or fails.
 - The Windows build compiles and runs the unit tests in CI (`windows-latest`).
 
-## 3. The Media Foundation backend (written, not yet measured)
+## 3. The Media Foundation backend
 
 `v6cast_media::mf` (Windows only, the one module of the crate with `unsafe` code):
 
@@ -37,7 +45,7 @@ NVIDIA GeForce RTX 3060.
 - **`MfDecoder`**: Microsoft's H.264 decoder MFT, with DXVA on a chosen adapter or in software,
   low-latency mode, NV12 read back and cropped to the SPS size.
 - Not done: no direct NVENC/AMF/Quick Sync SDKs (Media Foundation reaches the same hardware
-  through the vendors' MFTs), no Windows capture yet, no use in `open_encoder`/`open_decoder`.
+  through the vendors' MFTs), no Windows capture yet, no use in `open_encoder`.
 
 ## 4. codec_check
 
@@ -111,15 +119,15 @@ codec_check.exe --quick   (1080p60 only, about a minute)
     does not start (`ActivateObject` fails with `0x8000FFFF`).
   - AMD's encoder MFT (RX 9060 XT): it encodes in real time, but openh264 decodes only 6 of 30
     frames of its stream. Being diagnosed with the `codec_check` additions above.
-- Not yet: live audio.
+- Not yet: the `view` program with DXVA decoding on a real machine; live audio.
 
 ## 8. How to continue
 
 The H.264 abstraction in `v6cast-media` already supports more backends:
 `open_encoder` and `open_decoder` choose a backend from a `BackendPreference`, and
 `FallbackEncoder` and `FallbackDecoder` switch to software when a hardware backend fails.
-The Media Foundation backend plugs into that choice once `codec_check` shows which encoders,
-input modes and sizes work.
+The Media Foundation decoder is already in that choice (Windows `hardware_caps`); the encoders
+join it once `codec_check` shows which encoders, input modes and sizes work.
 
 What is needed:
 

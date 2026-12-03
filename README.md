@@ -13,7 +13,7 @@ v6cast is being built in four stages (see the technical plan in the issue tracke
 |-------|-------|--------|
 | 1 | Network engine: wire format, QUIC over IPv6, group-token auth, IPv6 discovery, telemetry | Done; validated between a Fedora host and a Windows viewer on different networks over the internet (the host behind IPv4 CGNAT, direct IPv6) |
 | 2A | Media pipeline on Linux: capture, scaling, H.264 encode/decode, rendering, conditional audio | Code done and tested in a container; live capture not yet tested on a real session |
-| 2B | Hardware H.264 and capture on Windows (NVIDIA, Intel, AMD) | In progress: a Media Foundation backend is written and `codec_check` measures it on real GPUs; not used by the programs yet (Windows still uses software H.264). See [Windows hardware acceleration](docs/windows-hardware-acceleration.md) |
+| 2B | Hardware H.264 and capture on Windows (NVIDIA, Intel, AMD) | In progress: the Windows viewer decodes with the GPU (Media Foundation, DXVA), measured correct on AMD and NVIDIA with `codec_check`; hardware encoding is still being measured and Windows capture is not written. See [Windows hardware acceleration](docs/windows-hardware-acceleration.md) |
 | 3 | Runtime: connects the network engine to the media pipeline | S0–S5 merged in dev (host pipeline, host and viewer sessions, host and view programs); S6 (bitrate control) in review; S7 (audio) pending |
 | 4 | Graphical interface | Not implemented |
 
@@ -375,6 +375,12 @@ $env:V6CAST_TOKEN = 'a long secret shared with the group'
 A viewer needs no inbound firewall rule: it opens the connection. On Linux, `./view ADDRESS`
 works the same way.
 
+On Windows the viewer decodes with the GPU through Media Foundation (DXVA on the GPU of the main
+display, or the first real GPU); the terminal prints which one before connecting, and the title
+shows `Media Foundation` while it is in use. Streams below 320x192, a GPU that refuses DXVA or a
+decoding error switch it to openh264 (the title then shows `software (openh264)`); `--software`
+uses openh264 from the start.
+
 In the window: `F11` or `F` toggles full screen, `Esc` leaves full screen or quits, `1` to `4`
 ask the host for 720p, 1080p, 1440p or native and `R` for the other frame rate (the host
 decides: it sees the request and can type it). The title shows the stream size, the frames
@@ -447,8 +453,9 @@ The menu names depend on the router, so follow its own documentation.
   late.
 - **No overlay fallback.** If IPv6 is not reachable end to end, v6cast does not connect.
   There is no relay or alternative transport.
-- **No Windows hardware encoding or decoding in the programs yet.** Windows uses openh264. A
-  Media Foundation backend exists and is being measured with `codec_check`; see
+- **No Windows hardware encoding in the programs yet.** The Windows viewer decodes with the GPU
+  (DXVA); encoding on Windows would use openh264, and the Media Foundation encoders are still
+  being measured with `codec_check`; see
   [Windows hardware acceleration](docs/windows-hardware-acceleration.md).
 - **No application yet.** Only the `host` and `view` test programs exist; the interface is
   Stage 4. Windows can only view (no Windows capture, Stage 2B) and there is no audio (S7). The

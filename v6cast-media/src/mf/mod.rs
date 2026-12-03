@@ -13,8 +13,10 @@
 //! worker thread (COM multithreaded apartment, Media Foundation started) and
 //! the public types talk to it over channels, like the VA-API backend.
 //!
-//! This backend is not used by [`crate::open_encoder`] yet: `codec_check`
-//! measures it on real GPUs first.
+//! [`crate::open_decoder`] uses the decoder, with DXVA on the GPU that
+//! [`decode_adapter`] picks ([`decoder_caps`], [`open_dxva_decoder`]); the
+//! encoders are not used by [`crate::open_encoder`] yet: `codec_check` is
+//! still measuring them on real GPUs.
 
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::JoinHandle;
@@ -30,6 +32,7 @@ mod d3d;
 mod decoder;
 mod encoder;
 pub mod inventory;
+mod select;
 pub mod system;
 
 pub use decoder::{DecodeInfo, DecoderSetup, MfDecoder, MfDecoderOptions};
@@ -37,6 +40,7 @@ pub use encoder::{
     EncoderCounters, EncoderSetup, EncoderTarget, InputMode, MfEncoder, MfEncoderOptions, Setting,
 };
 pub use inventory::{subtype_name, transforms, Scope, TransformInfo, TransformKind};
+pub use select::{decode_adapter, decoder_caps, open_dxva_decoder};
 pub use system::{adapters, Adapter, Output, SystemInfo};
 
 /// A Windows error as text: the HRESULT in hex and the system message.

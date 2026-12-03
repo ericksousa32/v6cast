@@ -45,6 +45,7 @@ pub(crate) fn caps() -> BackendCaps {
         decode: true,
         max_resolution: None,
         min_resolution: None,
+        device: None,
     }
 }
 
