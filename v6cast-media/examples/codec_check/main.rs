@@ -7,7 +7,8 @@
 //! or hang only fails that case.
 //!
 //! On Windows it checks the Media Foundation hardware encoders of every GPU,
-//! Microsoft's software encoder and openh264 (as a reference), then decodes
+//! the encoder the programs pick automatically, Microsoft's software encoder
+//! and openh264 (as a reference), then decodes
 //! the streams they made with DXVA on every GPU, Microsoft's software
 //! decoder and openh264. Elsewhere only openh264 is checked.
 //!
@@ -723,7 +724,36 @@ fn orchestrate(o: &Options) {
         }
     }
 
-    // 3. Microsoft's software encoder and openh264, for comparison.
+    // 3. What the programs open: the automatic choice, as the host makes it.
+    {
+        let subject = "encoder automatic choice (as the programs open it)".to_string();
+        log.line(&format!("== {subject}"));
+        let dump = PathBuf::from(format!("codec_check-{stamp}-auto.h264"));
+        let args = encode_args(
+            "auto",
+            "-",
+            (1920, 1080),
+            30,
+            "main",
+            "matrix",
+            4.0,
+            2000,
+            None,
+            Some(&dump),
+            &subject,
+            false,
+        );
+        run_child(
+            &mut log,
+            &mut rec,
+            &args,
+            Duration::from_secs(90),
+            &subject,
+            &item_of((1920, 1080), 30, "main"),
+        );
+    }
+
+    // 4. Microsoft's software encoder and openh264, for comparison.
     if let Some((spec, label)) = &software_mf {
         let subject = format!("encoder {label}");
         log.line(&format!("== {subject}"));
@@ -777,7 +807,7 @@ fn orchestrate(o: &Options) {
         }
     }
 
-    // 4. Decoders, on every stream made above.
+    // 5. Decoders, on every stream made above.
     log.line("== openh264 streams for the decoders");
     run_child(
         &mut log,

@@ -14,9 +14,11 @@
 //! the public types talk to it over channels, like the VA-API backend.
 //!
 //! [`crate::open_decoder`] uses the decoder, with DXVA on the GPU that
-//! [`decode_adapter`] picks ([`decoder_caps`], [`open_dxva_decoder`]); the
-//! encoders are not used by [`crate::open_encoder`] yet: `codec_check` is
-//! still measuring them on real GPUs.
+//! [`decode_adapter`] picks ([`decoder_caps`], [`open_dxva_decoder`]), and
+//! [`crate::open_encoder`] the first hardware encoder of that same GPU
+//! ([`encode_transform`], [`encoder_caps`], [`open_hardware_encoder`]), with
+//! openh264 as the fallback. Microsoft's software encoder is left to
+//! `codec_check`: openh264 already covers software encoding.
 
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::JoinHandle;
@@ -40,7 +42,10 @@ pub use encoder::{
     EncoderCounters, EncoderSetup, EncoderTarget, InputMode, MfEncoder, MfEncoderOptions, Setting,
 };
 pub use inventory::{subtype_name, transforms, Scope, TransformInfo, TransformKind};
-pub use select::{decode_adapter, decoder_caps, open_dxva_decoder};
+pub use select::{
+    decode_adapter, decoder_caps, encode_transform, encoder_caps, open_dxva_decoder,
+    open_hardware_encoder,
+};
 pub use system::{adapters, Adapter, Output, SystemInfo};
 
 /// A Windows error as text: the HRESULT in hex and the system message.

@@ -1,11 +1,15 @@
 //! Encoders and decoders named by a spec string, so the parent process can
 //! hand a case to a child:
 //!
-//! * encoders: `openh264`, `mf-hw:<adapter LUID hex>:<CLSID>`, `mf-sw:<CLSID>`
+//! * encoders: `openh264`, `mf-hw:<adapter LUID hex>:<CLSID>`, `mf-sw:<CLSID>`,
+//!   `auto` (what the programs open: `open_encoder` with the automatic choice)
 //! * decoders: `openh264`, `mf-dxva:<adapter LUID hex>`, `mf-sw`
 
 use v6cast_media::codec::software::{SoftwareDecoder, SoftwareEncoder};
-use v6cast_media::codec::{CodecError, EncodedFrame, EncoderConfig, VideoDecoder, VideoEncoder};
+use v6cast_media::codec::{
+    open_encoder, probe, BackendPreference, CodecError, EncodedFrame, EncoderConfig,
+    FallbackEncoder, VideoDecoder, VideoEncoder,
+};
 use v6cast_media::YuvFrame;
 
 #[cfg(windows)]
@@ -14,6 +18,7 @@ use v6cast_media::mf;
 #[allow(clippy::large_enum_variant)] // one per process, size does not matter
 pub enum Enc {
     Soft(Box<SoftwareEncoder>),
+    Auto(Box<FallbackEncoder>),
     #[cfg(windows)]
     Mf(mf::MfEncoder),
 }
@@ -49,6 +54,25 @@ impl Enc {
                 Enc::Soft(Box::new(e)),
                 vec!["openh264 (software, Constrained Baseline)".into()],
             ));
+        }
+        if spec == "auto" {
+            let backends: Vec<String> = probe()
+                .iter()
+                .filter(|c| c.encode)
+                .map(|c| match &c.device {
+                    Some(d) => format!("{} ({d})", c.backend),
+                    None => c.backend.to_string(),
+                })
+                .collect();
+            let e = open_encoder(config, BackendPreference::Auto).map_err(|e| e.to_string())?;
+            let lines = vec![
+                format!(
+                    "encoders on this machine, in order: {}",
+                    backends.join(", ")
+                ),
+                format!("automatic choice opened: {}", e.backend()),
+            ];
+            return Ok((Enc::Auto(Box::new(e)), lines));
         }
         #[cfg(windows)]
         {
@@ -102,6 +126,7 @@ impl Enc {
     pub fn as_dyn(&mut self) -> &mut dyn VideoEncoder {
         match self {
             Enc::Soft(e) => e.as_mut(),
+            Enc::Auto(e) => e.as_mut(),
             #[cfg(windows)]
             Enc::Mf(e) => e,
         }
@@ -119,6 +144,15 @@ impl Enc {
     pub fn counter_lines(&self) -> Vec<String> {
         match self {
             Enc::Soft(_) => Vec::new(),
+            Enc::Auto(e) => vec![format!(
+                "automatic choice at the end: {}{}",
+                e.backend(),
+                if e.fell_back() {
+                    " (switched to software after a hardware failure)"
+                } else {
+                    ""
+                }
+            )],
             #[cfg(windows)]
             Enc::Mf(e) => {
                 let c = e.counters();

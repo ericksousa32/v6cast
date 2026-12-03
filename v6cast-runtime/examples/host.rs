@@ -69,7 +69,7 @@ const USAGE: &str = "usage: host [--port N] [--token T] [--name NAME] [--monitor
     [--baseline] [--keyframe-interval SECONDS]\n\
     The group token can also come from V6CAST_TOKEN.\n\
     --bitrate fixes the bitrate (Mbit/s); without it the bitrate adapts to the viewers.\n\
-    --baseline codes H.264 Constrained Baseline instead of Main (CABAC) on VA-API.\n\
+    --baseline codes H.264 Constrained Baseline instead of Main (CABAC) on a hardware encoder.\n\
     --keyframe-interval sets the periodic IDR (default 2 s, 1 to 10 s).";
 
 /// `15` or `7.5`: Mbit/s, as bit/s.
