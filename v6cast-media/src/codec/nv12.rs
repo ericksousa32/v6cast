@@ -18,7 +18,12 @@ pub fn write(frame: &YuvFrame, dst: &mut [u8], pitch: usize, uv_offset: usize) {
     for row in 0..h / 2 {
         let line = &mut dst[uv_offset + row * pitch..uv_offset + row * pitch + w];
         let (us, vs) = (&u[row * cw..row * cw + cw], &v[row * cw..row * cw + cw]);
-        for (pair, (&ub, &vb)) in line.chunks_exact_mut(2).zip(us.iter().zip(vs)) {
+        for (pair, (&ub, &vb)) in line
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(us.iter().zip(vs))
+        {
             pair[0] = ub;
             pair[1] = vb;
         }
@@ -53,7 +58,7 @@ pub fn read(
     let cw = w / 2;
     for row in 0..h / 2 {
         let line = &src[uv_offset + row * pitch..uv_offset + row * pitch + w];
-        for (i, pair) in line.chunks_exact(2).enumerate() {
+        for (i, pair) in line.as_chunks::<2>().0.iter().enumerate() {
             u[row * cw + i] = pair[0];
             v[row * cw + i] = pair[1];
         }
