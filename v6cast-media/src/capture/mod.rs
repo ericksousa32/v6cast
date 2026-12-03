@@ -14,6 +14,8 @@ mod convert;
 #[cfg(all(target_os = "linux", feature = "pipewire"))]
 mod linux;
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
@@ -180,6 +182,106 @@ impl FrameClock {
     }
 }
 
+/// What the stream negotiated with the compositor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Negotiated {
+    /// Frame rate as a fraction; `0/1` means variable (frames come when the
+    /// screen changes).
+    pub framerate: (u32, u32),
+    /// The most frames per second the compositor will send; `0/1` when it
+    /// did not say.
+    pub max_framerate: (u32, u32),
+}
+
+/// Live counters of a capture session, shared with other threads (see
+/// [`ScreenCapture::counters`]). They tell where frames are lost: a
+/// compositor that sends few frames shows a low `delivered` rate, a
+/// conversion that cannot keep up shows long conversion times.
+#[derive(Debug, Default)]
+pub struct CaptureCounters {
+    delivered: AtomicU64,
+    converted: AtomicU64,
+    dropped: AtomicU64,
+    convert_us_total: AtomicU64,
+    convert_us_max: AtomicU64,
+    negotiated: Mutex<Option<Negotiated>>,
+    buffer_kind: Mutex<Option<&'static str>>,
+}
+
+/// A reading of [`CaptureCounters`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CaptureStats {
+    /// Buffers the compositor delivered.
+    pub delivered: u64,
+    /// Of those, frames converted to I420.
+    pub converted: u64,
+    /// Converted frames dropped because the consumer's queue was full.
+    pub dropped: u64,
+    /// Time spent converting, in total.
+    pub convert_total: Duration,
+    /// The longest conversion since the previous reading.
+    pub convert_max: Duration,
+    pub negotiated: Option<Negotiated>,
+    /// How the compositor shares the pixels: `MemPtr`, `MemFd` or `DmaBuf`.
+    pub buffer_kind: Option<&'static str>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl CaptureCounters {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A buffer came from the compositor.
+    pub fn on_delivered(&self) {
+        self.delivered.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A frame was converted in `took`.
+    pub fn on_converted(&self, took: Duration) {
+        let us = u64::try_from(took.as_micros()).unwrap_or(u64::MAX);
+        self.converted.fetch_add(1, Ordering::Relaxed);
+        self.convert_us_total.fetch_add(us, Ordering::Relaxed);
+        self.convert_us_max.fetch_max(us, Ordering::Relaxed);
+    }
+
+    /// A converted frame found the consumer's queue full.
+    pub fn on_dropped(&self) {
+        self.dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn set_negotiated(&self, negotiated: Negotiated) {
+        *lock(&self.negotiated) = Some(negotiated);
+    }
+
+    pub fn set_buffer_kind(&self, kind: &'static str) {
+        let mut slot = lock(&self.buffer_kind);
+        if *slot != Some(kind) {
+            *slot = Some(kind);
+        }
+    }
+
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
+    /// The counters now; the longest conversion starts again from zero.
+    pub fn read(&self) -> CaptureStats {
+        CaptureStats {
+            delivered: self.delivered.load(Ordering::Relaxed),
+            converted: self.converted.load(Ordering::Relaxed),
+            dropped: self.dropped.load(Ordering::Relaxed),
+            convert_total: Duration::from_micros(self.convert_us_total.load(Ordering::Relaxed)),
+            convert_max: Duration::from_micros(self.convert_us_max.swap(0, Ordering::Relaxed)),
+            negotiated: *lock(&self.negotiated),
+            buffer_kind: *lock(&self.buffer_kind),
+        }
+    }
+}
+
 /// A running capture session. Dropping it stops the stream and closes the
 /// portal session.
 pub struct ScreenCapture {
@@ -247,6 +349,19 @@ impl ScreenCapture {
         }
     }
 
+    /// The session's live counters, for another thread (they outlive the
+    /// session).
+    pub fn counters(&self) -> std::sync::Arc<CaptureCounters> {
+        #[cfg(all(target_os = "linux", feature = "pipewire"))]
+        {
+            self.inner.counters()
+        }
+        #[cfg(not(all(target_os = "linux", feature = "pipewire")))]
+        {
+            match self.never {}
+        }
+    }
+
     /// Frames dropped because the consumer was too slow.
     pub fn dropped_frames(&self) -> u64 {
         #[cfg(all(target_os = "linux", feature = "pipewire"))]
@@ -290,6 +405,35 @@ mod tests {
         let mut early = FrameClock::with_epoch(MediaEpoch::at(t + Duration::from_secs(1)));
         assert_eq!(early.stamp(t), 0);
         assert_eq!(early.stamp(t), 1);
+    }
+
+    #[test]
+    fn counters_add_up_and_the_longest_conversion_is_per_reading() {
+        let c = CaptureCounters::new();
+        assert_eq!(c.read(), CaptureStats::default());
+        for ms in [4, 12, 7] {
+            c.on_delivered();
+            c.on_converted(Duration::from_millis(ms));
+        }
+        c.on_delivered();
+        c.on_dropped();
+        c.set_buffer_kind("MemFd");
+        let n = Negotiated {
+            framerate: (0, 1),
+            max_framerate: (60, 1),
+        };
+        c.set_negotiated(n);
+        let s = c.read();
+        assert_eq!((s.delivered, s.converted, s.dropped), (4, 3, 1));
+        assert_eq!(s.convert_total, Duration::from_millis(23));
+        assert_eq!(s.convert_max, Duration::from_millis(12));
+        assert_eq!((s.negotiated, s.buffer_kind), (Some(n), Some("MemFd")));
+        // The longest starts again; totals do not.
+        c.on_converted(Duration::from_millis(3));
+        let s = c.read();
+        assert_eq!(s.convert_max, Duration::from_millis(3));
+        assert_eq!(s.convert_total, Duration::from_millis(26));
+        assert_eq!(c.dropped(), 1);
     }
 
     #[test]
