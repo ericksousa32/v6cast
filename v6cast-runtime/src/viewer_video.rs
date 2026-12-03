@@ -61,6 +61,11 @@ pub struct Picture {
     pub timestamp_us: u64,
     pub received_at: Instant,
     pub decoded_at: Instant,
+    /// How long the decoder took on this frame (not counting the wait in the
+    /// queue before it).
+    pub decode_time: Duration,
+    /// Size of the encoded frame.
+    pub size_bytes: usize,
     /// The backend that decoded it.
     pub backend: Backend,
 }
@@ -273,7 +278,9 @@ fn run(
             lock(stats).skipped += 1;
             continue;
         }
+        let started = Instant::now();
         let result = decoder.decode(&frame.data);
+        let decode_time = started.elapsed();
         let backend = decoder.backend();
         let mut s = lock(stats);
         s.frames += 1;
@@ -294,6 +301,8 @@ fn run(
                     timestamp_us: frame.timestamp_us,
                     received_at: frame.received_at,
                     decoded_at: Instant::now(),
+                    decode_time,
+                    size_bytes: frame.data.len(),
                     backend,
                 });
             }
@@ -370,6 +379,8 @@ mod tests {
         tx.send(frame(1, true, vec![1, 8, 8])).unwrap();
         let p = next(&pictures);
         assert_eq!((p.frame_id, p.keyframe, p.timestamp_us), (1, true, 1000));
+        assert_eq!(p.size_bytes, 3);
+        assert!(p.decoded_at.saturating_duration_since(p.received_at) >= p.decode_time);
         assert_eq!(p.frame.resolution(), Resolution::new(16, 16));
         assert!(p.decoded_at >= p.received_at);
         // A new size needs nothing but the frame.
@@ -430,6 +441,8 @@ mod tests {
                 timestamp_us: 0,
                 received_at: Instant::now(),
                 decoded_at: Instant::now(),
+                decode_time: Duration::ZERO,
+                size_bytes: 0,
                 backend: Backend::Software,
             });
         }

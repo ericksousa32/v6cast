@@ -208,6 +208,51 @@ impl Gpu {
     }
 }
 
+/// Decode times and frame sizes since the last [`Decodes::take`].
+#[derive(Default)]
+struct Decodes {
+    count: u32,
+    total: Duration,
+    worst: Duration,
+    /// The longest decode of a keyframe, which is much larger.
+    worst_keyframe: Duration,
+    bytes: u64,
+    largest: usize,
+}
+
+impl Decodes {
+    fn record(&mut self, picture: &Picture) {
+        self.count += 1;
+        self.total += picture.decode_time;
+        self.worst = self.worst.max(picture.decode_time);
+        if picture.keyframe {
+            self.worst_keyframe = self.worst_keyframe.max(picture.decode_time);
+        }
+        self.bytes += picture.size_bytes as u64;
+        self.largest = self.largest.max(picture.size_bytes);
+    }
+
+    fn take(&mut self) -> String {
+        let d = std::mem::take(self);
+        if d.count == 0 {
+            return "decode -".into();
+        }
+        let ms = |t: Duration| t.as_secs_f64() * 1000.0;
+        let keyframe = if d.worst_keyframe.is_zero() {
+            String::new()
+        } else {
+            format!(", keyframe {:.1}", ms(d.worst_keyframe))
+        };
+        format!(
+            "decode {:.1} ms avg, {:.1} max{keyframe}; frames {:.0} KB avg, {:.0} KB max",
+            ms(d.total) / f64::from(d.count),
+            ms(d.worst),
+            d.bytes as f64 / f64::from(d.count) / 1024.0,
+            d.largest as f64 / 1024.0
+        )
+    }
+}
+
 /// Intervals between events since the last [`Pace::take`]: mean, spread
 /// and worst. Even motion has the spread near zero.
 #[derive(Default)]
@@ -272,6 +317,7 @@ struct App {
     /// When pictures arrived, and when new ones were shown.
     arrived: Pace,
     presented: Pace,
+    decodes: Decodes,
     /// A picture was uploaded and not shown yet.
     fresh: bool,
     /// The display's refresh rate, when the system says.
@@ -302,6 +348,7 @@ impl App {
             .decoded_at
             .saturating_duration_since(picture.received_at);
         self.arrived.record(picture.received_at);
+        self.decodes.record(&picture);
         self.fresh = true;
         if let Some(gpu) = &mut self.gpu {
             gpu.renderer.upload(&picture.frame);
@@ -359,6 +406,7 @@ impl App {
             self.arrived.take(),
             self.presented.take()
         );
+        println!("  {}", self.decodes.take());
         if let Some(viewer) = &self.viewer {
             let s = viewer.stats();
             println!(
@@ -633,6 +681,8 @@ fn test_pattern(proxy: EventLoopProxy<Wake>) {
                     timestamp_us: u64::from(n) * 33_333,
                     received_at: now,
                     decoded_at: now,
+                    decode_time: Duration::ZERO,
+                    size_bytes: 0,
                     backend: Backend::Software,
                 };
                 if proxy.send_event(Wake::Picture(picture)).is_err() {
@@ -700,6 +750,7 @@ fn main() -> ExitCode {
         last_print: now,
         arrived: Pace::default(),
         presented: Pace::default(),
+        decodes: Decodes::default(),
         fresh: false,
         display_hz: None,
         ended: None,
