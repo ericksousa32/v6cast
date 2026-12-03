@@ -4,11 +4,16 @@
 //! [`UPDATE_INTERVAL`] the host session hands the [`BitrateController`] one
 //! [`PathSignal`] per viewer and gets back a new target bitrate, if any:
 //!
-//! * **Congestion** (a viewer reports more than [`CONGESTION_LOSS_PPM`] of
-//!   its datagrams lost, or its round trip has grown well above the least
-//!   seen, which means a queue is filling): the target drops at once, by a
-//!   quarter, or by half for heavy loss, never below the preset's minimum,
-//!   and does not rise again for [`HOLD_AFTER_CONGESTION`].
+//! * **Loss** (a viewer reports more than [`CONGESTION_LOSS_PPM`] of its
+//!   datagrams lost): the target drops at once by a quarter, or by half for
+//!   heavy loss.
+//! * **A queue** (a viewer's round trip well above the least seen, in
+//!   [`QUEUE_SAMPLES`] updates in a row): the target drops by a tenth. One
+//!   high round trip alone only holds the target still: on Wi-Fi a single
+//!   spike is common and says little, and the first internet tests dropped
+//!   the bitrate by half for spikes that lasted a second, with no loss.
+//! * After either, the target never goes below the preset's minimum and
+//!   does not rise again for [`HOLD_AFTER_CONGESTION`].
 //! * **A clean path** (loss under [`CLEAN_LOSS_PPM`] and no queue) for a while:
 //!   the target rises by a tenth, up to the preset's maximum. Rising is slow
 //!   and falling is fast, so the stream finds the path's limit from below.
@@ -33,6 +38,10 @@ pub const CONGESTION_LOSS_PPM: u32 = 20_000;
 pub const HEAVY_LOSS_PPM: u32 = 100_000;
 /// Loss below this counts as a clean path: 0.5%.
 pub const CLEAN_LOSS_PPM: u32 = 5_000;
+/// Updates in a row with a high round trip before it counts as a queue.
+pub const QUEUE_SAMPLES: u32 = 2;
+/// What a queue without loss leaves of the target.
+const QUEUE_FACTOR: f64 = 0.9;
 /// No rise for this long after congestion.
 pub const HOLD_AFTER_CONGESTION: Duration = Duration::from_secs(10);
 /// A viewer report older than this is ignored.
@@ -119,6 +128,8 @@ pub struct BitrateController {
     /// Since when every path has been clean.
     clean_since: Option<Instant>,
     hold_until: Option<Instant>,
+    /// Updates in a row with a high round trip.
+    queueing_streak: u32,
 }
 
 impl BitrateController {
@@ -130,6 +141,7 @@ impl BitrateController {
             last_change: None,
             clean_since: None,
             hold_until: None,
+            queueing_streak: 0,
         }
     }
 
@@ -151,6 +163,7 @@ impl BitrateController {
         if paths.is_empty() {
             // Nobody to measure: keep the target, start over when someone comes.
             self.clean_since = None;
+            self.queueing_streak = 0;
             return None;
         }
         let paths: Vec<PathSignal> = paths.iter().map(|p| p.bounded()).collect();
@@ -158,7 +171,13 @@ impl BitrateController {
         let queueing = paths.iter().any(PathSignal::queueing);
         let since_change = self.last_change.map(|t| now.saturating_duration_since(t));
 
-        if worst_loss > CONGESTION_LOSS_PPM || queueing {
+        self.queueing_streak = if queueing {
+            self.queueing_streak + 1
+        } else {
+            0
+        };
+        let lossy = worst_loss > CONGESTION_LOSS_PPM;
+        if lossy || self.queueing_streak >= QUEUE_SAMPLES {
             self.clean_since = None;
             self.hold_until = Some(now + HOLD_AFTER_CONGESTION);
             if since_change.is_some_and(|d| d < encoder.drop_after()) {
@@ -166,14 +185,16 @@ impl BitrateController {
             }
             let factor = if worst_loss > HEAVY_LOSS_PPM {
                 0.5
-            } else {
+            } else if lossy {
                 0.75
+            } else {
+                QUEUE_FACTOR
             };
             let target = self.range.clamp((f64::from(self.current) * factor) as u32);
             return self.change(now, target, BitrateReason::Congestion);
         }
-        if worst_loss >= CLEAN_LOSS_PPM {
-            // A little loss: hold still.
+        if queueing || worst_loss >= CLEAN_LOSS_PPM {
+            // One high round trip, or a little loss: hold still.
             self.clean_since = None;
             return None;
         }
@@ -298,13 +319,24 @@ mod tests {
     }
 
     #[test]
-    fn a_growing_round_trip_is_congestion_but_jitter_is_not() {
+    fn a_queue_needs_two_high_round_trips_in_a_row_and_drops_a_tenth() {
         let t0 = Instant::now();
         let mut c = BitrateController::new(range());
         // 20 ms least seen: up to 50 ms is jitter.
         assert_eq!(c.update(t0, &[path(0, 50)], HW), None);
-        let ch = c.update(t0 + secs(1), &[path(0, 51)], HW).unwrap();
+        // One spike only holds still.
+        assert_eq!(c.update(t0 + secs(1), &[path(0, 218)], HW), None);
+        assert_eq!(c.update(t0 + secs(2), &[path(0, 22)], HW), None);
+        assert_eq!(c.update(t0 + secs(3), &[path(0, 51)], HW), None);
+        let ch = c.update(t0 + secs(4), &[path(0, 51)], HW).unwrap();
         assert_eq!(ch.reason, BitrateReason::Congestion);
+        assert_eq!(ch.bitrate_bps, 7_200_000, "a tenth off");
+        // While the queue lasts, a tenth more each second.
+        let ch = c.update(t0 + secs(5), &[path(0, 60)], HW).unwrap();
+        assert_eq!(ch.bitrate_bps, 6_480_000);
+        // Loss together with a queue: the loss rule.
+        let ch = c.update(t0 + secs(6), &[path(50_000, 60)], HW).unwrap();
+        assert_eq!(ch.bitrate_bps, 4_860_000);
         // A long path is judged against its own least round trip.
         let mut c = BitrateController::new(range());
         let far = PathSignal {
@@ -313,6 +345,17 @@ mod tests {
             min_rtt: ms(200),
         };
         assert_eq!(c.update(t0, &[far], HW), None);
+    }
+
+    #[test]
+    fn a_single_spike_restarts_the_clean_time_but_drops_nothing() {
+        let t0 = Instant::now();
+        let mut c = BitrateController::new(range());
+        run(&mut c, t0, 0, 4, &[CLEAN], HW);
+        assert_eq!(c.update(t0 + secs(4), &[path(0, 218)], HW), None);
+        let changes = run(&mut c, t0, 5, 6, &[CLEAN], HW);
+        assert_eq!(changes[0].0, 10, "5 clean seconds again, from 5 s");
+        assert_eq!(changes[0].1.reason, BitrateReason::Headroom);
     }
 
     #[test]

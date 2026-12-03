@@ -9,7 +9,6 @@
 //! portal backend (GNOME, KDE, wlroots) supports.
 
 use std::os::fd::OwnedFd;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -23,8 +22,8 @@ use pw::spa;
 use spa::param::video::{VideoFormat, VideoInfoRaw};
 
 use super::{
-    to_i420, CaptureError, CaptureInfo, CaptureRequest, CaptureSource, CapturedFrame, FrameClock,
-    OutputSize, PixelLayout, RawImage,
+    to_i420, CaptureCounters, CaptureError, CaptureInfo, CaptureRequest, CaptureSource,
+    CapturedFrame, FrameClock, Negotiated, OutputSize, PixelLayout, RawImage,
 };
 use crate::scale::Resolution;
 
@@ -34,7 +33,7 @@ const QUEUE: usize = 4;
 pub(super) struct Session {
     info: CaptureInfo,
     frames: Receiver<Result<CapturedFrame, CaptureError>>,
-    dropped: Arc<AtomicU64>,
+    counters: Arc<CaptureCounters>,
     /// Output size the stream thread scales to; changed by `set_output`.
     output: Arc<Mutex<OutputSize>>,
     stop: pw::channel::Sender<()>,
@@ -47,8 +46,8 @@ impl Session {
     pub(super) fn start(request: CaptureRequest) -> Result<Self, CaptureError> {
         let (ready_tx, ready_rx) = mpsc::channel::<Ready>();
         let (frame_tx, frames) = mpsc::sync_channel(QUEUE);
-        let dropped = Arc::new(AtomicU64::new(0));
-        let dropped_in_thread = Arc::clone(&dropped);
+        let counters = Arc::new(CaptureCounters::new());
+        let counters_in_thread = Arc::clone(&counters);
         let output = Arc::new(Mutex::new(request.output));
         let output_in_thread = Arc::clone(&output);
         let thread = std::thread::Builder::new()
@@ -59,7 +58,7 @@ impl Session {
                     output_in_thread,
                     ready_tx,
                     frame_tx,
-                    dropped_in_thread,
+                    counters_in_thread,
                 )
             })
             .map_err(|e| CaptureError::PipeWire(e.to_string()))?;
@@ -67,7 +66,7 @@ impl Session {
         Ok(Self {
             info,
             frames,
-            dropped,
+            counters,
             output,
             stop,
             thread: Some(thread),
@@ -87,7 +86,11 @@ impl Session {
     }
 
     pub(super) fn dropped_frames(&self) -> u64 {
-        self.dropped.load(Ordering::Relaxed)
+        self.counters.dropped()
+    }
+
+    pub(super) fn counters(&self) -> Arc<CaptureCounters> {
+        Arc::clone(&self.counters)
     }
 
     pub(super) fn set_output(&self, output: OutputSize) {
@@ -116,7 +119,7 @@ fn capture_thread(
     output: Arc<Mutex<OutputSize>>,
     ready: mpsc::Sender<Ready>,
     frames: SyncSender<Result<CapturedFrame, CaptureError>>,
-    dropped: Arc<AtomicU64>,
+    counters: Arc<CaptureCounters>,
 ) {
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
@@ -195,7 +198,7 @@ fn capture_thread(
             return;
         }
     };
-    if let Err(e) = stream_frames(request, output, info, fd, &ready, frames, dropped) {
+    if let Err(e) = stream_frames(request, output, info, fd, &ready, frames, counters) {
         // Before `ready` was answered this reaches the caller; later errors end
         // the stream and the consumer sees `Closed`.
         let _ = ready.send(Err(e));
@@ -209,7 +212,18 @@ struct StreamState {
     clock: FrameClock,
     output: Arc<Mutex<OutputSize>>,
     frames: SyncSender<Result<CapturedFrame, CaptureError>>,
-    dropped: Arc<AtomicU64>,
+    counters: Arc<CaptureCounters>,
+}
+
+fn buffer_kind(kind: spa::buffer::DataType) -> &'static str {
+    use spa::buffer::DataType;
+    match kind {
+        DataType::MemPtr => "MemPtr",
+        DataType::MemFd => "MemFd",
+        DataType::DmaBuf => "DmaBuf",
+        DataType::MemId => "MemId",
+        _ => "other",
+    }
 }
 
 fn layout_for(format: VideoFormat) -> Option<PixelLayout> {
@@ -229,7 +243,7 @@ fn stream_frames(
     fd: OwnedFd,
     ready: &mpsc::Sender<Ready>,
     frames: SyncSender<Result<CapturedFrame, CaptureError>>,
-    dropped: Arc<AtomicU64>,
+    counters: Arc<CaptureCounters>,
 ) -> Result<(), CaptureError> {
     let pw_err = |e: pw::Error| CaptureError::PipeWire(e.to_string());
     pw::init();
@@ -256,7 +270,7 @@ fn stream_frames(
             .unwrap_or_default(),
         output,
         frames,
-        dropped,
+        counters,
     };
     let _listener = stream
         .add_local_listener_with_user_data(state)
@@ -269,6 +283,18 @@ fn stream_frames(
                 state.layout = None;
                 return;
             }
+            let fraction = |f: spa::utils::Fraction| (f.num, f.denom);
+            let negotiated = Negotiated {
+                framerate: fraction(state.format.framerate()),
+                max_framerate: fraction(state.format.max_framerate()),
+            };
+            tracing::info!(
+                "capture format {:?} {}x{}, {negotiated:?}",
+                state.format.format(),
+                state.format.size().width,
+                state.format.size().height
+            );
+            state.counters.set_negotiated(negotiated);
             state.layout = layout_for(state.format.format());
             if state.layout.is_none() {
                 tracing::warn!("unsupported capture format {:?}", state.format.format());
@@ -279,6 +305,7 @@ fn stream_frames(
             let Some(mut buffer) = stream.dequeue_buffer() else {
                 return;
             };
+            state.counters.on_delivered();
             let now = Instant::now();
             let size = state.format.size();
             let source_size = Resolution::new(size.width, size.height);
@@ -286,6 +313,7 @@ fn stream_frames(
             let Some(data) = datas.first_mut() else {
                 return;
             };
+            state.counters.set_buffer_kind(buffer_kind(data.type_()));
             let (offset, len, stride) = {
                 let chunk = data.chunk();
                 (
@@ -303,6 +331,9 @@ fn stream_frames(
                 return;
             };
             let output = *state.output.lock().unwrap_or_else(|e| e.into_inner());
+            // Reading the mapped buffer happens inside the conversion, so
+            // its time counts too.
+            let started = Instant::now();
             let result = output
                 .for_source(source_size)
                 .map_err(CaptureError::from)
@@ -322,11 +353,12 @@ fn stream_frames(
                     source_size,
                     timestamp_us: state.clock.stamp(now),
                 });
+            if result.is_ok() {
+                state.counters.on_converted(started.elapsed());
+            }
             match state.frames.try_send(result) {
                 Ok(()) => {}
-                Err(TrySendError::Full(_)) => {
-                    state.dropped.fetch_add(1, Ordering::Relaxed);
-                }
+                Err(TrySendError::Full(_)) => state.counters.on_dropped(),
                 Err(TrySendError::Disconnected(_)) => {}
             }
         })
