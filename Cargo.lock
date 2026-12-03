@@ -2978,6 +2978,7 @@ dependencies = [
  "tracing",
  "v6cast-protocol",
  "wgpu",
+ "windows",
 ]
 
 [[package]]
