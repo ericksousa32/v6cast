@@ -32,7 +32,9 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use v6cast_media::capture::{CaptureRequest, CaptureSource, ScreenCapture};
+use v6cast_media::capture::{
+    CaptureCounters, CaptureRequest, CaptureSource, CaptureStats, ScreenCapture,
+};
 use v6cast_media::codec::{BackendPreference, H264Profile};
 use v6cast_media::Backend;
 use v6cast_net::discovery::{select_gua, system_snapshot};
@@ -212,9 +214,23 @@ struct Last {
     bytes: u64,
     frames: u64,
     pacer: PacerStats,
+    capture: CaptureStats,
 }
 
-fn print_viewers(host: &HostSession, last: &mut Last) {
+/// `60/1` as `60`, `30000/1001` as `29.97`, `0/1` as `any`.
+fn fps_of((num, denom): (u32, u32)) -> String {
+    if num == 0 || denom == 0 {
+        return "any".into();
+    }
+    let f = f64::from(num) / f64::from(denom);
+    if f.fract() == 0.0 {
+        format!("{f:.0}")
+    } else {
+        format!("{f:.2}")
+    }
+}
+
+fn print_viewers(host: &HostSession, counters: &CaptureCounters, last: &mut Last) {
     let stats = host.stats();
     let now = Instant::now();
     let secs = (now - last.at).as_secs_f64();
@@ -232,11 +248,21 @@ fn print_viewers(host: &HostSession, last: &mut Last) {
     let repeats = per_sec(p.repeated, q.repeated);
     let replaced = per_sec(p.dropped_frames, q.dropped_frames);
     let late = per_sec(p.skipped_ticks, q.skipped_ticks);
+    let (c, d) = (counters.read(), last.capture);
+    let delivered = per_sec(c.delivered, d.delivered);
+    let converted = c.converted.saturating_sub(d.converted);
+    let convert_avg = if converted > 0 {
+        (c.convert_total.saturating_sub(d.convert_total)).as_secs_f64() * 1000.0 / converted as f64
+    } else {
+        0.0
+    };
+    let queue_drops = per_sec(c.dropped, d.dropped);
     *last = Last {
         at: now,
         bytes,
         frames,
         pacer: p,
+        capture: c,
     };
     let mode = if host.fixed_bitrate().is_some() {
         "fixed"
@@ -257,6 +283,19 @@ fn print_viewers(host: &HostSession, last: &mut Last) {
     println!(
         "  capture {captured:.0} fps: {replaced:.0}/s replaced before sending, {repeats:.0}/s sent twice, \
          {late:.0}/s ticks late"
+    );
+    let negotiated = c.negotiated.map_or("-".to_string(), |n| {
+        format!(
+            "{} fps, max {}",
+            fps_of(n.framerate),
+            fps_of(n.max_framerate)
+        )
+    });
+    println!(
+        "  pipewire: {delivered:.0}/s delivered ({}, negotiated {negotiated}), conversion {convert_avg:.1} ms avg, \
+         {:.1} ms max, {queue_drops:.0}/s dropped on a full queue",
+        c.buffer_kind.unwrap_or("-"),
+        c.convert_max.as_secs_f64() * 1000.0,
     );
     if let Some(target) = target.filter(|&t| frames > 0 && fps < f64::from(t) * 0.9) {
         println!(
@@ -335,6 +374,7 @@ fn main() -> ExitCode {
         }
     };
     println!("sharing: {:?}", capture.info());
+    let counters = capture.counters();
     let video = HostVideo::new(
         &config,
         epoch,
@@ -369,6 +409,7 @@ fn main() -> ExitCode {
         bytes: 0,
         frames: 0,
         pacer: PacerStats::default(),
+        capture: CaptureStats::default(),
     };
     let mut last_address_check = Instant::now();
     let failed = loop {
@@ -443,7 +484,7 @@ fn main() -> ExitCode {
         }
         if last_report.elapsed() >= REPORT_EVERY {
             last_report = Instant::now();
-            print_viewers(&host, &mut last);
+            print_viewers(&host, &counters, &mut last);
         }
         if last_address_check.elapsed() >= REPORT_EVERY {
             last_address_check = Instant::now();
