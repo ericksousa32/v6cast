@@ -31,6 +31,23 @@ pipewire = { version = "0.10.1", features = ["v0_3_44"], optional = true }
 ashpd = { version = "0.14.3", default-features = false, features = ["tokio", "screencast"], optional = true }
 tokio = { version = "1.54.1", features = ["rt-multi-thread"], optional = true }
 
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Ole",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Variant",
+] }
+
 [[example]]
 name = "capture_portal"
 required-features = ["pipewire"]

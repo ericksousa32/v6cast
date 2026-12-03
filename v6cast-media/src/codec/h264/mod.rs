@@ -2,6 +2,8 @@
 
 use crate::scale::Resolution;
 
+pub mod syntax;
+
 /// NAL unit type of an IDR slice.
 pub const NAL_IDR: u8 = 5;
 /// NAL unit type of a sequence parameter set.
@@ -55,6 +57,77 @@ pub fn sps_payloads(annex_b: &[u8]) -> Vec<&[u8]> {
             &annex_b[h + 1..end.max(h + 1)]
         })
         .collect()
+}
+
+/// Every NAL unit in an Annex B buffer, in order: its type and its payload
+/// (after the one-byte header, up to the next start code; it may end with the
+/// zero byte of a following 4-byte start code).
+pub fn nal_units(annex_b: &[u8]) -> Vec<(u8, &[u8])> {
+    let mut starts = Vec::new();
+    let mut i = 0;
+    while i + 3 <= annex_b.len() {
+        if annex_b[i] == 0 && annex_b[i + 1] == 0 && annex_b[i + 2] == 1 {
+            starts.push(i + 3);
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    starts
+        .iter()
+        .enumerate()
+        .filter_map(|(n, &h)| {
+            let header = *annex_b.get(h)?;
+            let end = starts.get(n + 1).map_or(annex_b.len(), |next| next - 3);
+            Some((header & 0x1f, &annex_b[h + 1..end.max(h + 1)]))
+        })
+        .collect()
+}
+
+/// What an SPS says about the stream's profile and level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpsProfile {
+    /// 66 Baseline, 77 Main, 100 High...
+    pub profile_idc: u8,
+    /// `constraint_set0_flag` (bit 7) to `constraint_set5_flag` (bit 2).
+    pub constraint_flags: u8,
+    /// Level times ten: 31 is level 3.1.
+    pub level_idc: u8,
+}
+
+impl SpsProfile {
+    /// The name of the profile, Constrained Baseline told apart.
+    pub fn name(&self) -> &'static str {
+        match self.profile_idc {
+            66 if self.constraint_flags & 0x40 != 0 => "Constrained Baseline",
+            66 => "Baseline",
+            77 => "Main",
+            88 => "Extended",
+            100 => "High",
+            110 => "High 10",
+            122 => "High 4:2:2",
+            244 => "High 4:4:4",
+            _ => "other",
+        }
+    }
+}
+
+/// Profile, constraint flags and level of an SPS (its first three bytes).
+pub fn sps_profile(payload: &[u8]) -> Option<SpsProfile> {
+    Some(SpsProfile {
+        profile_idc: *payload.first()?,
+        constraint_flags: *payload.get(1)?,
+        level_idc: *payload.get(2)?,
+    })
+}
+
+/// Whether a PPS selects CABAC (`entropy_coding_mode_flag`, H.264 7.3.2.2).
+/// `payload` starts after the NAL header.
+pub fn pps_cabac(payload: &[u8]) -> Option<bool> {
+    let mut r = BitReader::new(payload);
+    r.ue()?; // pic_parameter_set_id
+    r.ue()?; // seq_parameter_set_id
+    Some(r.bit()? == 1)
 }
 
 /// Picture size an SPS describes (H.264 7.3.2.1.1 and 7.4.2.1.1): the coded
@@ -305,6 +378,75 @@ pub fn level_for(resolution: Resolution, fps: u32) -> Level {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn nal_units_profiles_and_entropy_are_read() {
+        // SPS: High (100), constraint flags 0, level 4.0; PPS ids 0 0 then
+        // entropy 1 (ue(0) = 1, ue(0) = 1, flag 1: 0b111.....).
+        let au = [
+            0,
+            0,
+            0,
+            1,
+            0x67,
+            100,
+            0x00,
+            40,
+            0xff, //
+            0,
+            0,
+            1,
+            0x68,
+            0b1110_0000, //
+            0,
+            0,
+            1,
+            0x65,
+            0x88,
+            0x84,
+        ];
+        let units = nal_units(&au);
+        assert_eq!(
+            units.iter().map(|(t, _)| *t).collect::<Vec<_>>(),
+            vec![NAL_SPS, NAL_PPS, NAL_IDR]
+        );
+        let sps = sps_profile(units[0].1).unwrap();
+        assert_eq!(
+            (sps.profile_idc, sps.level_idc, sps.name()),
+            (100, 40, "High")
+        );
+        assert_eq!(pps_cabac(units[1].1), Some(true));
+        // CAVLC: ue(0), ue(0), flag 0.
+        assert_eq!(pps_cabac(&[0b1100_0000]), Some(false));
+        assert_eq!(pps_cabac(&[]), None);
+        let cb = SpsProfile {
+            profile_idc: 66,
+            constraint_flags: 0xc0,
+            level_idc: 31,
+        };
+        assert_eq!(cb.name(), "Constrained Baseline");
+        assert!(nal_units(&[1, 2, 3]).is_empty());
+    }
+
+    #[test]
+    fn openh264_streams_read_as_constrained_baseline_with_cavlc() {
+        use crate::codec::software::SoftwareEncoder;
+        use crate::codec::{EncoderConfig, VideoEncoder};
+        use crate::frame::YuvFrame;
+        use crate::scale::{FrameRate, Preset, VideoProfile};
+        let r = Resolution::new(320, 192);
+        let config = EncoderConfig::new(r, VideoProfile::new(Preset::Native, FrameRate::Fps30));
+        let mut enc = SoftwareEncoder::new(&config).unwrap();
+        let au = enc
+            .encode(&YuvFrame::black(r).unwrap(), 0)
+            .unwrap()
+            .unwrap();
+        let units = nal_units(&au.data);
+        let sps = units.iter().find(|(t, _)| *t == NAL_SPS).unwrap().1;
+        let pps = units.iter().find(|(t, _)| *t == NAL_PPS).unwrap().1;
+        assert_eq!(sps_profile(sps).unwrap().profile_idc, 66);
+        assert_eq!(pps_cabac(pps), Some(false));
+    }
+
     use super::*;
 
     #[test]

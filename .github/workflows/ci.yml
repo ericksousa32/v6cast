@@ -52,6 +52,41 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      # codec_check measures the Media Foundation encoders and decoders of a
+      # Windows machine and writes one log (see the README).
+      - name: Build codec_check
+        if: runner.os == 'Windows'
+        env:
+          V6CAST_COMMIT: ${{ github.sha }}
+        run: cargo build --release -p v6cast-media --example codec_check
+
+      - name: Upload codec_check
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: v6cast-codec-check-windows
+          path: target/release/examples/codec_check.exe
+          if-no-files-found: error
+          retention-days: 14
+
+      # A smoke run on the runner (no GPU: Microsoft's software transforms
+      # and openh264 only). It may lack Media Foundation, so it cannot fail
+      # the build; its log is kept for reading.
+      - name: Smoke-run codec_check
+        if: runner.os == 'Windows'
+        continue-on-error: true
+        working-directory: target/release/examples
+        run: ./codec_check.exe --quick
+
+      - name: Upload the smoke-run log
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: codec-check-ci-log
+          path: target/release/examples/codec_check-*.log
+          if-no-files-found: warn
+          retention-days: 14
+
   hardware-features:
     name: vaapi and pipewire features (ubuntu-latest)
     runs-on: ubuntu-latest

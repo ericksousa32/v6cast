@@ -13,7 +13,7 @@ v6cast is being built in four stages (see the technical plan in the issue tracke
 |-------|-------|--------|
 | 1 | Network engine: wire format, QUIC over IPv6, group-token auth, IPv6 discovery, telemetry | Done; validated between a Fedora host and a Windows viewer on different networks over the internet (the host behind IPv4 CGNAT, direct IPv6) |
 | 2A | Media pipeline on Linux: capture, scaling, H.264 encode/decode, rendering, conditional audio | Code done and tested in a container; live capture not yet tested on a real session |
-| 2B | Hardware H.264 and capture on Windows (NVIDIA, Intel, AMD) | Deferred: no Windows GPU hardware to test on; software encoding is used on Windows. See [Windows hardware acceleration](docs/windows-hardware-acceleration.md) |
+| 2B | Hardware H.264 and capture on Windows (NVIDIA, Intel, AMD) | In progress: a Media Foundation backend is written and `codec_check` measures it on real GPUs; not used by the programs yet (Windows still uses software H.264). See [Windows hardware acceleration](docs/windows-hardware-acceleration.md) |
 | 3 | Runtime: connects the network engine to the media pipeline | S0–S5 merged in dev (host pipeline, host and viewer sessions, host and view programs); S6 (bitrate control) in review; S7 (audio) pending |
 | 4 | Graphical interface | Not implemented |
 
@@ -148,7 +148,10 @@ and executes, in order:
 3. `cargo test --workspace`
 
 On Windows it then builds the `view` program in release mode and publishes it as the
-`v6cast-view-windows` artifact of the run. The `hardware-features` job does the same for the
+`v6cast-view-windows` artifact of the run, builds `codec_check` (the Windows encoder and decoder
+check, see [Windows hardware acceleration](docs/windows-hardware-acceleration.md#4-codec_check))
+as `v6cast-codec-check-windows`, and smoke-runs it on the runner's software transforms, keeping
+its log as `codec-check-ci-log` (that run cannot fail the build). The `hardware-features` job does the same for the
 Linux `host` and `view` programs (with VA-API and PipeWire), as `v6cast-linux`, a tarball that
 keeps the executable bits. Artifacts are kept 14 days.
 
@@ -268,8 +271,8 @@ Known limits:
 - Done in code and tested in the container: presets, scaler, codec abstraction, VA-API
   encode and decode, renderer, capture and audio planning.
 - Not yet tested: live capture on a real Wayland session, and the hardware encoder on
-  real hardware through the host. Windows, NVIDIA, Intel and AMD hardware is Stage 2B, which is
-  deferred; see [Windows hardware acceleration](docs/windows-hardware-acceleration.md).
+  real hardware through the host. Windows, NVIDIA, Intel and AMD hardware is Stage 2B, in
+  progress; see [Windows hardware acceleration](docs/windows-hardware-acceleration.md).
 
 ## Isolated build environment
 
@@ -444,8 +447,9 @@ The menu names depend on the router, so follow its own documentation.
   late.
 - **No overlay fallback.** If IPv6 is not reachable end to end, v6cast does not connect.
   There is no relay or alternative transport.
-- **No Windows hardware encoding.** Windows uses the software encoder (openh264) only. The
-  Stage 2B status and how to resume it are in [Windows hardware acceleration](docs/windows-hardware-acceleration.md).
+- **No Windows hardware encoding or decoding in the programs yet.** Windows uses openh264. A
+  Media Foundation backend exists and is being measured with `codec_check`; see
+  [Windows hardware acceleration](docs/windows-hardware-acceleration.md).
 - **No application yet.** Only the `host` and `view` test programs exist; the interface is
   Stage 4. Windows can only view (no Windows capture, Stage 2B) and there is no audio (S7). The
   Windows firewall example refers to a `v6cast.exe` that does not exist yet; a Windows viewer

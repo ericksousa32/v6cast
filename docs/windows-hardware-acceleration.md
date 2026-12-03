@@ -1,12 +1,18 @@
-# Windows hardware acceleration (Stage 2B, deferred)
+# Windows hardware acceleration (Stage 2B, in progress)
 
 This page records the state of the Windows hardware H.264 work, so that anyone reading the
 repository knows what exists, what does not, and what is needed to continue.
 
 ## 1. Status
 
-Stage 2B is **deferred**. It is not required for v6cast to run: on Windows, the software
-H.264 encoder (openh264) is used, as it is on every platform.
+Stage 2B is **in progress**. A Media Foundation backend exists in code (`v6cast_media::mf`) but
+is **not used** by the host or the viewer yet: on Windows the software H.264 codec (openh264)
+is still the one in use. The backend is first measured on real GPUs with `codec_check` (below);
+it is wired into the programs only after those measurements, in this order: hardware decode in
+the viewer, then hardware encode, then Windows capture (Windows Graphics Capture).
+
+Testers lined up: an AMD Radeon RX 9060 XT and an NVIDIA GeForce GTX 1060 6GB in one PC, and an
+NVIDIA GeForce RTX 3060.
 
 ## 2. What works today
 
@@ -16,43 +22,110 @@ H.264 encoder (openh264) is used, as it is on every platform.
   bundled source and is the automatic fallback whenever a hardware backend is missing or fails.
 - The Windows build compiles and runs the unit tests in CI (`windows-latest`).
 
-## 3. What does not exist
+## 3. The Media Foundation backend (written, not yet measured)
 
-- No hardware encoder or decoder on Windows: no NVIDIA (NVENC/NVDEC), Intel (Quick Sync),
-  AMD (AMF) or generic Media Foundation backend.
-- Nothing for Windows hardware has been written or tested, so there is no code path to enable.
-- Windows screen and window capture (Windows Graphics Capture) is also not implemented; it is
-  part of Stage 2B.
+`v6cast_media::mf` (Windows only, the one module of the crate with `unsafe` code):
 
-## 4. Why it is deferred
+- **Inventory**: the DXGI adapters (name, PCI ids, driver version, VRAM, monitors) and the H.264
+  encoder and decoder transforms (MFTs) of each adapter (`MFTEnum2` with the adapter LUID), plus
+  Microsoft's software transforms.
+- **`MfEncoder`**: a hardware encoder MFT of a chosen adapter (or Microsoft's software one),
+  driven asynchronously, fed NV12 from system memory, from system memory with a Direct3D 11
+  device manager, or from Direct3D 11 textures. CBR, low-latency mode, no B-frames, Main (CABAC
+  asked) or Baseline, IDR on request (never two in a row, as on VA-API), bitrate change while
+  running. The SPS/PPS are put in front of an IDR when the encoder leaves them out.
+- **`MfDecoder`**: Microsoft's H.264 decoder MFT, with DXVA on a chosen adapter or in software,
+  low-latency mode, NV12 read back and cropped to the SPS size.
+- Not done: no direct NVENC/AMF/Quick Sync SDKs (Media Foundation reaches the same hardware
+  through the vendors' MFTs), no Windows capture yet, no use in `open_encoder`/`open_decoder`.
 
-- The maintainer has no Windows machine with an NVIDIA or Intel GPU to test on.
+## 4. codec_check
+
+`codec_check.exe` (built by CI as the `v6cast-codec-check-windows` artifact) measures every
+encoder and decoder of the machine and writes `codec_check-<date>-<time>.log` in the current
+directory. Each case runs in its own process, so a driver crash or hang fails only that case.
+The log holds no user or computer name.
+
+- System: Windows version and build, CPU, memory; every GPU with its driver version and the
+  monitors it drives.
+- Inventory: every H.264 encoder and decoder MFT, per GPU, with its input and output formats.
+- Encoders, per hardware MFT: which input mode works and is fastest; then 720p, 1080p and
+  1440p at 30 and 60 fps in Main and Baseline, each checked for: encode time against the frame
+  time, frames held inside the encoder, bitrate against the target and after a change while
+  running, periodic and requested IDRs (and never two in a row), profile and entropy coding
+  (CABAC for Main), no B-frames, SPS on every IDR and the right SPS size, decoding by openh264
+  and PSNR against the source. Edge cases: a new encoder at a new size, a 250 ms keyframe
+  period, 1366x768, 320x192 and 176x144 (skip the last two with `--no-small`).
+- Microsoft's software encoder and openh264, for comparison.
+- Decoders (DXVA on each GPU, Microsoft's software decoder, openh264) on the streams made above,
+  including across GPUs (AMD-encoded on NVIDIA and the reverse) and a resolution change: errors,
+  pictures identical to openh264's, delay, decode time, and whether the GPU really decoded.
+- When openh264 cannot decode an encoder's stream: the stream's SPS (with VUI), PPS, reference
+  handling (frame_num steps, long-term references, memory management operations, list
+  modifications), slices per frame and the NAL units of the first and the failing frames, with
+  openh264's decoder state for each; the same stream through Microsoft's decoder (software and
+  DXVA on the same GPU); and the stream itself, saved next to the log as
+  `codec_check-<date>-<time>-<encoder>-<mode>.h264`, to be sent with it. When no input mode
+  works, one more probe in Baseline (CAVLC) narrows it down.
+- The lowest-quality frames of each encode (frame, PSNR, IDR or not, size), and for the
+  Media Foundation decoders the part of the decode time spent copying pictures to system memory.
+- A second DXGI entry for the same card, or a transform listed twice, is checked only once.
+- A summary of every check (OK, WARN, FAIL, INFO) and a verdict per encoder and decoder.
+
+Run it from a folder you can write to, with no other GPU-heavy program open:
+
+```
+codec_check.exe           (full run, about 5 minutes)
+codec_check.exe --quick   (1080p60 only, about a minute)
+```
+
+## 5. Why measure before wiring it in
+
 - The Windows CI runner has no GPU. It can only prove that the code compiles and that the unit
-  tests pass. It cannot prove that a hardware encoder works or is fast.
+  tests pass (and smoke-run `codec_check` on the software transforms). It cannot prove that a
+  hardware encoder works or is fast.
 - The Linux work showed that codec behaviour depends on the real driver. For example, the
   VA-API encoder rejects streams below 320x192 and keyframe periods shorter than 16 frames, and
   it needed fixes for the first decoder size and for repeated IDR frames. Those were found by
-  measuring on real hardware. A Windows backend written without hardware would be a guess.
+  measuring on real hardware. The Media Foundation backend was written without a GPU to run it
+  on, so it is treated as unverified until `codec_check` logs say otherwise.
 
-## 5. Impact
+## 6. Impact
 
 - On Windows, the software path uses the CPU. It may need more CPU than a hardware path and may
   limit the frame rate or resolution at 1440p and Native.
 - No performance is promised for Windows. No Windows numbers have been measured.
 
-## 6. What has been tested on Windows
+## 7. What has been tested on Windows
 
-- Build and unit tests on the Windows CI runner, nothing more.
-- Pending (see Issue #1): a real Fedora-to-Windows test over IPv6, and live audio.
+- Build and unit tests on the Windows CI runner.
+- The `view` program on a real Windows machine (NVIDIA GeForce RTX 3060), watching a Fedora
+  host over the internet, with software decoding.
+- `codec_check` on three machines (December 2026):
+  - DXVA decoding (Microsoft's decoder) on the AMD Radeon RX 9060 XT, the GTX 1060 and the
+    RTX 3060: pictures identical to openh264's, resolution changes followed, no delay, p95 about
+    6 ms (AMD) and 9 to 12 ms (NVIDIA) at 1080p60 including the copy to system memory.
+  - NVIDIA's encoder MFT (RTX 3060; GTX 1060 as the primary GPU in a virtual machine): every
+    check OK at 720p to 1440p, 30 and 60 fps, Main and Baseline, p95 2 to 7 ms per frame.
+  - NVIDIA's encoder MFT on a GTX 1060 that drives no display, next to an AMD primary GPU: it
+    does not start (`ActivateObject` fails with `0x8000FFFF`).
+  - AMD's encoder MFT (RX 9060 XT): it encodes in real time (p95 8 to 14 ms per frame up to
+    1440p60), and Microsoft's decoders, software and DXVA, decode every frame of its Main
+    streams. openh264 decoded only 6 frames after each IDR: openh264 2.7 queues every
+    non-Baseline picture for reordering, and with this stream (POC type 0) the openh264 crate's
+    flush after each call leaks the queued pictures until openh264 runs out of them ("out of
+    memory", state 0x4000). The software decoder now relabels Main-profile SPS as Baseline, which
+    decodes the recorded streams frame by frame (v6cast streams have no B-slices). The
+    comparisons against openh264 in the decoder section failed for the same reason.
+- Not yet: live audio.
 
-## 7. How to resume
+## 8. How to continue
 
 The H.264 abstraction in `v6cast-media` already supports more backends:
 `open_encoder` and `open_decoder` choose a backend from a `BackendPreference`, and
 `FallbackEncoder` and `FallbackDecoder` switch to software when a hardware backend fails.
-A new backend plugs into that choice.
-
-Candidates: NVENC/NVDEC, Quick Sync, AMF, or a generic Media Foundation backend.
+The Media Foundation backend plugs into that choice once `codec_check` shows which encoders,
+input modes and sizes work.
 
 What is needed:
 
@@ -71,7 +144,7 @@ What not to do without hardware:
 - do not claim performance numbers for Windows;
 - do not turn the fallback off in tests to hide a missing backend.
 
-## 8. Contributions
+## 9. Contributions
 
 If you have a Windows machine with an NVIDIA, Intel or AMD GPU and want to help test or write
 the backend, open an issue or a pull request into `dev`. Measurements from real hardware are

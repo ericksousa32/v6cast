@@ -6,18 +6,23 @@
 //! * [`codec`]: H.264 encoder/decoder traits, backend selection and the
 //!   openh264 software fallback.
 //! * `vaapi` (Linux, `vaapi` feature): VA-API hardware H.264 encode and decode.
+//! * `mf` (Windows): Media Foundation H.264 encode and decode on a chosen GPU.
+//!   The only module with `unsafe` code (COM and Direct3D 11 calls).
 //! * [`render`]: wgpu renderer with an aspect-ratio-preserving viewport.
 //! * [`capture`]: monitor and window capture (Linux portal + PipeWire with the
 //!   `pipewire` feature), delivering scaled I420 frames with monotonic timestamps.
 //! * [`audio`]: conditional audio (system loopback for a monitor, the window's
 //!   application only for a window, silence when that is not possible).
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub mod audio;
 pub mod capture;
 pub mod codec;
 pub mod frame;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub mod mf;
 pub mod render;
 pub mod scale;
 #[cfg(all(target_os = "linux", feature = "vaapi"))]

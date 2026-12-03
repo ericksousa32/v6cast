@@ -19,6 +19,7 @@ use crate::frame::{FrameError, YuvFrame};
 use crate::scale::{FrameRate, Preset, Resolution, VideoProfile};
 
 pub mod h264;
+pub mod nv12;
 pub mod software;
 
 /// Which implementation runs the codec.
@@ -28,6 +29,8 @@ pub enum Backend {
     Software,
     /// VA-API (AMD/Intel on Linux).
     Vaapi,
+    /// Media Foundation (Windows), hardware or Microsoft's software transforms.
+    MediaFoundation,
 }
 
 impl std::fmt::Display for Backend {
@@ -35,6 +38,7 @@ impl std::fmt::Display for Backend {
         f.write_str(match self {
             Backend::Software => "software (openh264)",
             Backend::Vaapi => "VA-API",
+            Backend::MediaFoundation => "Media Foundation",
         })
     }
 }
