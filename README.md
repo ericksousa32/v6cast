@@ -377,7 +377,8 @@ ask the host for 720p, 1080p, 1440p or native and `R` for the other frame rate (
 decides: it sees the request and can type it). The title shows the stream size, the frames
 shown per second, the round trip, the bitrate and the decoder; the terminal adds the losses
 and keyframe requests every 5 seconds, and the pace: the interval between pictures as they
-arrive and as they are shown (mean, spread, worst) and the display's refresh rate. 60 fps
+arrive and as they are shown (mean, spread, worst), the display's refresh rate, and how long
+each frame took to decode (mean, longest, longest keyframe) with the frame sizes. 60 fps
 cannot show evenly on a 144 Hz display (each picture stays 2 or 3 refreshes); a variable
 refresh rate (G-SYNC, FreeSync) or 120 Hz fixes that.
 
