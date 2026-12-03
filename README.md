@@ -86,9 +86,12 @@ stream.
 The host encodes one stream for every viewer, so the worst viewer's path sets its bitrate.
 Once a second the host looks at each viewer's last report and QUIC round trip:
 
-- **Congestion** (over 2% loss, or a round trip well above the least seen on that path,
-  which means a queue is filling): the bitrate drops at once by a quarter (by half over 10%
-  loss), never below the preset's minimum, and does not rise again for 10 seconds.
+- **Loss** over 2%: the bitrate drops at once by a quarter (by half over 10% loss).
+- **A queue**: the round trip well above the least seen on that path in two updates in a row
+  drops it by a tenth. A single high round trip only holds it still: on Wi-Fi one spike is
+  common and says little.
+- After either, it never goes below the preset's minimum and does not rise again for
+  10 seconds.
 - **A clean path** (under 0.5% loss): the bitrate rises by a tenth every 5 seconds (every
   10 seconds with openh264, which needs an IDR per change), up to the preset's maximum.
 
@@ -335,6 +338,10 @@ of the adaptive control, and every 5 seconds:
   (openh264)`), the bitrate sent and its target (`auto` or `fixed`);
 - the capture pace: frames captured per second, those replaced before a tick could send
   them, frames sent twice (a still screen) and late ticks (the encoder did not keep up);
+- what PipeWire delivers: buffers per second, their kind (`MemFd`, `DmaBuf`...), the frame
+  rate negotiated with the compositor, and how long the conversion to I420 takes (mean and
+  longest). Fewer buffers than the screen draws means the compositor sends fewer; a
+  conversion near 16 ms or more means v6cast cannot keep 60 fps;
 - each viewer's round trip, loss and jitter.
 
 Type a line to act on the stream: `720p 30`, `1080p 60`, `1440p 60` or `native 30` change the
