@@ -203,7 +203,7 @@ impl Dec {
                 },
                 s.d3d_feature_level.as_deref().unwrap_or("-"),
                 match &s.low_latency {
-                    Ok(()) => "ok".to_string(),
+                    Ok(vt) => format!("ok as {vt}"),
                     Err(e) => format!("refused, {e}"),
                 },
                 s.acceleration.as_deref().unwrap_or("-"),

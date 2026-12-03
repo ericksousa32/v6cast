@@ -47,7 +47,8 @@ pub struct DecoderSetup {
     /// Whether the Direct3D device manager was accepted (DXVA mode).
     pub d3d_manager: Option<Result<(), String>>,
     pub d3d_feature_level: Option<String>,
-    pub low_latency: Result<(), String>,
+    /// `Ok` names the VARIANT type the decoder took (`VT_UI4` or `VT_BOOL`).
+    pub low_latency: Result<&'static str, String>,
     /// `CODECAPI_AVDecVideoAcceleration_H264` as read back.
     pub acceleration: Option<String>,
     /// Whether an NV12 output type could be set before the first frame.
@@ -190,8 +191,24 @@ impl Core {
         let d3d_feature_level = d3d.as_ref().map(D3d::feature_level_name);
         let codec = transform.cast::<ICodecAPI>().ok();
         let low_latency = match &codec {
-            Some(c) => unsafe { c.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(1u32)) }
-                .map_err(|e| describe(&e)),
+            // Microsoft's decoder wants VT_UI4, its encoder VT_BOOL; try both.
+            Some(c) => {
+                match unsafe { c.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(1u32)) } {
+                    Ok(()) => Ok("VT_UI4"),
+                    Err(first) => {
+                        match unsafe {
+                            c.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true))
+                        } {
+                            Ok(()) => Ok("VT_BOOL"),
+                            Err(second) => Err(format!(
+                                "VT_UI4: {}; VT_BOOL: {}",
+                                describe(&first),
+                                describe(&second)
+                            )),
+                        }
+                    }
+                }
+            }
             None => Err("no ICodecAPI".into()),
         };
         let acceleration = codec.as_ref().and_then(|c| {

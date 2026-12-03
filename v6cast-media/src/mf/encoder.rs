@@ -405,9 +405,31 @@ impl Core {
         let fps = u32::from(config.frame_rate.fps());
         let gop = config.keyframe_interval_frames();
         let main = config.profile == H264Profile::Main;
-        let mut set = |name: &'static str, key: GUID, value: VARIANT, shown: String| {
+        // `alt`: a second VARIANT type to try for flags, which transforms
+        // disagree on (Microsoft's encoder takes VT_BOOL, its decoder VT_UI4).
+        let mut set = |name: &'static str,
+                       key: GUID,
+                       value: VARIANT,
+                       alt: Option<VARIANT>,
+                       mut shown: String| {
             let result = match &codec {
-                Some(c) => unsafe { c.SetValue(&key, &value) }.map_err(|e| describe(&e)),
+                Some(c) => match unsafe { c.SetValue(&key, &value) } {
+                    Ok(()) => Ok(()),
+                    Err(first) => match &alt {
+                        None => Err(describe(&first)),
+                        Some(alt) => match unsafe { c.SetValue(&key, alt) } {
+                            Ok(()) => {
+                                shown.push_str(" (taken as VT_UI4, VT_BOOL refused)");
+                                Ok(())
+                            }
+                            Err(second) => Err(format!(
+                                "VT_BOOL: {}; VT_UI4: {}",
+                                describe(&first),
+                                describe(&second)
+                            )),
+                        },
+                    },
+                },
                 None => Err("no ICodecAPI".into()),
             };
             settings.push(Setting {
@@ -424,31 +446,35 @@ impl Core {
                 "rate control",
                 CODECAPI_AVEncCommonRateControlMode,
                 VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32),
+                None,
                 "CBR".into(),
             ),
             set(
                 "mean bitrate",
                 CODECAPI_AVEncCommonMeanBitRate,
                 VARIANT::from(config.bitrate_bps),
+                None,
                 config.bitrate_bps.to_string(),
             ),
             set(
                 "low latency",
                 CODECAPI_AVLowLatencyMode,
-                // VT_UI4: Microsoft's transforms refuse VT_BOOL here.
-                VARIANT::from(1u32),
-                "1".into(),
+                VARIANT::from(true),
+                Some(VARIANT::from(1u32)),
+                "true".into(),
             ),
             set(
                 "GOP size",
                 CODECAPI_AVEncMPVGOPSize,
                 VARIANT::from(gop),
+                None,
                 gop.to_string(),
             ),
             set(
                 "B-frames",
                 CODECAPI_AVEncMPVDefaultBPictureCount,
                 VARIANT::from(0u32),
+                None,
                 "0".into(),
             ),
         ];
@@ -457,6 +483,7 @@ impl Core {
                 "CABAC",
                 CODECAPI_AVEncH264CABACEnable,
                 VARIANT::from(true),
+                Some(VARIANT::from(1u32)),
                 "true".into(),
             )
         });
