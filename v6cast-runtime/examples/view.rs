@@ -30,7 +30,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use v6cast_media::codec::{open_decoder, BackendPreference};
+use v6cast_media::codec::{open_decoder, probe, BackendPreference};
 use v6cast_media::{Backend, Renderer, Resolution, YuvFrame};
 use v6cast_net::GroupToken;
 use v6cast_protocol::{FrameRate, Preset, StreamConfig};
@@ -622,6 +622,26 @@ fn forward_pictures(viewer: &ViewerSession, proxy: EventLoopProxy<Wake>) {
         .expect("cannot start a thread");
 }
 
+/// Which decoder the stream will get, for the terminal. The title bar then
+/// shows the one in use (it changes to software if the hardware one fails).
+fn decoder_plan(preference: BackendPreference) -> String {
+    if preference == BackendPreference::SoftwareOnly {
+        return "decoder: software (openh264), as asked".into();
+    }
+    match probe()
+        .into_iter()
+        .find(|c| c.decode && c.backend != Backend::Software)
+    {
+        Some(c) => format!(
+            "decoder: {}{} for streams of {} and larger; software (openh264) below that or if it fails",
+            c.backend,
+            c.device.map_or(String::new(), |d| format!(" ({d})")),
+            c.min_resolution.unwrap_or(Resolution::new(1, 1))
+        ),
+        None => "decoder: software (openh264), no hardware decoder on this machine".into(),
+    }
+}
+
 /// Connects to `host`; on failure, says why and returns the exit code.
 fn connect(host: SocketAddrV6, token: GroupToken, args: &Args) -> Result<ViewerSession, ExitCode> {
     let config = ViewerConfig::new(host, token, args.name.clone());
@@ -629,6 +649,7 @@ fn connect(host: SocketAddrV6, token: GroupToken, args: &Args) -> Result<ViewerS
         eprintln!("no H.264 decoder: {e}");
         ExitCode::FAILURE
     })?;
+    println!("{}", decoder_plan(args.decoder));
     println!("connecting to {host} as {}...", args.name);
     let viewer = ViewerSession::connect(&config, ViewerSettings::default(), Box::new(decoder))
         .map_err(|e| {

@@ -169,6 +169,7 @@ pub(crate) fn probe() -> Option<BackendCaps> {
         // radeonsi and iHD accept 4096x4096, above the 2.5K ceiling we use.
         max_resolution: Some(Resolution::new(4096, 4096)),
         min_resolution: Some(VAAPI_MIN_ENCODE_RESOLUTION),
+        device: None,
     })
 }
 
