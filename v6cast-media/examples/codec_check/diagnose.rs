@@ -46,7 +46,10 @@ pub struct Frame<'a> {
     pub index: u32,
     pub keyframe: bool,
     pub data: &'a [u8],
-    /// What the decoder made of it ("picture", "no picture", or the error).
+    /// The decoder gave a picture for it.
+    pub decoded: bool,
+    /// What the decoder made of it, for the log ("picture", "no picture", or
+    /// the error), with the decoder's name in front if it helps.
     pub outcome: String,
 }
 
@@ -96,7 +99,7 @@ pub fn report(frames: &[Frame<'_>]) -> Vec<String> {
     let failing: Vec<usize> = frames
         .iter()
         .enumerate()
-        .filter(|(_, f)| f.outcome != "picture")
+        .filter(|(_, f)| !f.decoded)
         .map(|(n, _)| n)
         .take(6)
         .collect();
@@ -316,15 +319,19 @@ mod tests {
         let mut dec = SoftwareDecoder::new().unwrap();
         let frames: Vec<Frame<'_>> = aus
             .iter()
-            .map(|(i, k, data)| Frame {
-                index: *i,
-                keyframe: *k,
-                data,
-                outcome: match dec.decode(data) {
-                    Ok(Some(_)) => "picture".into(),
-                    Ok(None) => "no picture".into(),
-                    Err(e) => format!("error: {}", openh264_state(&e.to_string())),
-                },
+            .map(|(i, k, data)| {
+                let result = dec.decode(data);
+                Frame {
+                    index: *i,
+                    keyframe: *k,
+                    data,
+                    decoded: matches!(result, Ok(Some(_))),
+                    outcome: match result {
+                        Ok(Some(_)) => "openh264 picture".into(),
+                        Ok(None) => "openh264 no picture".into(),
+                        Err(e) => format!("openh264 error: {}", openh264_state(&e.to_string())),
+                    },
+                }
             })
             .collect();
         let lines = report(&frames);
@@ -334,5 +341,28 @@ mod tests {
         assert!(text.contains("PPS id 0 (SPS 0): CAVLC"), "{text}");
         assert!(text.contains("frame_num jumps: frame 3"), "{text}");
         assert!(text.contains("frame 0 (keyframe, "), "{text}");
+    }
+
+    #[test]
+    fn failing_frames_after_the_first_six_are_listed() {
+        // Ten copies of an access unit without slices; only frame 8 failed.
+        let aud = [0u8, 0, 0, 1, 0x09, 0xf0];
+        let frames: Vec<Frame<'_>> = (0..10u32)
+            .map(|i| Frame {
+                index: i,
+                keyframe: false,
+                data: &aud,
+                decoded: i != 8,
+                outcome: if i == 8 {
+                    "openh264 error".into()
+                } else {
+                    "openh264 picture".into()
+                },
+            })
+            .collect();
+        let text = report(&frames).join("\n");
+        assert!(text.contains("    frame 5 ("), "{text}");
+        assert!(text.contains("    frame 8 (6 B): openh264 error"), "{text}");
+        assert!(!text.contains("    frame 7 ("), "{text}");
     }
 }

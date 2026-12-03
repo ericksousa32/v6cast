@@ -109,8 +109,14 @@ codec_check.exe --quick   (1080p60 only, about a minute)
     check OK at 720p to 1440p, 30 and 60 fps, Main and Baseline, p95 2 to 7 ms per frame.
   - NVIDIA's encoder MFT on a GTX 1060 that drives no display, next to an AMD primary GPU: it
     does not start (`ActivateObject` fails with `0x8000FFFF`).
-  - AMD's encoder MFT (RX 9060 XT): it encodes in real time, but openh264 decodes only 6 of 30
-    frames of its stream. Being diagnosed with the `codec_check` additions above.
+  - AMD's encoder MFT (RX 9060 XT): it encodes in real time (p95 8 to 14 ms per frame up to
+    1440p60), and Microsoft's decoders, software and DXVA, decode every frame of its Main
+    streams. openh264 decoded only 6 frames after each IDR: openh264 2.7 queues every
+    non-Baseline picture for reordering, and with this stream (POC type 0) the openh264 crate's
+    flush after each call leaks the queued pictures until openh264 runs out of them ("out of
+    memory", state 0x4000). The software decoder now relabels Main-profile SPS as Baseline, which
+    decodes the recorded streams frame by frame (v6cast streams have no B-slices). The
+    comparisons against openh264 in the decoder section failed for the same reason.
 - Not yet: live audio.
 
 ## 8. How to continue

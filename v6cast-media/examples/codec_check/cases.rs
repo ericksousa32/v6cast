@@ -637,6 +637,7 @@ pub fn run_encode(c: &EncodeCase) {
                 index: o.index,
                 keyframe: o.keyframe,
                 data: &o.data,
+                decoded: outcome == "picture",
                 outcome: format!("openh264 {outcome}"),
             })
             .collect();
