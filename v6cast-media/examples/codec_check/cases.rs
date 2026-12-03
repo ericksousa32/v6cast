@@ -1162,11 +1162,20 @@ pub fn run_inventory() {
                     Err(e) => println!("{}: listing failed: {e}", a.label()),
                 }
                 if kind == mf::TransformKind::Decoder {
-                    println!(
-                        "@decoder\tmf-dxva:{:x}\t{} (Microsoft decoder, DXVA)",
-                        a.luid,
-                        a.label()
-                    );
+                    if a.vendor_id == 0x1414 {
+                        // Microsoft Basic Render Driver: no video decode
+                        // hardware, D3D11 refuses a video device on it.
+                        println!(
+                            "{}: Microsoft adapter without video hardware, no DXVA check",
+                            a.label()
+                        );
+                    } else {
+                        println!(
+                            "@decoder\tmf-dxva:{:x}\t{} (Microsoft decoder, DXVA)",
+                            a.luid,
+                            a.label()
+                        );
+                    }
                 }
             }
             match mf::transforms(kind, mf::Scope::Software) {

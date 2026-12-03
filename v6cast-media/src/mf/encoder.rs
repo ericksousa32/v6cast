@@ -435,8 +435,9 @@ impl Core {
             set(
                 "low latency",
                 CODECAPI_AVLowLatencyMode,
-                VARIANT::from(true),
-                "true".into(),
+                // VT_UI4: Microsoft's transforms refuse VT_BOOL here.
+                VARIANT::from(1u32),
+                "1".into(),
             ),
             set(
                 "GOP size",
@@ -562,9 +563,8 @@ impl Core {
             None
         };
         unsafe {
-            transform
-                .ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0)
-                .map_err(|e| win_error("MFT_MESSAGE_COMMAND_FLUSH", &e))?;
+            // No MFT_MESSAGE_COMMAND_FLUSH here: Microsoft's software encoder
+            // refuses it before streaming starts (0x80004005).
             transform
                 .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)
                 .map_err(|e| win_error("MFT_MESSAGE_NOTIFY_BEGIN_STREAMING", &e))?;

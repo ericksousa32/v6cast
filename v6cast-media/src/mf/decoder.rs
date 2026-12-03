@@ -190,7 +190,7 @@ impl Core {
         let d3d_feature_level = d3d.as_ref().map(D3d::feature_level_name);
         let codec = transform.cast::<ICodecAPI>().ok();
         let low_latency = match &codec {
-            Some(c) => unsafe { c.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true)) }
+            Some(c) => unsafe { c.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(1u32)) }
                 .map_err(|e| describe(&e)),
             None => Err("no ICodecAPI".into()),
         };
