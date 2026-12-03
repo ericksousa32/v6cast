@@ -41,12 +41,41 @@ fn footprint(t: usize, source: usize, target: usize) -> (usize, usize) {
     (start, end)
 }
 
+/// Frames with at least this many target pixels are converted on several
+/// threads; smaller ones are not worth starting them.
+const PARALLEL_MIN_PIXELS: usize = 640 * 360;
+/// Most threads used for one frame.
+const MAX_THREADS: usize = 8;
+
 /// Converts `image` to a BT.601 limited-range I420 frame of `target` size.
 ///
 /// Each target pixel is the average of the source pixels it covers (a box
 /// filter), so downscaling does not alias; upscaling repeats pixels. Chroma
 /// is the average of each 2x2 block. `target` must be non-zero and even.
+///
+/// A target the size of the source takes a direct path (no averaging per
+/// pixel), and large frames are cut into bands of rows converted on several
+/// threads. Both give exactly the bytes of the plain conversion; they exist
+/// because the plain one took about 33 ms for a 1080p frame on a real host,
+/// which held the capture to 30 fps.
 pub fn to_i420(image: &RawImage<'_>, target: Resolution) -> Result<YuvFrame, CaptureError> {
+    let pixels = target.width as usize * target.height as usize;
+    let threads = if pixels >= PARALLEL_MIN_PIXELS {
+        std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(MAX_THREADS)
+    } else {
+        1
+    };
+    convert_on(image, target, threads)
+}
+
+/// [`to_i420`] on at most `threads` threads.
+fn convert_on(
+    image: &RawImage<'_>,
+    target: Resolution,
+    threads: usize,
+) -> Result<YuvFrame, CaptureError> {
     let (sw, sh) = (image.size.width as usize, image.size.height as usize);
     if sw == 0 || sh == 0 {
         return Err(CaptureError::BadFrame("empty image"));
@@ -59,13 +88,119 @@ pub fn to_i420(image: &RawImage<'_>, target: Resolution) -> Result<YuvFrame, Cap
     }
     let mut out = YuvFrame::black(target)?;
     let (tw, th) = (target.width as usize, target.height as usize);
-    let xs: Vec<(usize, usize)> = (0..tw).map(|x| footprint(x, sw, tw)).collect();
+    let same_size = (sw, sh) == (tw, th);
+    let xs: Vec<(usize, usize)> = if same_size {
+        Vec::new()
+    } else {
+        (0..tw).map(|x| footprint(x, sw, tw)).collect()
+    };
+    // Bands of whole row pairs: each band owns its rows of every plane.
+    let pairs = th / 2;
+    let threads = threads.clamp(1, pairs.max(1));
+    let pairs_per_band = pairs.div_ceil(threads);
+    let (y_plane, u_plane, v_plane) = out.planes_mut();
+    let bands = y_plane
+        .chunks_mut(pairs_per_band * 2 * tw)
+        .zip(u_plane.chunks_mut(pairs_per_band * tw / 2))
+        .zip(v_plane.chunks_mut(pairs_per_band * tw / 2))
+        .enumerate()
+        .map(|(i, ((y, u), v))| Band {
+            first_row: i * pairs_per_band * 2,
+            y,
+            u,
+            v,
+        });
+    let run = |band: Band<'_>| {
+        if same_size {
+            same_size_rows(image, band, tw);
+        } else {
+            scaled_rows(image, &xs, band, tw, th);
+        }
+    };
+    if threads == 1 {
+        bands.for_each(run);
+    } else {
+        std::thread::scope(|scope| {
+            for band in bands {
+                scope.spawn(move || run(band));
+            }
+        });
+    }
+    Ok(out)
+}
+
+/// Rows `first_row..` of the target, as many as the planes' slices hold.
+struct Band<'a> {
+    first_row: usize,
+    y: &'a mut [u8],
+    u: &'a mut [u8],
+    v: &'a mut [u8],
+}
+
+fn luma(r: i32, g: i32, b: i32) -> u8 {
+    (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16) as u8
+}
+
+/// Chroma of the sum of four pixels, as the plain conversion rounds it.
+fn chroma(sum: [i32; 3]) -> (u8, u8) {
+    let [r, g, b] = sum.map(|v| v / 4);
+    let u = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+    let v = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+    (u, v)
+}
+
+/// A target the size of the source: one 2x2 block of source pixels per
+/// chroma sample, no averaging for luma.
+fn same_size_rows(image: &RawImage<'_>, band: Band<'_>, tw: usize) {
+    let (ro, go, bo) = image.layout.rgb();
+    let row_bytes = tw * 4;
+    let half = tw / 2;
+    for (p, (uv_u, uv_v)) in band
+        .u
+        .chunks_exact_mut(half)
+        .zip(band.v.chunks_exact_mut(half))
+        .enumerate()
+    {
+        let ty = band.first_row + p * 2;
+        let line = |y: usize| &image.data[y * image.stride..y * image.stride + row_bytes];
+        let (top, bottom) = (line(ty), line(ty + 1));
+        let (y_top, y_bottom) = band.y[p * 2 * tw..(p * 2 + 2) * tw].split_at_mut(tw);
+        let blocks = top.as_chunks::<8>().0.iter().zip(bottom.as_chunks::<8>().0);
+        for (cx, (t, b)) in blocks.enumerate() {
+            let mut sum = [0i32; 3];
+            for (i, px) in [&t[..4], &t[4..], &b[..4], &b[4..]].into_iter().enumerate() {
+                let (r, g, bl) = (i32::from(px[ro]), i32::from(px[go]), i32::from(px[bo]));
+                sum[0] += r;
+                sum[1] += g;
+                sum[2] += bl;
+                let y = luma(r, g, bl);
+                match i {
+                    0 => y_top[cx * 2] = y,
+                    1 => y_top[cx * 2 + 1] = y,
+                    2 => y_bottom[cx * 2] = y,
+                    _ => y_bottom[cx * 2 + 1] = y,
+                }
+            }
+            (uv_u[cx], uv_v[cx]) = chroma(sum);
+        }
+    }
+}
+
+/// Any other target size: each target pixel averages its footprint.
+fn scaled_rows(image: &RawImage<'_>, xs: &[(usize, usize)], band: Band<'_>, tw: usize, th: usize) {
+    let sh = image.size.height as usize;
     let (ro, go, bo) = image.layout.rgb();
     let mut rows = [vec![[0i32; 3]; tw], vec![[0i32; 3]; tw]];
-    let (y_plane, u_plane, v_plane) = out.planes_mut();
-    for ty in (0..th).step_by(2) {
+    for (p, (uv_u, uv_v)) in band
+        .u
+        .chunks_exact_mut(tw / 2)
+        .zip(band.v.chunks_exact_mut(tw / 2))
+        .enumerate()
+    {
+        let ty = band.first_row + p * 2;
         for (half, row) in rows.iter_mut().enumerate() {
             let (y0, y1) = footprint(ty + half, sh, th);
+            let y_row = &mut band.y[(p * 2 + half) * tw..(p * 2 + half + 1) * tw];
             for (tx, &(x0, x1)) in xs.iter().enumerate() {
                 let mut sum = [0u32; 3];
                 for sy in y0..y1 {
@@ -83,26 +218,21 @@ pub fn to_i420(image: &RawImage<'_>, target: Resolution) -> Result<YuvFrame, Cap
                     (sum[2] / n) as i32,
                 ];
                 let [r, g, b] = row[tx];
-                y_plane[(ty + half) * tw + tx] =
-                    (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16) as u8;
+                y_row[tx] = luma(r, g, b);
             }
         }
         for cx in 0..tw / 2 {
-            let mut rgb = [0i32; 3];
+            let mut sum = [0i32; 3];
             for row in &rows {
                 for p in &row[cx * 2..cx * 2 + 2] {
                     for c in 0..3 {
-                        rgb[c] += p[c];
+                        sum[c] += p[c];
                     }
                 }
             }
-            let [r, g, b] = rgb.map(|v| v / 4);
-            let i = (ty / 2) * (tw / 2) + cx;
-            u_plane[i] = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
-            v_plane[i] = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+            (uv_u[cx], uv_v[cx]) = chroma(sum);
         }
     }
-    Ok(out)
 }
 
 #[cfg(test)]
@@ -234,6 +364,128 @@ mod tests {
         assert_eq!(f.resolution(), Resolution::new(4, 2));
         let f = convert(&data, (5, 3), 20, PixelLayout::Bgrx, (10, 6));
         assert!(f.y().iter().all(|&p| p == 41));
+    }
+
+    /// The conversion as it was before the same-size path and the threads:
+    /// the new one must give exactly these bytes.
+    fn reference(image: &RawImage<'_>, target: Resolution) -> YuvFrame {
+        let (sw, sh) = (image.size.width as usize, image.size.height as usize);
+        let mut out = YuvFrame::black(target).unwrap();
+        let (tw, th) = (target.width as usize, target.height as usize);
+        let xs: Vec<(usize, usize)> = (0..tw).map(|x| footprint(x, sw, tw)).collect();
+        let (ro, go, bo) = image.layout.rgb();
+        let mut rows = [vec![[0i32; 3]; tw], vec![[0i32; 3]; tw]];
+        let (y_plane, u_plane, v_plane) = out.planes_mut();
+        for ty in (0..th).step_by(2) {
+            for (half, row) in rows.iter_mut().enumerate() {
+                let (y0, y1) = footprint(ty + half, sh, th);
+                for (tx, &(x0, x1)) in xs.iter().enumerate() {
+                    let mut sum = [0u32; 3];
+                    for sy in y0..y1 {
+                        let line = &image.data[sy * image.stride..];
+                        for px in line[x0 * 4..x1 * 4].as_chunks::<4>().0 {
+                            sum[0] += u32::from(px[ro]);
+                            sum[1] += u32::from(px[go]);
+                            sum[2] += u32::from(px[bo]);
+                        }
+                    }
+                    let n = ((y1 - y0) * (x1 - x0)) as u32;
+                    row[tx] = [
+                        (sum[0] / n) as i32,
+                        (sum[1] / n) as i32,
+                        (sum[2] / n) as i32,
+                    ];
+                    let [r, g, b] = row[tx];
+                    y_plane[(ty + half) * tw + tx] =
+                        (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16) as u8;
+                }
+            }
+            for cx in 0..tw / 2 {
+                let mut rgb = [0i32; 3];
+                for row in &rows {
+                    for p in &row[cx * 2..cx * 2 + 2] {
+                        for c in 0..3 {
+                            rgb[c] += p[c];
+                        }
+                    }
+                }
+                let [r, g, b] = rgb.map(|v| v / 4);
+                let i = (ty / 2) * (tw / 2) + cx;
+                u_plane[i] = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+                v_plane[i] = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+            }
+        }
+        out
+    }
+
+    /// Pseudo-random bytes, the same on every run.
+    fn noise(len: usize, seed: u64) -> Vec<u8> {
+        let mut x = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (0..len)
+            .map(|_| {
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (x >> 56) as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_path_gives_the_bytes_of_the_plain_conversion() {
+        let cases = [
+            ((64, 36), (64, 36)), // same size
+            ((64, 36), (32, 18)), // down
+            ((60, 34), (40, 22)), // down, uneven footprints
+            ((5, 3), (10, 6)),    // up, odd source
+            ((33, 17), (32, 16)), // nearly the same size
+            ((64, 36), (64, 2)),  // one row pair
+            ((2, 2), (2, 2)),     // one block
+        ];
+        for (n, &((sw, sh), (tw, th))) in cases.iter().enumerate() {
+            for layout in [PixelLayout::Bgrx, PixelLayout::Rgba] {
+                // A stride with padding, like PipeWire's.
+                let stride = sw as usize * 4 + 12;
+                let data = noise(stride * sh as usize, n as u64);
+                let img = RawImage {
+                    data: &data,
+                    stride,
+                    size: Resolution::new(sw, sh),
+                    layout,
+                };
+                let target = Resolution::new(tw, th);
+                let want = reference(&img, target);
+                for threads in 1..=5 {
+                    let got = convert_on(&img, target, threads).unwrap();
+                    assert_eq!(
+                        got.as_bytes(),
+                        want.as_bytes(),
+                        "{sw}x{sh} -> {tw}x{th}, {layout:?}, {threads} threads"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_1080p_frame_matches_on_every_thread_count() {
+        let (w, h) = (1920u32, 1080u32);
+        let stride = w as usize * 4;
+        let data = noise(stride * h as usize, 7);
+        let img = RawImage {
+            data: &data,
+            stride,
+            size: Resolution::new(w, h),
+            layout: PixelLayout::Bgrx,
+        };
+        for target in [Resolution::new(1920, 1080), Resolution::new(1280, 720)] {
+            let want = reference(&img, target);
+            assert_eq!(to_i420(&img, target).unwrap().as_bytes(), want.as_bytes());
+            assert_eq!(
+                convert_on(&img, target, 3).unwrap().as_bytes(),
+                want.as_bytes()
+            );
+        }
     }
 
     #[test]
