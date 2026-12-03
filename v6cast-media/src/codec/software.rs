@@ -181,8 +181,47 @@ impl VideoEncoder for SoftwareEncoder {
     }
 }
 
+/// openh264 decoder.
+///
+/// Main-profile streams are relabelled as Baseline before openh264 sees them
+/// (see [`as_baseline`]): for any profile other than Baseline openh264 2.7
+/// holds every picture in a reordering queue, whatever the SPS says about
+/// reordering. The openh264 crate flushes that queue after each call, and with
+/// some encoders' streams (AMD's Media Foundation encoder, POC type 0)
+/// openh264 then never frees the flushed pictures: after 6 pictures every
+/// call fails with "out of memory" (state 0x4000) until the next IDR. Without
+/// the flush each picture comes out one call late instead. v6cast streams
+/// never carry B-slices, so pictures are already in display order and the
+/// queue only adds harm.
 pub struct SoftwareDecoder {
     decoder: Decoder,
+}
+
+/// `access_unit` with the profile_idc of every Main-profile SPS (77) set to
+/// Baseline (66). The SPS syntax is the same for both, and openh264 decodes
+/// CABAC and the other Main tools whatever the profile_idc says, so only its
+/// output path changes. Other profiles (High has extra SPS fields) are left
+/// alone. Borrows when there is nothing to change, which is every access
+/// unit without an SPS.
+pub(crate) fn as_baseline(access_unit: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    const MAIN: u8 = 77;
+    const BASELINE: u8 = 66;
+    // profile_idc is the byte right after the SPS NAL header; it can never be
+    // an emulation prevention byte, as the header byte before it is not zero.
+    let positions: Vec<usize> = access_unit
+        .windows(5)
+        .enumerate()
+        .filter(|(_, w)| w[..3] == [0, 0, 1] && w[3] & 0x1f == 7 && w[4] == MAIN)
+        .map(|(i, _)| i + 4)
+        .collect();
+    if positions.is_empty() {
+        return std::borrow::Cow::Borrowed(access_unit);
+    }
+    let mut patched = access_unit.to_vec();
+    for i in positions {
+        patched[i] = BASELINE;
+    }
+    std::borrow::Cow::Owned(patched)
 }
 
 impl SoftwareDecoder {
@@ -199,7 +238,8 @@ impl VideoDecoder for SoftwareDecoder {
     }
 
     fn decode(&mut self, access_unit: &[u8]) -> Result<Option<YuvFrame>, CodecError> {
-        let Some(picture) = self.decoder.decode(access_unit).map_err(err)? else {
+        let access_unit = as_baseline(access_unit);
+        let Some(picture) = self.decoder.decode(&access_unit).map_err(err)? else {
             return Ok(None);
         };
         let (w, h) = picture.dimensions();
@@ -354,6 +394,100 @@ mod tests {
         assert_eq!(enc.config().bitrate_bps, 500_000);
         assert!(enc.encode(&pattern(r, 2), 2).unwrap().unwrap().keyframe);
         assert!(enc.set_bitrate(0).is_err());
+    }
+
+    /// `data` with every Baseline SPS relabelled as Main (the reverse of
+    /// [`as_baseline`]), so openh264's own output stands in for a Main-profile
+    /// stream without B-slices.
+    fn as_main(data: &[u8]) -> Vec<u8> {
+        let mut v = data.to_vec();
+        for i in 0..v.len().saturating_sub(4) {
+            if v[i..i + 3] == [0, 0, 1] && v[i + 3] & 0x1f == 7 && v[i + 4] == 66 {
+                v[i + 4] = 77;
+            }
+        }
+        v
+    }
+
+    /// The relabelling must not change what openh264 decodes. openh264's own
+    /// streams relabelled as Main do not trigger the reordering failure (that
+    /// takes streams such as AMD's; see `recorded_main_profile_streams`).
+    #[test]
+    fn main_profile_streams_decode_frame_by_frame() {
+        let r = Resolution::new(640, 368);
+        let config = EncoderConfig::new(r, VideoProfile::new(Preset::P720, FrameRate::Fps30));
+        let mut enc = SoftwareEncoder::new(&config).unwrap();
+        let mut dec = SoftwareDecoder::new().unwrap();
+        for t in 0..20 {
+            let input = pattern(r, t);
+            let out = enc.encode(&input, u64::from(t)).unwrap().unwrap();
+            let main = as_main(&out.data);
+            if t == 0 {
+                assert_ne!(main, out.data, "the first access unit carries an SPS");
+            }
+            let picture = dec
+                .decode(&main)
+                .unwrap_or_else(|e| panic!("frame {t}: {e}"))
+                .unwrap_or_else(|| panic!("frame {t}: no picture from its own access unit"));
+            let diff = mean_abs_diff(picture.y(), input.y());
+            assert!(diff < 6.0, "frame {t}: luma error {diff}, a late picture?");
+        }
+    }
+
+    /// Recorded streams (Annex B with an access unit delimiter per frame, as
+    /// codec_check saves them) from `V6CAST_H264_SAMPLES`, a list of paths in
+    /// the platform's PATH format. Every access unit must give its own
+    /// picture. The AMD Media Foundation encoder's Main streams failed this
+    /// after 6 frames before [`as_baseline`]. Not in the repository: the
+    /// recordings are large.
+    #[test]
+    #[ignore = "needs recorded streams in V6CAST_H264_SAMPLES"]
+    fn recorded_main_profile_streams() {
+        let paths = std::env::var_os("V6CAST_H264_SAMPLES").expect("V6CAST_H264_SAMPLES");
+        for path in std::env::split_paths(&paths) {
+            let data = std::fs::read(&path).unwrap();
+            let mut starts: Vec<usize> = (0..data.len().saturating_sub(3))
+                .filter(|&i| data[i..i + 3] == [0, 0, 1] && data[i + 3] & 0x1f == 9)
+                .collect();
+            assert!(
+                !starts.is_empty(),
+                "{}: no access unit delimiters",
+                path.display()
+            );
+            starts.push(data.len());
+            let mut dec = SoftwareDecoder::new().unwrap();
+            for (n, w) in starts.windows(2).enumerate() {
+                match dec.decode(&data[w[0]..w[1]]) {
+                    Ok(Some(_)) => {}
+                    other => panic!(
+                        "{} access unit {n}: {:?}",
+                        path.display(),
+                        other.map(|p| p.map(|p| p.resolution()))
+                    ),
+                }
+            }
+            println!("{}: {} pictures", path.display(), starts.len() - 1);
+        }
+    }
+
+    #[test]
+    fn only_main_profile_sps_are_relabelled() {
+        // AUD, SPS (Main), PPS, slice; then a High-profile SPS.
+        let au = [
+            0, 0, 0, 1, 0x09, 0xf0, 0, 0, 1, 0x67, 77, 0x40, 0x28, 0, 0, 1, 0x68, 0xee, 0, 0, 1,
+            0x65, 77, 77,
+        ];
+        let out = as_baseline(&au);
+        let mut want = au.to_vec();
+        want[10] = 66;
+        assert_eq!(&*out, &want[..]);
+        let high = [0, 0, 1, 0x67, 100, 0, 0x28];
+        assert!(matches!(as_baseline(&high), std::borrow::Cow::Borrowed(_)));
+        let slice_only = [0, 0, 1, 0x41, 77, 77];
+        assert!(matches!(
+            as_baseline(&slice_only),
+            std::borrow::Cow::Borrowed(_)
+        ));
     }
 
     #[test]
