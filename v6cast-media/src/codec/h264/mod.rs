@@ -2,6 +2,8 @@
 
 use crate::scale::Resolution;
 
+pub mod syntax;
+
 /// NAL unit type of an IDR slice.
 pub const NAL_IDR: u8 = 5;
 /// NAL unit type of a sequence parameter set.

@@ -53,11 +53,18 @@ impl Enc {
         #[cfg(windows)]
         {
             let parts: Vec<&str> = spec.split(':').collect();
+            let mut not_primary = None;
             let target = match parts.as_slice() {
-                ["mf-hw", luid, clsid] => mf::EncoderTarget::Hardware {
-                    adapter: adapter_by_luid(luid)?,
-                    clsid: guid(clsid)?,
-                },
+                ["mf-hw", luid, clsid] => {
+                    let adapter = adapter_by_luid(luid)?;
+                    if adapter.index != 0 {
+                        not_primary = Some(adapter.label());
+                    }
+                    mf::EncoderTarget::Hardware {
+                        adapter,
+                        clsid: guid(clsid)?,
+                    }
+                }
                 ["mf-sw", clsid] => mf::EncoderTarget::Software {
                     clsid: guid(clsid)?,
                 },
@@ -74,7 +81,14 @@ impl Enc {
                 input_mode,
                 output_wait: std::time::Duration::from_millis(100),
             };
-            let e = mf::MfEncoder::open(config, &options).map_err(|e| e.to_string())?;
+            let e = mf::MfEncoder::open(config, &options).map_err(|e| match &not_primary {
+                // Seen with NVIDIA's encoder on a GPU that drives no display
+                // next to an AMD primary: activation fails with 0x8000FFFF.
+                Some(label) => format!(
+                    "{e} ({label} is not the primary adapter: some vendors' encoders only start on the GPU that drives the main display)"
+                ),
+                None => e.to_string(),
+            })?;
             let lines = describe_setup(e.setup());
             Ok((Enc::Mf(e), lines))
         }
@@ -166,6 +180,9 @@ fn describe_setup(s: &mf::EncoderSetup) -> Vec<String> {
     lines
 }
 
+/// What one decode call gave: see [`Dec::decode`].
+pub type Decoded = (Option<YuvFrame>, Option<bool>, Option<f64>);
+
 pub enum Dec {
     Soft(SoftwareDecoder),
     #[cfg(windows)]
@@ -219,14 +236,15 @@ impl Dec {
         Err(format!("decoder {spec} needs Windows"))
     }
 
-    /// The picture, and whether it came out of a GPU texture (DXVA).
-    pub fn decode(&mut self, au: &[u8]) -> Result<(Option<YuvFrame>, Option<bool>), CodecError> {
+    /// The picture, whether it came out of a GPU texture (DXVA), and the
+    /// milliseconds spent copying it to system memory (Media Foundation).
+    pub fn decode(&mut self, au: &[u8]) -> Result<Decoded, CodecError> {
         match self {
-            Dec::Soft(d) => d.decode(au).map(|p| (p, None)),
+            Dec::Soft(d) => d.decode(au).map(|p| (p, None, None)),
             #[cfg(windows)]
             Dec::Mf(d) => d
                 .decode_with_info(au)
-                .map(|(p, info)| (p, info.dxva_output)),
+                .map(|(p, info)| (p, info.dxva_output, Some(info.copy.as_secs_f64() * 1000.0))),
         }
     }
 

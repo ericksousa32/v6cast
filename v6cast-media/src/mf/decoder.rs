@@ -70,6 +70,9 @@ pub struct DecodeInfo {
     /// Size of the decoder's surfaces (aligned), when known.
     pub surface: Option<(u32, u32)>,
     pub pitch: Option<u32>,
+    /// Time spent during this call copying pictures to system memory (the
+    /// rest of the call is the decoder's own work).
+    pub copy: Duration,
 }
 
 enum Job {
@@ -154,6 +157,7 @@ struct Core {
     dxva: Option<bool>,
     pitch: Option<u32>,
     stride: Option<u32>,
+    copy: Duration,
 }
 
 impl Core {
@@ -244,6 +248,7 @@ impl Core {
             dxva: None,
             pitch: None,
             stride: None,
+            copy: Duration::ZERO,
         };
         // Some decoders only offer an output type once they have seen the
         // SPS; then the first ProcessOutput asks for it (handled in drain).
@@ -308,6 +313,7 @@ impl Core {
             self.sps_size = Some(size);
         }
         let before = self.pictures.len();
+        self.copy = Duration::ZERO;
         // SAFETY: the buffer is locked while the access unit is copied in.
         let sample = unsafe {
             let buffer = MFCreateMemoryBuffer(au.len().max(1) as u32)
@@ -348,6 +354,7 @@ impl Core {
                 stream_changes: self.stream_changes,
                 surface: self.surface,
                 pitch: self.pitch,
+                copy: self.copy,
             },
         ))
     }
@@ -399,7 +406,9 @@ impl Core {
                 Ok(()) => {
                     let sample =
                         sample.ok_or_else(|| backend_error("ProcessOutput returned no sample"))?;
+                    let t = Instant::now();
                     let picture = self.read_picture(&sample)?;
+                    self.copy += t.elapsed();
                     self.pictures.push_back(picture);
                 }
             }

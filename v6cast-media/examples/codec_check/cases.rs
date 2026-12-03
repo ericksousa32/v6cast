@@ -71,6 +71,8 @@ pub struct EncodeCase {
     pub seconds: f64,
     pub keyframe_ms: u64,
     pub save: Option<PathBuf>,
+    /// Where to write the raw stream (Annex B) if openh264 cannot decode it.
+    pub dump: Option<PathBuf>,
     pub subject: String,
     /// A reference backend, not a candidate: slowness is informational.
     pub reference: bool,
@@ -178,48 +180,101 @@ fn run_segment(enc: &mut Enc, pattern: &Pattern, fps: u32, frames: u32, plan: &P
     seg
 }
 
-/// What openh264 made of the encoded frames.
+/// What a decoder made of the encoded frames.
+#[derive(Default)]
 struct RefDecode {
     pictures: u32,
     errors: u32,
     wrong_size: u32,
     psnr_y: Vec<f64>,
     psnr_uv: Vec<f64>,
+    /// Position in `outs` and PSNR Y of each picture compared.
+    per_frame: Vec<(usize, f64)>,
+    /// Per frame: "picture", "no picture" or the error.
+    outcomes: Vec<String>,
 }
 
-fn decode_with_openh264(outs: &[Out], fps: u32) -> RefDecode {
-    let mut r = RefDecode {
-        pictures: 0,
-        errors: 0,
-        wrong_size: 0,
-        psnr_y: Vec::new(),
-        psnr_uv: Vec::new(),
-    };
-    let Ok(mut dec) = SoftwareDecoder::new() else {
-        r.errors = outs.len() as u32;
-        return r;
-    };
+impl RefDecode {
+    fn complete(&self, frames: usize) -> bool {
+        self.errors == 0 && self.wrong_size == 0 && self.pictures as usize == frames
+    }
+}
+
+/// Decodes `outs` with `decode`, matching pictures to frames in order.
+fn decode_outs(
+    outs: &[Out],
+    fps: u32,
+    mut decode: impl FnMut(&[u8]) -> Result<Option<YuvFrame>, String>,
+) -> RefDecode {
+    let mut r = RefDecode::default();
     let mut patterns: HashMap<Resolution, Pattern> = HashMap::new();
-    for out in outs {
-        match dec.decode(&out.data) {
+    let mut waiting: VecDeque<usize> = VecDeque::new();
+    for (n, out) in outs.iter().enumerate() {
+        waiting.push_back(n);
+        match decode(&out.data) {
             Ok(Some(picture)) => {
                 r.pictures += 1;
+                r.outcomes.push("picture".into());
+                let m = waiting.pop_front().unwrap_or(n);
+                let src = &outs[m];
                 let pattern = patterns
-                    .entry(out.resolution)
-                    .or_insert_with(|| Pattern::new(out.resolution, fps));
-                match psnr_frames(&picture, &pattern.frame(out.index)) {
+                    .entry(src.resolution)
+                    .or_insert_with(|| Pattern::new(src.resolution, fps));
+                match psnr_frames(&picture, &pattern.frame(src.index)) {
                     Some((y, uv)) => {
                         r.psnr_y.push(y);
                         r.psnr_uv.push(uv);
+                        r.per_frame.push((m, y));
                     }
                     None => r.wrong_size += 1,
                 }
             }
-            Ok(None) => {}
-            Err(_) => r.errors += 1,
+            Ok(None) => r.outcomes.push("no picture".into()),
+            Err(e) => {
+                waiting.pop_back();
+                r.errors += 1;
+                r.outcomes.push(format!("error: {e}"));
+            }
         }
     }
     r
+}
+
+fn decode_with_openh264(outs: &[Out], fps: u32) -> RefDecode {
+    match SoftwareDecoder::new() {
+        Ok(mut dec) => decode_outs(outs, fps, |au| {
+            dec.decode(au)
+                .map_err(|e| crate::diagnose::openh264_state(&e.to_string()))
+        }),
+        Err(e) => RefDecode {
+            errors: outs.len() as u32,
+            outcomes: vec![format!("error: {e}"); outs.len()],
+            ..Default::default()
+        },
+    }
+}
+
+/// The frames with the lowest PSNR Y, for the log.
+fn worst_frames(outs: &[Out], rd: &RefDecode) -> String {
+    let mut v = rd.per_frame.clone();
+    v.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let avg_size =
+        outs.iter().map(|o| o.data.len()).sum::<usize>() as f64 / outs.len().max(1) as f64;
+    v.iter()
+        .take(3)
+        .map(|&(m, y)| {
+            let o = &outs[m];
+            format!(
+                "frame {} {:.1} dB ({}{} B, {:.1}x the average size)",
+                o.index,
+                y,
+                if o.keyframe { "IDR, " } else { "" },
+                o.data.len(),
+                o.data.len() as f64 / avg_size.max(1.0)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// Profile, entropy coding, B-slices and SPS size of an encoded stream.
@@ -513,44 +568,152 @@ pub fn run_encode(c: &EncodeCase) {
         puv.avg,
         puv.min
     );
-    let decoded_all = rd.errors == 0 && rd.wrong_size == 0 && rd.pictures as usize == outs.len();
-    let (status, note) = if !decoded_all {
+    if !rd.per_frame.is_empty() {
+        println!("  lowest PSNR Y: {}", worst_frames(outs, &rd));
+    }
+    let openh264_ok = rd.complete(outs.len());
+    let quality_note = |py: &Summary, puv: &Summary| {
+        if py.avg >= 30.0 && puv.avg >= 30.0 {
+            (
+                "OK",
+                format!(
+                    "PSNR Y {:.1} dB (min {:.1}), UV {:.1} dB",
+                    py.avg, py.min, puv.avg
+                ),
+            )
+        } else if py.avg >= 25.0 {
+            (
+                "WARN",
+                format!(
+                    "low PSNR: Y {:.1} dB (min {:.1}), UV {:.1} dB",
+                    py.avg, py.min, puv.avg
+                ),
+            )
+        } else {
+            (
+                "FAIL",
+                format!(
+                    "PSNR Y {:.1} dB, UV {:.1} dB: picture is wrong (input layout?)",
+                    py.avg, puv.avg
+                ),
+            )
+        }
+    };
+    let (status, note) = if !openh264_ok {
+        let first_error = rd
+            .outcomes
+            .iter()
+            .position(|o| o.starts_with("error"))
+            .map_or(String::new(), |n| {
+                format!(
+                    "; first error at frame {}: {}",
+                    outs[n].index,
+                    rd.outcomes[n].trim_start_matches("error: ")
+                )
+            });
         (
             "FAIL",
             format!(
-                "{} of {} decoded, {} errors, {} wrong size",
+                "{} of {} decoded, {} errors, {} wrong size{first_error}",
                 rd.pictures,
                 outs.len(),
                 rd.errors,
                 rd.wrong_size
             ),
         )
-    } else if py.avg >= 30.0 && puv.avg >= 30.0 {
-        (
-            "OK",
-            format!(
-                "PSNR Y {:.1} dB (min {:.1}), UV {:.1} dB",
-                py.avg, py.min, puv.avg
-            ),
-        )
-    } else if py.avg >= 25.0 {
-        (
-            "WARN",
-            format!(
-                "low PSNR: Y {:.1} dB (min {:.1}), UV {:.1} dB",
-                py.avg, py.min, puv.avg
-            ),
-        )
     } else {
-        (
-            "FAIL",
-            format!(
-                "PSNR Y {:.1} dB, UV {:.1} dB: picture is wrong (input layout?)",
-                py.avg, puv.avg
-            ),
-        )
+        quality_note(&py, &puv)
     };
     chk(&format!("{item}: decodes (openh264)"), status, &note);
+
+    // When openh264 refuses the stream: what is in it, whether Microsoft's
+    // decoder takes it, and the stream itself for a closer look.
+    let mut other_ok: Option<(Summary, Summary)> = None;
+    if !openh264_ok {
+        let frames: Vec<crate::diagnose::Frame<'_>> = outs
+            .iter()
+            .zip(&rd.outcomes)
+            .map(|(o, outcome)| crate::diagnose::Frame {
+                index: o.index,
+                keyframe: o.keyframe,
+                data: &o.data,
+                outcome: format!("openh264 {outcome}"),
+            })
+            .collect();
+        for line in crate::diagnose::report(&frames) {
+            println!("{line}");
+        }
+        for (spec, name) in other_decoders(&c.target) {
+            let result = match Dec::open(&spec) {
+                Ok((mut d, _)) => {
+                    let r = decode_outs(outs, fps, |au| {
+                        d.decode(au).map(|(p, _, _)| p).map_err(|e| e.to_string())
+                    });
+                    Ok(r)
+                }
+                Err(e) => Err(e),
+            };
+            match result {
+                Ok(r) => {
+                    let (y, uv) = (Summary::of(&r.psnr_y), Summary::of(&r.psnr_uv));
+                    println!(
+                        "  {name} decode: {} pictures from {} frames, {} errors, {} wrong size; PSNR Y avg {:.2} dB min {:.2} dB",
+                        r.pictures,
+                        outs.len(),
+                        r.errors,
+                        r.wrong_size,
+                        y.avg,
+                        y.min
+                    );
+                    if let Some(n) = r.outcomes.iter().position(|o| o.starts_with("error")) {
+                        println!(
+                            "  {name}: first error at frame {}: {}",
+                            outs[n].index, r.outcomes[n]
+                        );
+                    }
+                    let complete = r.complete(outs.len());
+                    let (status, note) = if complete {
+                        quality_note(&y, &uv)
+                    } else {
+                        (
+                            "FAIL",
+                            format!(
+                                "{} of {} decoded, {} errors",
+                                r.pictures,
+                                outs.len(),
+                                r.errors
+                            ),
+                        )
+                    };
+                    chk(&format!("{item}: decodes ({name})"), status, &note);
+                    if complete && other_ok.is_none() {
+                        other_ok = Some((y, uv));
+                    }
+                }
+                Err(e) => chk(&format!("{item}: decodes ({name})"), "FAIL", &e),
+            }
+        }
+        if let Some(path) = &c.dump {
+            let mut raw = Vec::new();
+            for o in outs {
+                raw.extend_from_slice(&o.data);
+            }
+            match std::fs::write(path, &raw) {
+                Ok(()) => println!(
+                    "  stream saved as {} ({} bytes): please send it along with the log",
+                    path.display(),
+                    raw.len()
+                ),
+                Err(e) => println!("  could not save the stream: {e}"),
+            }
+        }
+    }
+    // Usable when some decoder takes the whole stream with a sane picture.
+    let decodable = match &other_ok {
+        _ if openh264_ok => Some(py.avg),
+        Some((y, _)) => Some(y.avg),
+        None => None,
+    };
 
     // Bitstream facts.
     let facts = stream_facts(outs);
@@ -786,7 +949,7 @@ pub fn run_encode(c: &EncodeCase) {
     }
 
     if c.kind == Kind::Probe {
-        let ok = seg.errors.is_empty() && decoded_all && py.avg >= 25.0;
+        let ok = seg.errors.is_empty() && decodable.is_some_and(|y| y >= 25.0);
         println!(
             "@probe\t{}\t{}\t{}\t{:.3}\t{:.3}",
             c.target,
@@ -811,6 +974,28 @@ pub fn run_encode(c: &EncodeCase) {
             Err(e) => println!("  could not save the stream: {e}"),
         }
     }
+}
+
+/// Decoders to try when openh264 refuses an encoder's stream: Microsoft's
+/// software decoder and, for a hardware encoder, DXVA on the same GPU.
+fn other_decoders(target: &str) -> Vec<(String, String)> {
+    if !cfg!(windows) {
+        return Vec::new();
+    }
+    let mut v = vec![(
+        "mf-sw".to_string(),
+        "Microsoft decoder, software".to_string(),
+    )];
+    if let Some(luid) = target
+        .strip_prefix("mf-hw:")
+        .and_then(|rest| rest.split(':').next())
+    {
+        v.push((
+            format!("mf-dxva:{luid}"),
+            "Microsoft decoder, DXVA on the same GPU".to_string(),
+        ));
+    }
+    v
 }
 
 /// openh264 streams for the decoders: 1080p60, and 1080p60 then 720p60.
@@ -908,7 +1093,7 @@ pub fn run_decode(spec: &str, subject: &str, stream_path: &std::path::Path, stre
     let mut patterns: HashMap<Resolution, Pattern> = HashMap::new();
     let mut got: VecDeque<(usize, YuvFrame)> = VecDeque::new();
     let mut refs: VecDeque<(usize, YuvFrame)> = VecDeque::new();
-    let (mut key_ms, mut other_ms) = (Vec::new(), Vec::new());
+    let (mut key_ms, mut other_ms, mut copy_ms) = (Vec::new(), Vec::new(), Vec::new());
     let mut errors = Vec::new();
     let (mut pictures, mut dxva_yes, mut dxva_no) = (0u32, 0u32, 0u32);
     let (mut worst_diff, mut compared, mut wrong_size, mut max_lag) = (0u8, 0u32, 0u32, 0usize);
@@ -928,7 +1113,10 @@ pub fn run_decode(spec: &str, subject: &str, stream_path: &std::path::Path, stre
         let result = dec.decode(&rec.data);
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         match result {
-            Ok((picture, dxva)) => {
+            Ok((picture, dxva, copy)) => {
+                if let Some(c) = copy {
+                    copy_ms.push(c);
+                }
                 if keyframe {
                     key_ms.push(ms);
                 } else {
@@ -999,6 +1187,12 @@ pub fn run_decode(spec: &str, subject: &str, stream_path: &std::path::Path, stre
     );
     println!("  decode time, keyframes: {}", k.ms());
     println!("  decode time, other frames: {}", o.ms());
+    if !copy_ms.is_empty() {
+        println!(
+            "  of which copying pictures to system memory: {}",
+            Summary::of(&copy_ms).ms()
+        );
+    }
     if let Some(line) = dec.surface_line() {
         println!("  {line}");
     }
@@ -1133,9 +1327,31 @@ pub fn run_inventory() {
             (mf::TransformKind::Decoder, "decoders"),
         ] {
             println!("== Media Foundation H.264 {title}");
+            let mut checked: Vec<&mf::Adapter> = Vec::new();
             for a in adapters.iter().filter(|a| !a.software) {
+                if let Some(first) = checked.iter().find(|b| same_card(a, b)) {
+                    println!(
+                        "{}: same card as {} (a second DXGI entry for it); not checked again",
+                        a.label(),
+                        first.label()
+                    );
+                    continue;
+                }
+                checked.push(a);
                 match mf::transforms(kind, mf::Scope::Adapter(a)) {
-                    Ok(list) => {
+                    Ok(listed) => {
+                        // Some drivers register the same transform twice.
+                        let mut list: Vec<mf::TransformInfo> = Vec::new();
+                        for t in listed {
+                            if list.iter().any(|u| u.clsid == t.clsid) {
+                                println!(
+                                    "  ({} is listed more than once for this GPU; checked once)",
+                                    t.name
+                                );
+                            } else {
+                                list.push(t);
+                            }
+                        }
                         println!(
                             "{}: {} hardware {title}{}",
                             a.label(),
@@ -1219,6 +1435,26 @@ pub fn run_inventory() {
     #[cfg(not(windows))]
     println!("== Media Foundation: Windows only; only openh264 is checked on this system");
     println!("@decoder\topenh264\topenh264 (software)");
+}
+
+/// Two DXGI entries for one physical card: same PCI ids, revision and
+/// memory. (Two identical cards would look the same; then only the first is
+/// checked, which the log says.)
+#[cfg(windows)]
+pub fn same_card(a: &v6cast_media::mf::Adapter, b: &v6cast_media::mf::Adapter) -> bool {
+    (
+        a.vendor_id,
+        a.device_id,
+        a.subsys_id,
+        a.revision,
+        a.dedicated_video_memory,
+    ) == (
+        b.vendor_id,
+        b.device_id,
+        b.subsys_id,
+        b.revision,
+        b.dedicated_video_memory,
+    )
 }
 
 #[cfg(windows)]

@@ -60,6 +60,16 @@ The log holds no user or computer name.
 - Decoders (DXVA on each GPU, Microsoft's software decoder, openh264) on the streams made above,
   including across GPUs (AMD-encoded on NVIDIA and the reverse) and a resolution change: errors,
   pictures identical to openh264's, delay, decode time, and whether the GPU really decoded.
+- When openh264 cannot decode an encoder's stream: the stream's SPS (with VUI), PPS, reference
+  handling (frame_num steps, long-term references, memory management operations, list
+  modifications), slices per frame and the NAL units of the first and the failing frames, with
+  openh264's decoder state for each; the same stream through Microsoft's decoder (software and
+  DXVA on the same GPU); and the stream itself, saved next to the log as
+  `codec_check-<date>-<time>-<encoder>-<mode>.h264`, to be sent with it. When no input mode
+  works, one more probe in Baseline (CAVLC) narrows it down.
+- The lowest-quality frames of each encode (frame, PSNR, IDR or not, size), and for the
+  Media Foundation decoders the part of the decode time spent copying pictures to system memory.
+- A second DXGI entry for the same card, or a transform listed twice, is checked only once.
 - A summary of every check (OK, WARN, FAIL, INFO) and a verdict per encoder and decoder.
 
 Run it from a folder you can write to, with no other GPU-heavy program open:
@@ -91,7 +101,17 @@ codec_check.exe --quick   (1080p60 only, about a minute)
 - Build and unit tests on the Windows CI runner.
 - The `view` program on a real Windows machine (NVIDIA GeForce RTX 3060), watching a Fedora
   host over the internet, with software decoding.
-- Not yet: the Media Foundation backend on any GPU (pending `codec_check` logs), live audio.
+- `codec_check` on three machines (December 2026):
+  - DXVA decoding (Microsoft's decoder) on the AMD Radeon RX 9060 XT, the GTX 1060 and the
+    RTX 3060: pictures identical to openh264's, resolution changes followed, no delay, p95 about
+    6 ms (AMD) and 9 to 12 ms (NVIDIA) at 1080p60 including the copy to system memory.
+  - NVIDIA's encoder MFT (RTX 3060; GTX 1060 as the primary GPU in a virtual machine): every
+    check OK at 720p to 1440p, 30 and 60 fps, Main and Baseline, p95 2 to 7 ms per frame.
+  - NVIDIA's encoder MFT on a GTX 1060 that drives no display, next to an AMD primary GPU: it
+    does not start (`ActivateObject` fails with `0x8000FFFF`).
+  - AMD's encoder MFT (RX 9060 XT): it encodes in real time, but openh264 decodes only 6 of 30
+    frames of its stream. Being diagnosed with the `codec_check` additions above.
+- Not yet: live audio.
 
 ## 8. How to continue
 

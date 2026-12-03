@@ -14,6 +14,7 @@
 //! The log holds no user or computer name.
 
 mod cases;
+mod diagnose;
 mod pattern;
 mod stats;
 mod streamfile;
@@ -41,7 +42,9 @@ usage: codec_check [--quick] [--no-small] [--keep-streams]
   --keep-streams  keep the encoded test streams (in the temp directory)
 
 The log file codec_check-<date>-<time>.log is written in the current
-directory. It contains no user or computer name.";
+directory. It contains no user or computer name. When openh264 cannot
+decode an encoder's stream, that stream is saved next to the log as
+codec_check-<date>-<time>-<encoder>-<mode>.h264: send it with the log.";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -114,6 +117,7 @@ fn run_case(args: &[String]) {
                 seconds: get("seconds").parse().unwrap_or(3.0),
                 keyframe_ms: get("kf").parse().unwrap_or(1000),
                 save: kv.get("save").map(PathBuf::from),
+                dump: kv.get("dump").map(PathBuf::from),
                 subject: get("subject"),
                 reference: get("reference") == "1",
             };
@@ -345,9 +349,15 @@ fn system_section(log: &mut Log) {
         log.line("== GPUs (DXGI adapters)");
         match mf::adapters() {
             Ok(list) => {
-                for a in list {
+                for (n, a) in list.iter().enumerate() {
+                    let twin = list[..n]
+                        .iter()
+                        .find(|b| !a.software && cases::same_card(a, b))
+                        .map_or(String::new(), |b| {
+                            format!(" (same card as {}, another DXGI entry)", b.label())
+                        });
                     log.line(&format!(
-                        "{}: {} {}, PCI {:04X}:{:04X} subsys {:08X} rev {:02X}, driver {}, VRAM {}, shared {}, LUID {:x}{}",
+                        "{}: {} {}, PCI {:04X}:{:04X} subsys {:08X} rev {:02X}, driver {}, VRAM {}, shared {}, LUID {:x}{}{}",
                         a.label(),
                         a.vendor(),
                         if a.software { "(software adapter)" } else { "" },
@@ -359,7 +369,8 @@ fn system_section(log: &mut Log) {
                         gib(a.dedicated_video_memory),
                         gib(a.shared_system_memory),
                         a.luid,
-                        if a.index == 0 { ", primary adapter" } else { "" }
+                        if a.index == 0 { ", primary adapter" } else { "" },
+                        twin
                     ));
                     if a.outputs.is_empty() {
                         log.line("  drives no monitor");
@@ -410,6 +421,7 @@ fn encode_args(
     seconds: f64,
     kf_ms: u64,
     save: Option<&Path>,
+    dump: Option<&Path>,
     subject: &str,
     reference: bool,
 ) -> Vec<String> {
@@ -430,7 +442,23 @@ fn encode_args(
     if let Some(p) = save {
         a.push(format!("save={}", p.display()));
     }
+    if let Some(p) = dump {
+        a.push(format!("dump={}", p.display()));
+    }
     a
+}
+
+/// A file-name-safe short form of an encoder label, for dumped streams.
+fn slug(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        } else if !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    out.trim_matches('-').chars().take(60).collect()
 }
 
 fn item_of(r: (u32, u32), fps: u32, profile: &str) -> String {
@@ -503,6 +531,10 @@ fn orchestrate(o: &Options) {
                 1.0,
                 1000,
                 None,
+                Some(Path::new(&format!(
+                    "codec_check-{stamp}-{}-{mode}.h264",
+                    slug(label)
+                ))),
                 &format!("{subject} [{mode} probe]"),
                 false,
             );
@@ -531,8 +563,33 @@ fn orchestrate(o: &Options) {
             }
             None => {
                 log.line(&format!(
-                    ">> {label}: no input mode worked; skipping its other cases"
+                    ">> {label}: no input mode worked; one more probe with Baseline (CAVLC) to narrow it down, then skipping its other cases"
                 ));
+                let args = encode_args(
+                    spec,
+                    "system-memory",
+                    (1920, 1080),
+                    30,
+                    "baseline",
+                    "probe",
+                    1.0,
+                    1000,
+                    None,
+                    Some(Path::new(&format!(
+                        "codec_check-{stamp}-{}-baseline.h264",
+                        slug(label)
+                    ))),
+                    &format!("{subject} [Baseline diagnosis]"),
+                    false,
+                );
+                run_child(
+                    &mut log,
+                    &mut rec,
+                    &args,
+                    Duration::from_secs(45),
+                    &subject,
+                    "Baseline diagnosis",
+                );
                 rec.checks.push(Check {
                     subject,
                     item: "input modes".into(),
@@ -559,6 +616,9 @@ fn orchestrate(o: &Options) {
                     let save =
                         (fps == 60 && profile == "main" && (size.1 == 1080 || size.1 == 1440))
                             .then(|| dir.join(format!("hw{n}-{}p60-main.v6s", size.1)));
+                    let dump = (fps == 60 && profile == "main" && size.1 == 1080).then(|| {
+                        PathBuf::from(format!("codec_check-{stamp}-{}-1080p60.h264", slug(label)))
+                    });
                     let args = encode_args(
                         spec,
                         mode,
@@ -569,6 +629,7 @@ fn orchestrate(o: &Options) {
                         4.0,
                         2000,
                         save.as_deref(),
+                        dump.as_deref(),
                         &subject,
                         false,
                     );
@@ -597,6 +658,7 @@ fn orchestrate(o: &Options) {
                         1.0,
                         1000,
                         Some(&dir.join(format!("hw{n}-switch.v6s"))),
+                        None,
                         &subject,
                         false,
                     ),
@@ -612,6 +674,7 @@ fn orchestrate(o: &Options) {
                         "plain",
                         2.0,
                         250,
+                        None,
                         None,
                         &subject,
                         false,
@@ -629,6 +692,7 @@ fn orchestrate(o: &Options) {
                         2.0,
                         1000,
                         None,
+                        None,
                         &subject,
                         false,
                     ),
@@ -639,7 +703,8 @@ fn orchestrate(o: &Options) {
                 for size in [(320, 192), (176, 144)] {
                     edges.push((
                         encode_args(
-                            spec, mode, size, 30, "main", "plain", 1.0, 1000, None, &subject, false,
+                            spec, mode, size, 30, "main", "plain", 1.0, 1000, None, None, &subject,
+                            false,
                         ),
                         format!("{}x{}", size.0, size.1),
                     ));
@@ -674,6 +739,7 @@ fn orchestrate(o: &Options) {
                 4.0,
                 2000,
                 None,
+                None,
                 &subject,
                 false,
             );
@@ -697,7 +763,8 @@ fn orchestrate(o: &Options) {
         };
         for &(size, fps) in list {
             let args = encode_args(
-                "openh264", "-", size, fps, "baseline", "matrix", 4.0, 2000, None, &subject, true,
+                "openh264", "-", size, fps, "baseline", "matrix", 4.0, 2000, None, None, &subject,
+                true,
             );
             run_child(
                 &mut log,
