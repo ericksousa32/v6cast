@@ -322,6 +322,9 @@ Both read the group token from `--token` or, better (it then stays out of the sh
 from the `V6CAST_TOKEN` environment variable. It must be the same secret on every machine, at
 least 16 bytes long.
 
+[Command reference](docs/commands.md) lists every option and command of these programs (and of
+`codec_check` and the Linux test programs), with examples for Linux and Windows.
+
 ### On the Fedora host
 
 Get the programs without a Rust toolchain: download the `v6cast-linux` artifact of the latest
