@@ -220,14 +220,12 @@ async fn accept_loop(endpoint: Endpoint, ctx: Arc<AuthContext>, tx: mpsc::Sender
             };
             match tokio::time::timeout(ctx.auth_timeout, authenticate(&conn, &ctx)).await {
                 Err(_) => close(&conn, close_code::AUTH_TIMEOUT, b"authentication timeout"),
-                Ok(Err(reject)) => {
-                    tracing::info!(
-                        peer = %conn.remote_address(),
-                        code = reject.code,
-                        "rejected connection"
-                    );
-                    close(&conn, reject.code, reject.reason);
-                }
+                // `authenticate` has closed the connection already.
+                Ok(Err(reject)) => tracing::info!(
+                    peer = %conn.remote_address(),
+                    code = reject.code,
+                    "rejected connection"
+                ),
                 Ok(Ok(session)) => {
                     if tx.send(session).await.is_err() {
                         close(&conn, close_code::NORMAL, b"server stopped");
@@ -253,28 +251,46 @@ const PROTOCOL_VIOLATION: Reject = Reject {
     reason: b"protocol violation",
 };
 
+/// Closes the connection with the reject's code and passes the reject on.
+///
+/// The close must come while the control stream is still open: dropping the
+/// stream first queues its end, which can reach the client before the close
+/// and read as a closed control stream instead of a refused token.
+fn refuse(conn: &Connection, reject: Reject) -> Reject {
+    close(conn, reject.code, reject.reason);
+    reject
+}
+
+/// Reads and checks the Hello. On a reject, the connection is closed before
+/// the control stream is dropped (see [`refuse`]).
 async fn authenticate(
     conn: &Connection,
     ctx: &AuthContext,
 ) -> std::result::Result<Session, Reject> {
-    let (mut send, recv) = conn.accept_bi().await.map_err(|_| PROTOCOL_VIOLATION)?;
+    let (mut send, recv) = conn
+        .accept_bi()
+        .await
+        .map_err(|_| refuse(conn, PROTOCOL_VIOLATION))?;
     // The reader moves into the Session with any bytes read past the Hello.
     let mut recv = ControlReader::new(recv);
     let hello = match recv.next().await {
         Ok(ControlMessage::Hello(hello)) => hello,
-        Ok(_) | Err(NetError::Protocol(_)) => return Err(PROTOCOL_VIOLATION),
+        Ok(_) | Err(NetError::Protocol(_)) => return Err(refuse(conn, PROTOCOL_VIOLATION)),
         // Stream closed early or connection lost: treat as a missing token.
-        Err(_) => return Err(AUTH_FAILED),
+        Err(_) => return Err(refuse(conn, AUTH_FAILED)),
     };
     // Token first, so unauthenticated peers learn nothing about the version.
     if !ctx.token.verify(&hello.token) {
-        return Err(AUTH_FAILED);
+        return Err(refuse(conn, AUTH_FAILED));
     }
     if hello.protocol_version != CONTROL_VERSION {
-        return Err(Reject {
-            code: close_code::VERSION_MISMATCH,
-            reason: b"unsupported protocol version",
-        });
+        return Err(refuse(
+            conn,
+            Reject {
+                code: close_code::VERSION_MISMATCH,
+                reason: b"unsupported protocol version",
+            },
+        ));
     }
     let session_id = ctx.next_session.fetch_add(1, Ordering::Relaxed);
     let ack = ControlMessage::HelloAck(HelloAck {
@@ -284,7 +300,7 @@ async fn authenticate(
     });
     write_message(&mut send, &ack)
         .await
-        .map_err(|_| PROTOCOL_VIOLATION)?;
+        .map_err(|_| refuse(conn, PROTOCOL_VIOLATION))?;
     Ok(Session::new(
         conn.clone(),
         session_id,
