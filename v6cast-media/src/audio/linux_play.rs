@@ -117,7 +117,7 @@ fn run(source: Box<dyn PlayoutSource>, ready: &mpsc::Sender<Ready>) -> Result<()
                 }
                 let out = &mut state.scratch[..samples];
                 state.source.fill(out);
-                for (dst, s) in bytes.chunks_exact_mut(4).zip(out.iter()) {
+                for (dst, s) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(out.iter()) {
                     dst.copy_from_slice(&s.to_le_bytes());
                 }
                 frames

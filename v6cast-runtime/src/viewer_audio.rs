@@ -349,7 +349,7 @@ impl Playout {
 impl PlayoutSource for Playout {
     fn fill(&mut self, out: &mut [f32]) {
         let step = 1.0 + self.ppm * 1e-6;
-        for frame in out.chunks_exact_mut(STEREO) {
+        for frame in out.as_chunks_mut::<STEREO>().0 {
             let k = self.pos as usize;
             while k + 1 >= self.pending_frames() {
                 self.pull();

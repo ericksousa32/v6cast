@@ -208,7 +208,7 @@ impl Drop for RenderStream {
 /// Stereo `src` into frames of `channels`: left and right on the first two,
 /// silence on the others; their mean on a single one.
 fn spread(src: &[f32], dst: &mut [f32], channels: usize) {
-    for (frame, lr) in dst.chunks_exact_mut(channels).zip(src.chunks_exact(2)) {
+    for (frame, lr) in dst.chunks_exact_mut(channels).zip(src.as_chunks::<2>().0) {
         if channels == 1 {
             frame[0] = (lr[0] + lr[1]) * 0.5;
         } else {
