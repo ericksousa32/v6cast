@@ -209,6 +209,11 @@ Examples: `target/manual/host_pipeline`, then `mpv v6cast-host/host.h264`;
 | Or allow only the program | - | `New-NetFirewallRule -DisplayName "v6cast host" -Direction Inbound -Program "C:\path\to\host.exe" -Protocol UDP -Profile Private -Action Allow` |
 | Check | `sudo firewall-cmd --list-ports` | `Get-NetFirewallRule -DisplayName "v6cast*"` |
 | See the machine's IPv6 addresses | `ip -6 addr show scope global` | `Get-NetIPAddress -AddressFamily IPv6` |
+| Find a block rule Windows made for `host.exe` | - | `Get-NetFirewallRule -Direction Inbound \| Where-Object { $_.DisplayName -like "*host*" } \| Format-Table DisplayName, Enabled, Action, Profile` |
+| Check the network profile (`Private` rules do not apply on `Public`) | - | `Get-NetConnectionProfile` |
+| Test the host without the network | `./view '[::1]:47600'` on the host's machine | `.\view.exe '[::1]:47600'` on the host's machine |
 
 v6cast connects over IPv6 only. Across the internet the router must also let the host's UDP
-port in for IPv6; see the README, [Network setup](../README.md#network-setup).
+port in for IPv6: when a viewer on the host's machine connects and one on another network does
+not, the router is the usual cause. See the README, [Network setup](../README.md#network-setup),
+for these cases in detail.
