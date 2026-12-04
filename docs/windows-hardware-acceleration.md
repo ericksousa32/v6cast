@@ -114,9 +114,16 @@ The log holds no user or computer name.
   black. Move the mouse or play a video
   meanwhile; Windows sends a frame only when something changes. Only the monitor's device name
   (`\\.\DISPLAY1`) reaches the log, never a window title.
+- Audio: the system's audio for 4 s, as the host takes it for a monitor (WASAPI loopback of the
+  default output device), through the Opus encoder: whether it opens, seconds of audio received
+  and the peak level, timestamps always moving forward, and Opus frames, bitrate and encode
+  time. Then whether a window's own audio can be taken (process loopback, tried on
+  `codec_check` itself): Windows 11 and Windows 10 from build 20348 can, Windows 10 22H2 cannot.
+  Keep some sound playing meanwhile; a loopback sends nothing while the device is quiet. No
+  device or application name reaches the log.
 - A second DXGI entry for the same card, or a transform listed twice, is checked only once.
-- A summary of every check (OK, WARN, FAIL, INFO) and a verdict per encoder, decoder and
-  capture method.
+- A summary of every check (OK, WARN, FAIL, INFO) and a verdict per encoder, decoder, capture
+  method and audio.
 
 Run it from a folder you can write to, with no other GPU-heavy program open:
 
@@ -167,6 +174,10 @@ codec_check.exe --quick   (1080p60 only, about a minute)
   both methods start, deliver frames at the monitor's size and convert each in 4.4 ms (Desktop
   Duplication, GPU copy 0.5 ms) and 5.9 ms (Windows Graphics Capture, GPU copy 1.6 ms). Desktop
   Duplication delivered 218 frames a second while the mouse moved, hence the rate limit.
+- Audio with `codec_check` on Windows 10 22H2 (a 4-core Xeon virtual machine, sound playing):
+  the system loopback opened and delivered 4.01 s of audio in 4.0 s in 10 ms chunks, timestamps
+  always moving forward; Opus sent 129 kbit/s for the 128 asked, in 369 us per 10 ms frame
+  (under 4 % of one core). Window audio is not available there (build 19045), as expected.
 - The `host` and `view` programs on one machine (RTX 3060): Desktop Duplication, NVIDIA's encoder
   MFT, DXVA decoding. Under the 60 fps limit the capture converted 60 of the 195 frames a second
   Windows delivered, in 4.2 ms each.

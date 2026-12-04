@@ -3008,6 +3008,7 @@ dependencies = [
  "v6cast-protocol",
  "wgpu",
  "windows",
+ "windows-core",
 ]
 
 [[package]]
