@@ -14,7 +14,8 @@
 //!   `pipewire` feature; Windows Desktop Duplication and Windows Graphics
 //!   Capture), delivering scaled I420 frames with monotonic timestamps.
 //! * [`audio`]: conditional audio (system loopback for a monitor, the window's
-//!   application only for a window, silence when that is not possible).
+//!   application only for a window, silence when that is not possible) and
+//!   its Opus coding ([`audio::opus`]).
 
 #![deny(unsafe_code)]
 
