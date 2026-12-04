@@ -1,5 +1,5 @@
 //! The screen capture check: a few seconds of the primary monitor with each
-//! Windows capture method, as the host captures it.
+//! Windows capture method, as the host captures it (limited to 60 fps).
 //!
 //! Only the monitor's device name (`\\.\DISPLAY1`) reaches the log, never a
 //! window title.
@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use v6cast_media::capture::{
     list_sources, CaptureError, CaptureRequest, CaptureSource, OutputSize, ScreenCapture,
 };
-use v6cast_media::Alignment;
+use v6cast_media::{Alignment, FrameRate};
 
 use crate::cases::check;
 
@@ -27,6 +27,8 @@ const BLACK: u8 = 17;
 /// Average conversion time (with the GPU copy) under which 60 fps leaves
 /// half of the frame time to the encoder.
 const CONVERT_OK_MS: f64 = 1000.0 / 60.0 / 2.0;
+/// Frames a second the 60 fps limit may let through (it aims at 64).
+const LIMIT_OK_FPS: f64 = 70.0;
 
 fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
@@ -102,6 +104,8 @@ pub fn run_capture(method: &str, subject: &str, seconds: f64) {
         );
     }
 
+    // The host limits the capture to its frame rate.
+    capture.set_max_rate(Some(FrameRate::Fps60));
     let started = Instant::now();
     let deadline = started + Duration::from_secs_f64(seconds);
     let mut frames = 0u32;
@@ -139,6 +143,24 @@ pub fn run_capture(method: &str, subject: &str, seconds: f64) {
                 f64::from(frames) / elapsed,
                 stats.dropped
             ),
+        );
+        let delivered = stats.delivered as f64 / elapsed;
+        let sent = stats.converted as f64 / elapsed;
+        let note = format!(
+            "{sent:.0}/s converted of {delivered:.0}/s delivered by Windows (limit 60 fps)"
+        );
+        if sent <= LIMIT_OK_FPS {
+            chk("rate limit", "OK", &note);
+        } else {
+            chk(
+                "rate limit",
+                "WARN",
+                &format!("{note}: more than the limit lets through"),
+            );
+        }
+        println!(
+            "  capture thread busy {:.0}% of one CPU core (copy and conversion)",
+            stats.convert_total.as_secs_f64() / elapsed * 100.0
         );
     }
     if let (Some(got), Some(want)) = (first_size, monitor.size) {

@@ -7,10 +7,12 @@
 //! has no such setting, so there the border always shows.
 //!
 //! The frame pool is free-threaded: Windows signals new frames from its own
-//! threads, and the capture thread takes the newest one, copies it to a
-//! staging texture and converts it. A window that changes size gets the
-//! pool recreated at the new size; a minimized window sends nothing until it
-//! is restored, and the host repeats its last frame meanwhile.
+//! threads, and the capture thread takes the newest one and copies it to a
+//! staging texture; it holds that frame until a frame is due under the rate
+//! limit, then reads and converts it (frames that arrive meanwhile replace
+//! it). A window that changes size gets the pool recreated at the new size;
+//! a minimized window sends nothing until it is restored, and the host
+//! repeats its last frame meanwhile.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -21,8 +23,8 @@ use windows::core::{IInspectable, Interface, HSTRING};
 use windows::Foundation::Metadata::ApiInformation;
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{
-    Direct3D11CaptureFramePool, GraphicsCaptureAccess, GraphicsCaptureAccessKind,
-    GraphicsCaptureItem, GraphicsCaptureSession,
+    Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureAccess,
+    GraphicsCaptureAccessKind, GraphicsCaptureItem, GraphicsCaptureSession,
 };
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
@@ -41,7 +43,7 @@ use windows::Win32::System::WinRT::Direct3D11::{
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 
-use super::{bgra, read_mapped, win_error, Ready, Sink, Staging, POLL};
+use super::{bgra, read_mapped, win_error, Ready, Sink, Staging};
 use crate::capture::{CaptureError, CaptureInfo};
 use crate::scale::Resolution;
 
@@ -201,6 +203,8 @@ pub(super) fn run(
     }
 
     let mut staging = Staging::default();
+    // The newest frame, copied to the staging texture, until it is sent.
+    let mut held: Option<Held> = None;
     let result = loop {
         if stop.load(Ordering::Relaxed) {
             break Ok(());
@@ -210,83 +214,143 @@ pub(super) fn run(
                 "the captured window or monitor is gone".into(),
             ));
         }
-        match arrived.recv_timeout(POLL) {
+        match arrived.recv_timeout(sink.timeout(held.is_some())) {
             Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break Err(CaptureError::Closed),
         }
-        // Only the newest frame is worth converting.
+        // Only the newest frame is worth keeping.
         let mut newest = None;
         while let Ok(frame) = pool.TryGetNextFrame() {
             sink.counters.on_delivered();
-            newest = Some(frame);
-        }
-        let Some(frame) = newest else { continue };
-        let captured_at = Instant::now();
-        let content = frame
-            .ContentSize()
-            .map_err(|e| win_error("frame content size", &e));
-        let copied = content.and_then(|content| {
-            let surface = frame
-                .Surface()
-                .map_err(|e| win_error("frame surface", &e))?;
-            let access: IDirect3DDxgiInterfaceAccess = surface
-                .cast()
-                .map_err(|e| win_error("IDirect3DDxgiInterfaceAccess", &e))?;
-            // SAFETY: the surface of a live frame.
-            let texture: ID3D11Texture2D =
-                unsafe { access.GetInterface() }.map_err(|e| win_error("frame texture", &e))?;
-            let mut desc = D3D11_TEXTURE2D_DESC::default();
-            // SAFETY: plain query.
-            unsafe { texture.GetDesc(&mut desc) };
-            // The texture is the pool's size; the window may be smaller.
-            let size = resolution(SizeInt32 {
-                Width: content.Width.min(desc.Width as i32),
-                Height: content.Height.min(desc.Height as i32),
-            });
-            let Some(size) = size else {
-                return Ok((content, None));
-            };
-            let target = staging.get(&device, size)?;
-            let region = D3D11_BOX {
-                left: 0,
-                top: 0,
-                front: 0,
-                right: size.width,
-                bottom: size.height,
-                back: 1,
-            };
-            // SAFETY: both textures are BGRA on this device and the box lies
-            // within each.
-            unsafe {
-                context.CopySubresourceRegion(&target, 0, 0, 0, 0, &texture, 0, Some(&region))
-            };
-            Ok((content, Some((target, size))))
-        });
-        let (content, copied) = match copied {
-            Ok(v) => v,
-            Err(e) => break Err(e),
-        };
-        if let Some((texture, size)) = copied {
-            let converted = read_mapped(&context, &texture, size, |pixels, pitch| {
-                // Mapping waited for the copy: the pool can have its buffer
-                // back while the image is converted.
-                let _ = frame.Close();
-                sink.counters.on_copied(captured_at.elapsed());
-                sink.emit(&bgra(pixels, pitch, size), captured_at, captured_at);
-            });
-            if let Err(e) = converted {
-                break Err(e);
+            if let Some(older) = newest.replace(frame) {
+                let _ = older.Close();
             }
         }
-        let _ = frame.Close();
-        if content != pool_size && resolution(content).is_some() {
-            pool_size = content;
-            if let Err(e) = pool.Recreate(&wrapped, FORMAT, BUFFERS, pool_size) {
-                break Err(win_error("frame pool at the new size", &e));
+        if let Some(frame) = newest {
+            let captured_at = Instant::now();
+            let content = match copy_frame(&frame, &device, &context, &mut staging) {
+                Ok((content, Some((texture, size)))) => {
+                    let fresh = Held {
+                        frame,
+                        texture,
+                        size,
+                        captured_at,
+                    };
+                    if let Some(older) = held.replace(fresh) {
+                        let _ = older.frame.Close();
+                    }
+                    content
+                }
+                Ok((content, None)) => {
+                    let _ = frame.Close();
+                    content
+                }
+                Err(e) => {
+                    let _ = frame.Close();
+                    break Err(e);
+                }
+            };
+            if content != pool_size && resolution(content).is_some() {
+                // The pool's buffers change: send what is held first.
+                if let Some(h) = held.take() {
+                    if let Err(e) = h.send(&context, sink) {
+                        break Err(e);
+                    }
+                }
+                pool_size = content;
+                if let Err(e) = pool.Recreate(&wrapped, FORMAT, BUFFERS, pool_size) {
+                    break Err(win_error("frame pool at the new size", &e));
+                }
+            }
+        }
+        if held.is_some() && sink.wait().is_zero() {
+            if let Some(h) = held.take() {
+                if let Err(e) = h.send(&context, sink) {
+                    break Err(e);
+                }
             }
         }
     };
+    if let Some(h) = held {
+        let _ = h.frame.Close();
+    }
     let _ = session.Close();
     let _ = pool.Close();
     result
+}
+
+/// A frame copied to the staging texture, held until it is read.
+struct Held {
+    frame: Direct3D11CaptureFrame,
+    texture: ID3D11Texture2D,
+    size: Resolution,
+    captured_at: Instant,
+}
+
+impl Held {
+    /// Reads the staged image, converts it and sends it.
+    fn send(self, context: &ID3D11DeviceContext, sink: &mut Sink) -> Result<(), CaptureError> {
+        let started = Instant::now();
+        let Held {
+            frame,
+            texture,
+            size,
+            captured_at,
+        } = self;
+        let result = read_mapped(context, &texture, size, |pixels, pitch| {
+            // Mapping waited for the copy: the pool can have its buffer back
+            // while the image is converted.
+            let _ = frame.Close();
+            sink.counters.on_copied(started.elapsed());
+            sink.emit(&bgra(pixels, pitch, size), captured_at, started);
+        });
+        let _ = frame.Close();
+        result
+    }
+}
+
+/// Copies the picture of `frame` (its content box: the pool's texture may be
+/// larger than the window) to the staging texture. Returns the content size
+/// and, unless the content is empty, the staging texture and the image size.
+fn copy_frame(
+    frame: &Direct3D11CaptureFrame,
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    staging: &mut Staging,
+) -> Result<(SizeInt32, Option<(ID3D11Texture2D, Resolution)>), CaptureError> {
+    let content = frame
+        .ContentSize()
+        .map_err(|e| win_error("frame content size", &e))?;
+    let surface = frame
+        .Surface()
+        .map_err(|e| win_error("frame surface", &e))?;
+    let access: IDirect3DDxgiInterfaceAccess = surface
+        .cast()
+        .map_err(|e| win_error("IDirect3DDxgiInterfaceAccess", &e))?;
+    // SAFETY: the surface of a live frame.
+    let texture: ID3D11Texture2D =
+        unsafe { access.GetInterface() }.map_err(|e| win_error("frame texture", &e))?;
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    // SAFETY: plain query.
+    unsafe { texture.GetDesc(&mut desc) };
+    let size = resolution(SizeInt32 {
+        Width: content.Width.min(desc.Width as i32),
+        Height: content.Height.min(desc.Height as i32),
+    });
+    let Some(size) = size else {
+        return Ok((content, None));
+    };
+    let target = staging.get(device, size)?;
+    let region = D3D11_BOX {
+        left: 0,
+        top: 0,
+        front: 0,
+        right: size.width,
+        bottom: size.height,
+        back: 1,
+    };
+    // SAFETY: both textures are BGRA on this device and the box lies within
+    // each.
+    unsafe { context.CopySubresourceRegion(&target, 0, 0, 0, 0, &texture, 0, Some(&region)) };
+    Ok((content, Some((target, size))))
 }

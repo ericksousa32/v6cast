@@ -22,6 +22,8 @@ mod convert;
 mod linux;
 #[cfg(any(windows, test))]
 mod pointer;
+#[cfg(any(windows, test))]
+mod throttle;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod win;
@@ -489,6 +491,29 @@ impl ScreenCapture {
         #[cfg(not(any(all(target_os = "linux", feature = "pipewire"), windows)))]
         {
             let _ = output;
+            match self.never {}
+        }
+    }
+
+    /// Sends at most about `rate` frames a second (a little over it, so the
+    /// host's pacer gets a new frame at each tick); `None`: every frame the
+    /// source sends. Windows sends a frame for every screen update and every
+    /// pointer move, far more than the stream uses, and converting them all
+    /// costs CPU for nothing; the host sets its frame rate here. On Linux
+    /// this does nothing: the compositor sends at the rate negotiated with
+    /// PipeWire.
+    pub fn set_max_rate(&self, rate: Option<crate::FrameRate>) {
+        #[cfg(windows)]
+        {
+            self.inner.set_max_rate(rate)
+        }
+        #[cfg(all(target_os = "linux", feature = "pipewire"))]
+        {
+            let _ = rate;
+        }
+        #[cfg(not(any(all(target_os = "linux", feature = "pipewire"), windows)))]
+        {
+            let _ = rate;
             match self.never {}
         }
     }

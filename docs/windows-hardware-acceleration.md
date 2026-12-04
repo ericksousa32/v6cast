@@ -23,7 +23,8 @@ Duplication and Windows Graphics Capture).
   to 176x144. Other GPUs are not tried: NVIDIA's encoder did not start on a GTX 1060 that drives
   no display next to an AMD primary. `codec_check` runs this choice as its "automatic choice"
   case.
-- **Capture: written, not yet run on a real machine.** `ScreenCapture` captures a monitor with
+- **Capture: measured with `codec_check` on Windows 10 (GTX 1060); the host not yet run end to
+  end.** `ScreenCapture` captures a monitor with
   DXGI Desktop Duplication, on a Direct3D 11 device of the GPU that drives it, and draws the
   pointer in itself; Windows draws nothing on the screen. A window, a rotated monitor and a
   monitor Desktop Duplication cannot open go to Windows Graphics Capture, which shows a yellow
@@ -31,6 +32,10 @@ Duplication and Windows Graphics Capture).
   copied to memory and converted to I420 on the CPU, as on Linux, so the GPU that draws the
   monitor does not have to be the encoder's. The `host` program picks the source with
   `--source` (number or window title, see `--list-sources`); the primary monitor by default.
+  Windows sends a frame for every screen update and every pointer move (over 200 a second while
+  the mouse moves, on a 90 Hz monitor), so the host limits the capture to its frame rate: each
+  new image is still copied on the GPU, but only the newest is read into memory and converted
+  when a frame is due, about 64 a second for 60 fps.
 
 Testers lined up: an AMD Radeon RX 9060 XT and an NVIDIA GeForce GTX 1060 6GB in one PC, and an
 NVIDIA GeForce RTX 3060.
@@ -102,7 +107,9 @@ The log holds no user or computer name.
 - Screen capture: the primary monitor for 3 s with Desktop Duplication, then with Windows
   Graphics Capture (its yellow border shows meanwhile on Windows 10): whether each starts,
   frames received, captured size against the monitor's mode, the time to copy each image from
-  the GPU and convert it, and whether the picture is black. Move the mouse or play a video
+  the GPU and convert it, frames converted against frames Windows delivered under the host's
+  60 fps limit, the share of a CPU core the capture thread uses, and whether the picture is
+  black. Move the mouse or play a video
   meanwhile; Windows sends a frame only when something changes. Only the monitor's device name
   (`\\.\DISPLAY1`) reaches the log, never a window title.
 - A second DXGI entry for the same card, or a transform listed twice, is checked only once.

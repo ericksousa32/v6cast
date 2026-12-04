@@ -12,6 +12,12 @@
 //! encoder then uploads the frame to its own GPU, so which GPU draws the
 //! captured monitor does not matter. Frames leave through a bounded channel;
 //! when the consumer is slow, new frames are dropped and counted.
+//!
+//! Windows sends far more frames than the stream uses (every pointer move,
+//! with Desktop Duplication). Under a rate limit
+//! ([`crate::capture::ScreenCapture::set_max_rate`]) each new image is still
+//! copied on the GPU, which is cheap, but only the newest one is read into
+//! memory and converted, when the next frame is due.
 
 mod dda;
 mod sources;
@@ -30,6 +36,7 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
+use super::throttle::{RateLimit, Throttle};
 use super::{
     to_i420, CaptureCounters, CaptureError, CaptureInfo, CaptureRequest, CaptureSource,
     CapturedFrame, FrameClock, OutputSize, PixelLayout, RawImage,
@@ -49,6 +56,7 @@ pub(crate) struct Session {
     frames: Receiver<Result<CapturedFrame, CaptureError>>,
     counters: Arc<CaptureCounters>,
     output: Arc<Mutex<OutputSize>>,
+    limit: RateLimit,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -63,6 +71,7 @@ impl Session {
         let counters = Arc::new(CaptureCounters::new());
         let output = Arc::new(Mutex::new(request.output));
         let stop = Arc::new(AtomicBool::new(false));
+        let limit = RateLimit::default();
         let sink = Sink {
             clock: request
                 .epoch
@@ -71,6 +80,7 @@ impl Session {
             output: Arc::clone(&output),
             frames: frame_tx,
             counters: Arc::clone(&counters),
+            throttle: Throttle::new(limit.clone()),
         };
         let stop_in_thread = Arc::clone(&stop);
         let show_cursor = request.show_cursor;
@@ -94,6 +104,7 @@ impl Session {
             frames,
             counters,
             output,
+            limit,
             stop,
             thread: Some(thread),
         })
@@ -121,6 +132,10 @@ impl Session {
 
     pub(crate) fn set_output(&self, output: OutputSize) {
         *self.output.lock().unwrap_or_else(|e| e.into_inner()) = output;
+    }
+
+    pub(crate) fn set_max_rate(&self, rate: Option<crate::FrameRate>) {
+        self.limit.set(rate.map_or(0, |r| u32::from(r.fps())));
     }
 }
 
@@ -231,14 +246,31 @@ struct Sink {
     output: Arc<Mutex<OutputSize>>,
     frames: SyncSender<Result<CapturedFrame, CaptureError>>,
     counters: Arc<CaptureCounters>,
+    throttle: Throttle,
 }
 
 impl Sink {
+    /// How long until the next frame may be sent; zero: now.
+    fn wait(&self) -> Duration {
+        self.throttle.wait(Instant::now())
+    }
+
+    /// How long a capture method may wait for Windows: [`POLL`], or less
+    /// when an image is waiting to be sent.
+    fn timeout(&self, waiting: bool) -> Duration {
+        if waiting {
+            self.wait().min(POLL)
+        } else {
+            POLL
+        }
+    }
+
     /// Converts `image` and hands it to the consumer. `captured_at` stamps
-    /// it; `started` is when the work on it began (the GPU copy), so the
-    /// conversion time counts the copy too, as on Linux it counts reading the
-    /// mapped buffer.
+    /// it; `started` is when the work on it began (reading it from the GPU),
+    /// so the conversion time counts the copy too, as on Linux it counts
+    /// reading the mapped buffer.
     fn emit(&mut self, image: &RawImage<'_>, captured_at: Instant, started: Instant) {
+        self.throttle.sent(started);
         let output = *self.output.lock().unwrap_or_else(|e| e.into_inner());
         let result = output
             .for_source(image.size)

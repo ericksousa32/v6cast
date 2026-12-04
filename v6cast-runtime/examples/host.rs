@@ -374,6 +374,7 @@ fn print_viewers(host: &HostSession, counters: &CaptureCounters, method: &str, l
     let late = per_sec(p.skipped_ticks, q.skipped_ticks);
     let (c, d) = (counters.read(), last.capture);
     let delivered = per_sec(c.delivered, d.delivered);
+    let converted_rate = per_sec(c.converted, d.converted);
     let converted = c.converted.saturating_sub(d.converted);
     let convert_avg = if converted > 0 {
         (c.convert_total.saturating_sub(d.convert_total)).as_secs_f64() * 1000.0 / converted as f64
@@ -424,8 +425,8 @@ fn print_viewers(host: &HostSession, counters: &CaptureCounters, method: &str, l
         )
     });
     println!(
-        "  {method}: {delivered:.0}/s delivered ({}{negotiated}), conversion {convert_avg:.1} ms avg{copy}, \
-         {:.1} ms max, {queue_drops:.0}/s dropped on a full queue",
+        "  {method}: {delivered:.0}/s delivered ({}{negotiated}), {converted_rate:.0}/s converted in \
+         {convert_avg:.1} ms avg{copy}, {:.1} ms max, {queue_drops:.0}/s dropped on a full queue",
         c.buffer_kind.unwrap_or("-"),
         c.convert_max.as_secs_f64() * 1000.0,
     );

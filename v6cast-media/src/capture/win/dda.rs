@@ -6,6 +6,11 @@
 //! drawn in here (see [`crate::capture::pointer`]), so the last image is
 //! kept in memory for frames that only move the pointer.
 //!
+//! A changed image is copied to the staging texture at once (on the GPU) and
+//! read into memory only when a frame is due under the rate limit, so a
+//! burst of pointer moves and screen updates costs one read and one
+//! conversion per frame sent.
+//!
 //! The duplication stops working ("access lost") on a display mode change,
 //! while the secure desktop shows (UAC prompts, the lock screen) and around
 //! full-screen exclusive programs; it is then opened again until it works
@@ -31,7 +36,7 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_OUTDUPL_POINTER_SHAPE_INFO,
 };
 
-use super::{bgra, read_mapped, sources, win_error, Sink, Staging, POLL};
+use super::{bgra, read_mapped, sources, win_error, Sink, Staging};
 use crate::capture::pointer::{self, Canvas, PointerKind, PointerShape};
 use crate::capture::{CaptureError, SourceEntry};
 use crate::scale::Resolution;
@@ -58,11 +63,15 @@ pub(super) struct Duplication {
     context: ID3D11DeviceContext,
     duplication: IDXGIOutputDuplication,
     staging: Staging,
-    /// The last desktop image, without the pointer: BGRA rows of
+    /// A newer desktop image waiting in the staging texture.
+    staged: Option<(ID3D11Texture2D, Resolution)>,
+    /// The last desktop image read, without the pointer: BGRA rows of
     /// `size.width * 4` bytes.
     desktop: Vec<u8>,
     size: Option<Resolution>,
     pointer: Pointer,
+    /// When the newest change not yet sent was captured.
+    pending: Option<Instant>,
 }
 
 /// The adapter and output that show `target`.
@@ -138,9 +147,11 @@ impl Duplication {
             context,
             duplication,
             staging: Staging::default(),
+            staged: None,
             desktop: Vec::new(),
             size: None,
             pointer: Pointer::default(),
+            pending: None,
         })
     }
 
@@ -201,15 +212,30 @@ impl Duplication {
         Ok(false)
     }
 
-    /// Waits up to [`POLL`] for a change and sends a frame for it. An error
-    /// means the duplication stopped working.
+    /// Waits for a change (up to `POLL`, or until a frame is due) and
+    /// sends a frame when one is due. An error means the duplication
+    /// stopped working.
     fn step(&mut self, sink: &mut Sink, show_cursor: bool) -> Result<(), String> {
+        self.acquire(sink, show_cursor)?;
+        if self.pending.is_some() && sink.wait().is_zero() {
+            self.flush(sink, show_cursor).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Takes the next frame from Windows, if one comes in time: the image
+    /// goes to the staging texture, the pointer to `self.pointer`.
+    fn acquire(&mut self, sink: &mut Sink, show_cursor: bool) -> Result<(), String> {
+        let timeout = sink.timeout(self.pending.is_some());
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource: Option<IDXGIResource> = None;
         // SAFETY: valid out-pointers; every acquired frame is released below.
         match unsafe {
-            self.duplication
-                .AcquireNextFrame(POLL.as_millis() as u32, &mut info, &mut resource)
+            self.duplication.AcquireNextFrame(
+                timeout.as_micros().div_ceil(1000) as u32,
+                &mut info,
+                &mut resource,
+            )
         } {
             Ok(()) => {}
             Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(()),
@@ -219,7 +245,8 @@ impl Duplication {
         sink.counters.on_delivered();
         // The image is read when it changed, and the first time in any case:
         // a frame that only moves the pointer still holds the whole desktop.
-        let desktop_changed = info.LastPresentTime != 0 || self.size.is_none();
+        let desktop_changed =
+            info.LastPresentTime != 0 || (self.size.is_none() && self.staged.is_none());
         let pointer_moved = info.LastMouseUpdateTime != 0;
         let copied = self.take_frame(&info, resource.take(), desktop_changed);
         // SAFETY: the frame acquired above; nothing from it is used after.
@@ -231,8 +258,24 @@ impl Duplication {
             self.pointer.x = info.PointerPosition.Position.x;
             self.pointer.y = info.PointerPosition.Position.y;
         }
-        let copied_image = copied.is_some();
-        if let Some((staging, size)) = copied {
+        let changed = copied.is_some() || (pointer_moved && show_cursor);
+        if let Some(staged) = copied {
+            self.staged = Some(staged);
+        }
+        if changed {
+            self.pending = Some(captured_at);
+        }
+        Ok(())
+    }
+
+    /// Reads the staged image, if any, and sends the desktop with the
+    /// pointer.
+    fn flush(&mut self, sink: &mut Sink, show_cursor: bool) -> Result<(), CaptureError> {
+        let Some(captured_at) = self.pending.take() else {
+            return Ok(());
+        };
+        let started = Instant::now();
+        if let Some((staging, size)) = self.staged.take() {
             let desktop = &mut self.desktop;
             read_mapped(&self.context, &staging, size, |pixels, pitch| {
                 let row = size.width as usize * 4;
@@ -240,14 +283,11 @@ impl Duplication {
                 for (y, out) in desktop.chunks_exact_mut(row).enumerate() {
                     out.copy_from_slice(&pixels[y * pitch..y * pitch + row]);
                 }
-            })
-            .map_err(|e| e.to_string())?;
-            sink.counters.on_copied(captured_at.elapsed());
+            })?;
+            sink.counters.on_copied(started.elapsed());
             self.size = Some(size);
         }
-        if copied_image || (pointer_moved && show_cursor) {
-            self.send(sink, show_cursor, captured_at);
-        }
+        self.send(sink, show_cursor, captured_at, started);
         Ok(())
     }
 
@@ -312,7 +352,7 @@ impl Duplication {
     }
 
     /// Sends the last desktop image, with the pointer drawn in.
-    fn send(&mut self, sink: &mut Sink, show_cursor: bool, captured_at: Instant) {
+    fn send(&mut self, sink: &mut Sink, show_cursor: bool, captured_at: Instant, started: Instant) {
         let Some(size) = self.size else { return };
         let stride = size.width as usize * 4;
         let shape = self
@@ -327,7 +367,7 @@ impl Duplication {
             height: size.height,
         };
         let patch = shape.map(|s| pointer::draw(&mut canvas, s, self.pointer.x, self.pointer.y));
-        sink.emit(&bgra(&self.desktop, stride, size), captured_at, captured_at);
+        sink.emit(&bgra(&self.desktop, stride, size), captured_at, started);
         if let Some(patch) = patch {
             let mut canvas = Canvas {
                 data: &mut self.desktop,
