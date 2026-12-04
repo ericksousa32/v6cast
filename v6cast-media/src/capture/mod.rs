@@ -630,7 +630,7 @@ mod tests {
             .is_err());
     }
 
-    #[cfg(not(all(target_os = "linux", feature = "pipewire")))]
+    #[cfg(not(any(all(target_os = "linux", feature = "pipewire"), windows)))]
     #[test]
     fn unsupported_builds_say_so() {
         let request =
