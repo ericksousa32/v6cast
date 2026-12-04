@@ -21,14 +21,15 @@ use v6cast_media::{
 use v6cast_net::fanout::SinkError;
 use v6cast_net::{Client, ClientConfig, DatagramSink, GroupToken, NetError, Session};
 use v6cast_protocol::{
-    Codec, ControlMessage, Frame, KeyframeRequest, PresetRequest, Push, Reassembler, StreamConfig,
-    TelemetryReport,
+    AudioConfig, AudioOff, Codec, ControlMessage, Frame, KeyframeRequest, MediaKind, PresetRequest,
+    Push, Reassembler, StreamConfig, TelemetryReport,
 };
 use v6cast_runtime::host_session::PRESET_EVENT_INTERVAL;
 use v6cast_runtime::source::output_for;
 use v6cast_runtime::{
-    AutoEncoders, EncoderFactory, HostConfig, HostEvent, HostSession, HostVideo, LeaveReason,
-    Segment, SessionSettings, SharedClock, SinkWrapper, SyntheticSource, SystemClock,
+    AudioInput, AudioSetup, AutoEncoders, EncoderFactory, HostAudio, HostConfig, HostEvent,
+    HostSession, HostVideo, LeaveReason, ScriptedAudio, Segment, SessionSettings, SharedClock,
+    SinkWrapper, SyntheticSource, SystemClock,
 };
 
 const TOKEN: &str = "a group token for the tests";
@@ -133,6 +134,7 @@ struct HostSetup {
     script: Vec<Segment>,
     factory: Box<dyn EncoderFactory>,
     settings: SessionSettings,
+    audio: AudioSetup,
 }
 
 impl HostSetup {
@@ -144,6 +146,7 @@ impl HostSetup {
             script: vec![Segment::moving(Duration::ZERO, r(640, 368), 30)],
             factory: Box::new(Fakes),
             settings: SessionSettings::default(),
+            audio: AudioSetup::Off(AudioOff::Disabled),
         }
     }
 
@@ -161,8 +164,15 @@ impl HostSetup {
             self.script,
             output_for(self.preset),
         );
-        HostSession::start(&config, self.settings, video, Box::new(source), clock)
-            .expect("host session starts")
+        HostSession::start_with_audio(
+            &config,
+            self.settings,
+            video,
+            Box::new(source),
+            clock,
+            self.audio,
+        )
+        .expect("host session starts")
     }
 }
 
@@ -170,13 +180,20 @@ impl HostSetup {
 #[derive(Debug)]
 enum Got {
     Config(StreamConfig),
+    /// A video frame.
     Frame(Frame),
+    Audio(Frame),
 }
 
 /// A viewer made of `v6cast-net` parts, driven from the test's own runtime.
 struct Viewer {
     session: Session,
     reassembler: Reassembler,
+    /// The host's `AudioConfig`, kept when it comes (before the
+    /// `StreamConfig`).
+    audio: Option<AudioConfig>,
+    /// Whether the `StreamConfig` came before the `AudioConfig`.
+    audio_late: bool,
 }
 
 impl Viewer {
@@ -189,6 +206,8 @@ impl Viewer {
         Ok(Self {
             session,
             reassembler: Reassembler::default(),
+            audio: None,
+            audio_late: false,
         })
     }
 
@@ -200,7 +219,11 @@ impl Viewer {
             tokio::select! {
                 biased;
                 msg = self.session.recv_control() => match msg.expect("control stream") {
-                    ControlMessage::StreamConfig(c) => return Got::Config(c),
+                    ControlMessage::StreamConfig(c) => {
+                        self.audio_late |= self.audio.is_none();
+                        return Got::Config(c);
+                    }
+                    ControlMessage::AudioConfig(a) => self.audio = Some(a),
                     other => panic!("unexpected control message {other:?}"),
                 },
                 datagram = self.session.recv_datagram() => {
@@ -208,7 +231,10 @@ impl Viewer {
                     if let Push::Complete(frame) =
                         self.reassembler.push_datagram(&datagram, Instant::now())
                     {
-                        return Got::Frame(frame);
+                        return match frame.kind {
+                            MediaKind::Audio => Got::Audio(frame),
+                            _ => Got::Frame(frame),
+                        };
                     }
                 }
                 _ = tokio::time::sleep_until(deadline) => panic!("nothing within {STEP:?}"),
@@ -278,6 +304,11 @@ fn a_viewer_gets_the_stream_config_then_an_idr() {
     let Got::Config(config) = rt.block_on(v.next()) else {
         panic!("the StreamConfig comes first")
     };
+    assert_eq!(v.audio, Some(AudioConfig::Off(AudioOff::Disabled)));
+    assert!(
+        !v.audio_late,
+        "the AudioConfig comes before the StreamConfig"
+    );
     assert_eq!(
         (
             config.preset,
@@ -306,6 +337,85 @@ fn a_viewer_gets_the_stream_config_then_an_idr() {
     let report = host.stop().expect("stops cleanly");
     assert!(report.stats.broadcast.frames >= 11);
     assert_eq!(report.stats.viewers_joined, 1);
+}
+
+#[test]
+fn a_viewer_gets_the_audio_config_then_audio_next_to_the_video() {
+    if !ipv6_or_skip() {
+        return;
+    }
+    let mut setup = HostSetup::new();
+    let audio = HostAudio::new(Box::new(RealTime::new(ScriptedAudio::tone(10.0, 0))));
+    let opus = audio.config();
+    setup.audio = AudioSetup::On(audio);
+    let host = setup.start();
+    assert_eq!(host.audio_config(), AudioConfig::Opus(opus));
+    let rt = runtime();
+    let mut v = rt
+        .block_on(Viewer::connect(host.local_addr(), TOKEN, "listener"))
+        .unwrap();
+    let (mut video, mut audio) = (Vec::new(), Vec::new());
+    let deadline = Instant::now() + STEP;
+    while (video.is_empty() || audio.len() < 5) && Instant::now() < deadline {
+        match rt.block_on(v.next()) {
+            Got::Config(_) => {}
+            Got::Frame(f) => video.push(f),
+            Got::Audio(f) => audio.push(f),
+        }
+    }
+    assert_eq!(v.audio, Some(AudioConfig::Opus(opus)));
+    assert!(
+        !v.audio_late,
+        "the AudioConfig comes before the StreamConfig"
+    );
+    assert_eq!(opus.bitrate_bps, 128_000);
+    assert_eq!(
+        (opus.sample_rate, opus.channels, opus.frame_us),
+        (48_000, 2, 10_000)
+    );
+    assert!(!video.is_empty(), "the video goes on");
+    assert!(audio.len() >= 5, "only {} audio frames", audio.len());
+    for pair in audio.windows(2) {
+        assert!(pair[1].timestamp_us > pair[0].timestamp_us, "in order");
+        assert_eq!((pair[1].timestamp_us - pair[0].timestamp_us) % 10_000, 0);
+    }
+    assert!(
+        audio.iter().all(|f| f.data.len() > 2),
+        "no silent packets sent"
+    );
+    let report = host.stop().expect("stops cleanly");
+    assert!(report.audio.packets >= 5);
+    assert_eq!(report.audio.queue_drops, 0);
+    assert!(report.stats.audio.deliveries >= audio.len() as u64);
+}
+
+/// Scripted audio handed out at the pace a capture gives it: one 10 ms
+/// chunk every 10 ms.
+struct RealTime {
+    inner: ScriptedAudio,
+    next: Instant,
+}
+
+impl RealTime {
+    fn new(inner: ScriptedAudio) -> Self {
+        Self {
+            inner,
+            next: Instant::now(),
+        }
+    }
+}
+
+impl AudioInput for RealTime {
+    fn recv_timeout(&mut self, timeout: Duration) -> Option<v6cast_media::audio::AudioChunk> {
+        let wait = self.next.saturating_duration_since(Instant::now());
+        if wait > timeout {
+            std::thread::sleep(timeout);
+            return None;
+        }
+        std::thread::sleep(wait);
+        self.next += Duration::from_millis(10);
+        self.inner.recv_timeout(timeout)
+    }
 }
 
 #[test]
@@ -755,6 +865,7 @@ fn a_profile_change_reaches_every_viewer_before_its_frames() {
             match rt.block_on(v.next()) {
                 Got::Config(c) => break c,
                 Got::Frame(f) => assert_eq!(payload_size(&f.data), r(1920, 1080)),
+                Got::Audio(_) => panic!("no audio in this test"),
             }
         };
         assert_eq!(config, want);
@@ -926,6 +1037,7 @@ fn a_viewer_leaving_mid_stream_does_not_affect_the_others() {
         match rt.block_on(stays.next()) {
             Got::Frame(f) => run.push(f),
             Got::Config(c) => panic!("a new stream: {c:?}"),
+            Got::Audio(_) => panic!("no audio in this test"),
         }
     }
     assert_contiguous(&run, "stays");

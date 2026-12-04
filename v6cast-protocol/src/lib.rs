@@ -3,7 +3,7 @@
 //! * [`media`]: header of the QUIC datagrams that carry media fragments.
 //! * [`control`]: messages on the reliable control stream (hello/auth, preset and
 //!   frame-rate negotiation with the effective width/height, keyframe requests,
-//!   telemetry reports).
+//!   telemetry reports, the host's audio).
 //! * [`fragment`]: splitting frames into IPv6-safe datagrams and bounded reassembly.
 //!
 //! The crate has no I/O and no async code. Every decoder works on untrusted bytes
@@ -18,8 +18,8 @@ pub mod fragment;
 pub mod media;
 
 pub use control::{
-    Codec, ControlMessage, FrameRate, Hello, HelloAck, KeyframeRequest, Preset, PresetRequest,
-    StreamConfig, TelemetryReport, CONTROL_VERSION,
+    AudioConfig, AudioOff, Codec, ControlMessage, FrameRate, Hello, HelloAck, KeyframeRequest,
+    OpusConfig, Preset, PresetRequest, StreamConfig, TelemetryReport, CONTROL_VERSION,
 };
 pub use error::{ProtocolError, Result};
 pub use fragment::{

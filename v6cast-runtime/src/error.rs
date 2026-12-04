@@ -45,6 +45,9 @@ pub enum RuntimeError {
     Codec(#[from] CodecError),
     #[error("capture: {0}")]
     Capture(#[from] CaptureError),
+    /// The host's audio encoder did not open.
+    #[error("audio: {0}")]
+    Audio(#[from] crate::host_audio::AudioThreadError),
     /// A thread or the async runtime could not start.
     #[error("I/O: {0}")]
     Io(#[from] std::io::Error),

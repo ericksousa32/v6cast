@@ -34,8 +34,10 @@
 //! * **Ending.** The session ends when the host closes it, the connection is
 //!   lost, the host breaks the protocol, the decode thread dies, or on
 //!   [`ViewerSession::stop`]; one [`ViewerEvent::Ended`] says why (none for
-//!   a stop). Dropping the session stops it. Audio is not handled yet (S7):
-//!   audio frames are counted and dropped.
+//!   a stop). Dropping the session stops it. The host's `AudioConfig` is
+//!   kept ([`ViewerSession::audio_config`]) and reported as
+//!   [`ViewerEvent::AudioAnnounced`]; audio frames are counted and dropped
+//!   until playback comes (S7d).
 
 use std::future::Future;
 use std::net::SocketAddrV6;
@@ -49,8 +51,8 @@ use v6cast_media::VideoDecoder;
 use v6cast_net::ReceiverTelemetry;
 use v6cast_net::{close_code, Client, ClientConfig, NetError, Session, TransportSettings};
 use v6cast_protocol::{
-    ControlMessage, Frame, FrameRate, KeyframeRequest, MediaKind, Preset, PresetRequest, Push,
-    Reassembler, ReassemblyConfig, ReassemblyStats, StreamConfig,
+    AudioConfig, ControlMessage, Frame, FrameRate, KeyframeRequest, MediaKind, Preset,
+    PresetRequest, Push, Reassembler, ReassemblyConfig, ReassemblyStats, StreamConfig,
 };
 
 use crate::config::ViewerConfig;
@@ -113,6 +115,8 @@ pub enum EndReason {
 pub enum ViewerEvent {
     /// The host announced the stream it sends (a new size, preset or rate).
     StreamStarted(StreamConfig),
+    /// The host said what audio it sends, or why it sends none.
+    AudioAnnounced(AudioConfig),
     /// The session ended; nothing more comes. Not sent for a stop.
     Ended(EndReason),
 }
@@ -126,8 +130,8 @@ pub struct ViewerStats {
     pub bytes: u64,
     /// Video frames reassembled.
     pub frames: u64,
-    /// Frames of other kinds (audio, before S7), dropped.
-    pub other_frames: u64,
+    /// Audio frames received (not played before S7d).
+    pub audio_frames: u64,
     /// Frames passed by the gate that the decode queue had no room for.
     pub queue_drops: u64,
     pub configs: u64,
@@ -200,6 +204,7 @@ impl Link for Session {
 struct Shared {
     stats: Mutex<ViewerStats>,
     stream: Mutex<Option<StreamConfig>>,
+    audio: Mutex<Option<AudioConfig>>,
     ended: Mutex<Option<EndReason>>,
     events: SyncSender<ViewerEvent>,
     control: mpsc::Sender<ControlMessage>,
@@ -329,6 +334,7 @@ impl ViewerSession {
         let shared = Arc::new(Shared {
             stats: Mutex::new(ViewerStats::default()),
             stream: Mutex::new(None),
+            audio: Mutex::new(None),
             ended: Mutex::new(None),
             events: event_tx,
             control,
@@ -384,6 +390,11 @@ impl ViewerSession {
     /// The stream the host announced last.
     pub fn stream_config(&self) -> Option<StreamConfig> {
         *lock(&self.shared.stream)
+    }
+
+    /// The host's audio, as it announced it (`None` before the announcement).
+    pub fn audio_config(&self) -> Option<AudioConfig> {
+        *lock(&self.shared.audio)
     }
 
     /// Why the session ended, once it has.
@@ -568,6 +579,11 @@ impl<L: Link> Receiving<L> {
                 lock(&self.shared.stats).configs += 1;
                 self.shared.emit(ViewerEvent::StreamStarted(config));
             }
+            ControlMessage::AudioConfig(config) => {
+                tracing::info!("audio: {config:?}");
+                *lock(&self.shared.audio) = Some(config);
+                self.shared.emit(ViewerEvent::AudioAnnounced(config));
+            }
             other => {
                 tracing::debug!("ignored control message {other:?}");
                 lock(&self.shared.stats).ignored_messages += 1;
@@ -593,8 +609,8 @@ impl<L: Link> Receiving<L> {
     }
 
     fn on_frame(&mut self, frame: Frame, now: Instant, rtt: Duration) -> Result<(), EndReason> {
-        if frame.kind != MediaKind::Video {
-            lock(&self.shared.stats).other_frames += 1;
+        if frame.kind == MediaKind::Audio {
+            lock(&self.shared.stats).audio_frames += 1;
             return Ok(());
         }
         lock(&self.shared.stats).frames += 1;
@@ -980,6 +996,19 @@ mod tests {
     }
 
     #[test]
+    fn the_audio_config_is_kept_and_reported() {
+        let (viewer, host) = start();
+        assert_eq!(viewer.audio_config(), None);
+        let off = AudioConfig::Off(v6cast_protocol::AudioOff::WindowAudioUnavailable);
+        host.control
+            .send(Ok(ControlMessage::AudioConfig(off)))
+            .unwrap();
+        assert_eq!(event(&viewer), ViewerEvent::AudioAnnounced(off));
+        assert_eq!(viewer.audio_config(), Some(off));
+        assert_eq!(viewer.stats().ignored_messages, 0);
+    }
+
+    #[test]
     fn audio_frames_are_counted_and_dropped() {
         let (viewer, mut host) = start();
         let audio = host
@@ -990,7 +1019,7 @@ mod tests {
         host.send_frame(true, 0);
         assert_eq!(picture(&viewer).frame_id, 0);
         let stats = viewer.stats();
-        assert_eq!((stats.other_frames, stats.frames), (1, 1));
+        assert_eq!((stats.audio_frames, stats.frames), (1, 1));
     }
 
     #[test]

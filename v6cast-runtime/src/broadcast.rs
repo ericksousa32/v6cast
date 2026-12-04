@@ -11,6 +11,10 @@
 //! The wire carries the frame id the fragmenter assigns (consecutive,
 //! wrapping) and the frame's `timestamp_us`; [`EncodedVideo::tick`] is not
 //! sent, it is no ordering key.
+//!
+//! [`AudioBroadcaster`] does the same for Opus packets, as `MediaKind::Audio`
+//! frames of one datagram each. The fan-out never holds audio back for an
+//! IDR; a viewer without room just misses the packet.
 
 use std::sync::Arc;
 
@@ -19,6 +23,8 @@ use v6cast_net::{BroadcastReport, DatagramSink, FanOut};
 use v6cast_protocol::{
     decode_datagram, Fragmenter, MediaFlags, MediaKind, ProtocolError, IPV6_SAFE_DATAGRAM,
 };
+
+use v6cast_media::audio::opus::EncodedAudio;
 
 use crate::host_video::EncodedVideo;
 
@@ -115,6 +121,63 @@ impl<S: DatagramSink> VideoBroadcaster<S> {
     }
 
     pub fn stats(&self) -> BroadcastStats {
+        self.stats
+    }
+}
+
+/// Counters of the audio sent since the session started.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AudioBroadcastStats {
+    pub packets: u64,
+    pub bytes: u64,
+    /// Packets delivered, summed over viewers.
+    pub deliveries: u64,
+    /// Packets skipped (no room), summed over viewers.
+    pub skips: u64,
+    /// Packets that could not be fragmented (empty).
+    pub refused: u64,
+}
+
+/// Sends Opus packets to every viewer. See the module docs.
+pub struct AudioBroadcaster<S: DatagramSink> {
+    fanout: Arc<FanOut<S>>,
+    fragmenter: Fragmenter,
+    stats: AudioBroadcastStats,
+}
+
+impl<S: DatagramSink> AudioBroadcaster<S> {
+    pub fn new(fanout: Arc<FanOut<S>>) -> Self {
+        Self {
+            fanout,
+            fragmenter: Fragmenter::new(MediaKind::Audio, IPV6_SAFE_DATAGRAM)
+                .expect("IPV6_SAFE_DATAGRAM is above MIN_DATAGRAM"),
+            stats: AudioBroadcastStats::default(),
+        }
+    }
+
+    /// Sends one packet to every viewer, without blocking.
+    pub fn send(&mut self, packet: &EncodedAudio) -> Result<(), ProtocolError> {
+        let datagrams: Vec<Bytes> =
+            match self
+                .fragmenter
+                .fragment(&packet.data, MediaFlags::default(), packet.timestamp_us)
+            {
+                Ok(d) => d.into_iter().map(Bytes::from).collect(),
+                Err(e) => {
+                    self.stats.refused += 1;
+                    return Err(e);
+                }
+            };
+        let report = self.fanout.broadcast(&datagrams)?;
+        let s = &mut self.stats;
+        s.packets += 1;
+        s.bytes += datagrams.iter().map(|d| d.len() as u64).sum::<u64>();
+        s.deliveries += report.delivered as u64;
+        s.skips += report.skipped as u64;
+        Ok(())
+    }
+
+    pub fn stats(&self) -> AudioBroadcastStats {
         self.stats
     }
 }
@@ -233,6 +296,48 @@ mod tests {
         assert_eq!(sent.report.delivered, 2);
         assert!(!sent.report.keyframe_wanted);
         assert_eq!(reassemble(&late.got.lock().unwrap()).len(), 1);
+    }
+
+    #[test]
+    fn audio_reaches_a_viewer_still_waiting_for_an_idr() {
+        let fanout = Arc::new(FanOut::new());
+        let viewer = Sink::open();
+        fanout.add(viewer.clone());
+        let mut audio = AudioBroadcaster::new(Arc::clone(&fanout));
+        let mut video_tx = VideoBroadcaster::new(fanout);
+        // No IDR yet: the video waits, the audio does not.
+        let sent = video_tx.send(&video(500, false, 0)).unwrap();
+        assert_eq!(sent.report.skipped, 1);
+        let packet = EncodedAudio {
+            data: vec![0xfc; 160],
+            timestamp_us: 20_000,
+            silent: false,
+        };
+        audio.send(&packet).unwrap();
+        audio
+            .send(&EncodedAudio {
+                timestamp_us: 30_000,
+                ..packet.clone()
+            })
+            .unwrap();
+        let frames = reassemble(&viewer.got.lock().unwrap());
+        assert_eq!(frames.len(), 2);
+        assert!(frames
+            .iter()
+            .all(|f| f.kind == MediaKind::Audio && f.data == packet.data));
+        assert_eq!(
+            (frames[0].timestamp_us, frames[1].timestamp_us),
+            (20_000, 30_000)
+        );
+        let s = audio.stats();
+        assert_eq!((s.packets, s.deliveries, s.skips), (2, 2, 0));
+        // An empty packet is refused.
+        let empty = EncodedAudio {
+            data: Vec::new(),
+            ..packet
+        };
+        assert!(audio.send(&empty).is_err());
+        assert_eq!(audio.stats().refused, 1);
     }
 
     #[test]

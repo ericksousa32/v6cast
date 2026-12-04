@@ -3,7 +3,7 @@
 #![allow(dead_code)]
 
 use v6cast_net::{GroupToken, MIN_TOKEN_LEN};
-use v6cast_protocol::{FrameRate, Preset};
+use v6cast_protocol::{AudioConfig, AudioOff, FrameRate, Preset};
 
 /// Environment variable read when `--token` is not given, so the secret
 /// stays out of the shell history and the process list.
@@ -70,4 +70,27 @@ pub fn mbits(bytes: u64, seconds: f64) -> f64 {
         return 0.0;
     }
     bytes as f64 * 8.0 / seconds / 1e6
+}
+
+/// One line on the host's audio, as a viewer is told it.
+pub fn audio_line(config: &AudioConfig) -> String {
+    match config {
+        AudioConfig::Opus(o) => format!(
+            "Opus {} kbit/s, {} channels, {} ms frames",
+            o.bitrate_bps / 1000,
+            o.channels,
+            o.frame_us / 1000
+        ),
+        AudioConfig::Off(reason) => format!("none ({})", audio_off(*reason)),
+    }
+}
+
+pub fn audio_off(reason: AudioOff) -> &'static str {
+    match reason {
+        AudioOff::Disabled => "turned off on the host",
+        AudioOff::WindowAudioUnavailable => "this window's audio cannot be taken on the host",
+        AudioOff::NoDevice => "the host has no audio device",
+        AudioOff::NotSupported => "the host's system cannot capture audio",
+        AudioOff::Failed => "the host's audio capture failed",
+    }
 }
