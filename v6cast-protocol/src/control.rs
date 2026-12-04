@@ -8,7 +8,9 @@ use crate::codec::{Reader, Writer};
 use crate::error::{invalid, ProtocolError, Result};
 
 /// Version negotiated in [`Hello`]; a peer with another version is rejected.
-pub const CONTROL_VERSION: u16 = 1;
+///
+/// 2: [`AudioConfig`] added (a version 1 peer would drop the connection on it).
+pub const CONTROL_VERSION: u16 = 2;
 
 /// Largest control frame body in bytes.
 pub const MAX_CONTROL_FRAME: usize = 16 * 1024;
@@ -28,6 +30,7 @@ mod msg_type {
     pub const STREAM_CONFIG: u8 = 0x10;
     pub const PRESET_REQUEST: u8 = 0x11;
     pub const KEYFRAME_REQUEST: u8 = 0x12;
+    pub const AUDIO_CONFIG: u8 = 0x13;
     pub const TELEMETRY_REPORT: u8 = 0x20;
 }
 
@@ -108,6 +111,67 @@ impl Codec {
     }
 }
 
+/// Why the host sends no audio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AudioOff {
+    /// The host turned audio off.
+    Disabled,
+    /// A shared window's own audio cannot be taken apart from the rest on
+    /// the host's system (or the window's application is not known).
+    WindowAudioUnavailable,
+    /// The host has no output device to capture.
+    NoDevice,
+    /// The host's build or platform has no audio capture.
+    NotSupported,
+    /// The capture failed to start.
+    Failed,
+}
+
+impl AudioOff {
+    fn to_wire(self) -> u8 {
+        match self {
+            AudioOff::Disabled => 0,
+            AudioOff::WindowAudioUnavailable => 1,
+            AudioOff::NoDevice => 2,
+            AudioOff::NotSupported => 3,
+            AudioOff::Failed => 4,
+        }
+    }
+
+    fn from_wire(v: u8) -> Result<Self> {
+        match v {
+            0 => Ok(AudioOff::Disabled),
+            1 => Ok(AudioOff::WindowAudioUnavailable),
+            2 => Ok(AudioOff::NoDevice),
+            3 => Ok(AudioOff::NotSupported),
+            4 => Ok(AudioOff::Failed),
+            _ => Err(invalid("audio_off", "unknown value")),
+        }
+    }
+}
+
+/// The Opus stream's parameters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct OpusConfig {
+    /// Samples a second per channel (48 000).
+    pub sample_rate: u32,
+    /// 1 or 2, interleaved.
+    pub channels: u8,
+    /// Duration of each packet in microseconds (10 000).
+    pub frame_us: u32,
+    /// The encoder's target in bit/s.
+    pub bitrate_bps: u32,
+}
+
+/// The host's audio, sent once to each viewer when it joins, before any audio
+/// frame. Audio frames are `MediaKind::Audio` datagrams, one Opus packet each
+/// (no fragmentation needed), timestamped on the video's clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AudioConfig {
+    Off(AudioOff),
+    Opus(OpusConfig),
+}
+
 /// First message of a connection, from the connecting peer. Carries the group token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hello {
@@ -172,6 +236,20 @@ pub enum ControlMessage {
     PresetRequest(PresetRequest),
     KeyframeRequest(KeyframeRequest),
     TelemetryReport(TelemetryReport),
+    AudioConfig(AudioConfig),
+}
+
+fn check_opus(c: &OpusConfig) -> Result<()> {
+    if c.sample_rate == 0 {
+        return Err(invalid("sample_rate", "must be non-zero"));
+    }
+    if !(1..=2).contains(&c.channels) {
+        return Err(invalid("channels", "must be 1 or 2"));
+    }
+    if c.frame_us == 0 {
+        return Err(invalid("frame_us", "must be non-zero"));
+    }
+    Ok(())
 }
 
 fn check_name(name: &str) -> Result<()> {
@@ -248,6 +326,23 @@ impl ControlMessage {
                 w.u32(m.jitter_us);
                 w.u32(m.loss_ppm);
                 w.u64(m.bandwidth_bps);
+            }
+            ControlMessage::AudioConfig(m) => {
+                w.u8(msg_type::AUDIO_CONFIG);
+                match m {
+                    AudioConfig::Off(reason) => {
+                        w.u8(0);
+                        w.u8(reason.to_wire());
+                    }
+                    AudioConfig::Opus(c) => {
+                        check_opus(c)?;
+                        w.u8(1);
+                        w.u32(c.sample_rate);
+                        w.u8(c.channels);
+                        w.u32(c.frame_us);
+                        w.u32(c.bitrate_bps);
+                    }
+                }
             }
         }
         let body_len = w.buf.len() - FRAME_PREFIX_LEN;
@@ -331,6 +426,20 @@ impl ControlMessage {
                 }
                 ControlMessage::TelemetryReport(m)
             }
+            msg_type::AUDIO_CONFIG => ControlMessage::AudioConfig(match r.u8()? {
+                0 => AudioConfig::Off(AudioOff::from_wire(r.u8()?)?),
+                1 => {
+                    let c = OpusConfig {
+                        sample_rate: r.u32()?,
+                        channels: r.u8()?,
+                        frame_us: r.u32()?,
+                        bitrate_bps: r.u32()?,
+                    };
+                    check_opus(&c)?;
+                    AudioConfig::Opus(c)
+                }
+                _ => return Err(invalid("audio_codec", "unknown value")),
+            }),
             other => return Err(ProtocolError::UnknownMessageType(other)),
         };
         r.finish()?;
@@ -399,7 +508,66 @@ mod tests {
                 loss_ppm: 1_000_000,
                 bandwidth_bps: 25_000_000,
             }),
+            ControlMessage::AudioConfig(AudioConfig::Opus(OpusConfig {
+                sample_rate: 48_000,
+                channels: 2,
+                frame_us: 10_000,
+                bitrate_bps: 128_000,
+            })),
+            ControlMessage::AudioConfig(AudioConfig::Off(AudioOff::Disabled)),
+            ControlMessage::AudioConfig(AudioConfig::Off(AudioOff::WindowAudioUnavailable)),
+            ControlMessage::AudioConfig(AudioConfig::Off(AudioOff::Failed)),
         ]
+    }
+
+    #[test]
+    fn bad_audio_configs_are_refused_both_ways() {
+        let good = OpusConfig {
+            sample_rate: 48_000,
+            channels: 2,
+            frame_us: 10_000,
+            bitrate_bps: 128_000,
+        };
+        for bad in [
+            OpusConfig {
+                sample_rate: 0,
+                ..good
+            },
+            OpusConfig {
+                channels: 0,
+                ..good
+            },
+            OpusConfig {
+                channels: 3,
+                ..good
+            },
+            OpusConfig {
+                frame_us: 0,
+                ..good
+            },
+        ] {
+            let msg = ControlMessage::AudioConfig(AudioConfig::Opus(bad));
+            assert!(msg.encode_frame().is_err(), "{bad:?} encoded");
+        }
+        // Unknown codec and unknown reason.
+        for body in [
+            &[msg_type::AUDIO_CONFIG, 7][..],
+            &[msg_type::AUDIO_CONFIG, 0, 9],
+        ] {
+            assert!(
+                ControlMessage::decode_body(body).is_err(),
+                "{body:?} decoded"
+            );
+        }
+        // A zero channel count on the wire.
+        let mut body = vec![msg_type::AUDIO_CONFIG, 1];
+        body.extend_from_slice(&48_000u32.to_be_bytes());
+        body.push(0);
+        body.extend_from_slice(&10_000u32.to_be_bytes());
+        body.extend_from_slice(&128_000u32.to_be_bytes());
+        assert!(ControlMessage::decode_body(&body).is_err());
+        body[6] = 2;
+        assert!(ControlMessage::decode_body(&body).is_ok());
     }
 
     #[test]

@@ -43,6 +43,7 @@ the connection. For a test on one machine, connect to `'[::1]:47600'`.
 host [--port N] [--token T] [--name NAME] [--monitor|--window] [--source NUMBER|TITLE]
      [--list-sources] [--preset 720p|1080p|1440p|native] [--fps 30|60] [--software]
      [--bitrate MBIT] [--baseline] [--keyframe-interval SECONDS]
+     [--no-audio|--system-audio|--audio-app NAME]
 ```
 
 ### Options
@@ -62,6 +63,9 @@ host [--port N] [--token T] [--name NAME] [--monitor|--window] [--source NUMBER|
 | `--bitrate MBIT` | Fixes the bitrate in Mbit/s (0.1 to 200) | Adapts to the viewers | Yes | Yes |
 | `--baseline` | H.264 Constrained Baseline instead of Main (CABAC) on a hardware encoder, for a viewer that cannot decode Main | Main | Yes | Yes |
 | `--keyframe-interval S` | Seconds between periodic keyframes (1 to 10) | `2` | Yes | Yes |
+| `--no-audio` | Sends no audio | Audio on | Yes | Yes |
+| `--system-audio` | Sends the whole system's audio for a window too | A monitor: the system's audio; a window: its application's | Yes | Yes |
+| `--audio-app NAME` | The application whose audio goes with a shared window (its PipeWire application name, id or binary, e.g. `firefox`); its streams are looked up when the host starts | - (a window is sent without audio) | Yes | No (Windows finds the window's application itself; Windows 11 or Windows 10 build 20348+) |
 | `--help` | Prints the usage | - | Yes | Yes |
 
 ### Commands while it runs
@@ -91,6 +95,9 @@ Type a line in the host's terminal and press Enter:
 | A viewer that cannot decode Main | `./host --baseline` | `.\host.exe --baseline` |
 | Keyframe every second | `./host --keyframe-interval 1` | `.\host.exe --keyframe-interval 1` |
 | Full resolution of the screen | `./host --preset native` | `.\host.exe --preset native` |
+| A window with its application's audio | `./host --window --audio-app firefox` | `.\host.exe --source "firefox"` (Windows 11) |
+| A window with the whole system's audio | `./host --window --system-audio` | `.\host.exe --source "firefox" --system-audio` |
+| No audio | `./host --no-audio` | `.\host.exe --no-audio` |
 
 ## `view`
 
@@ -109,6 +116,9 @@ view --test-pattern
 | `--software` | Decodes with openh264 only | GPU when available (VA-API on Linux, Media Foundation with DXVA on Windows) |
 | `--test-pattern` | Opens the window with a moving test pattern, no network: checks the window and the GPU | - |
 | `--help` | Prints the usage | - |
+
+When it joins, the viewer prints what audio the host sends (`audio: Opus 128 kbit/s, 2 channels,
+10 ms frames`) or why it sends none. It does not play it yet (S7d).
 
 ### Keys in the window
 

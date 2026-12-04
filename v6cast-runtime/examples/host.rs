@@ -30,6 +30,12 @@
 //! * `k`: send a keyframe now;
 //! * `q` (or end of input): stop.
 //!
+//! Audio goes with the video, encoded with Opus: the whole system's audio
+//! for a monitor; for a window, only its application's audio where that can
+//! be taken (Windows 11; on Linux the application named with `--audio-app`),
+//! else none unless `--system-audio` asks for the whole system's. `--no-audio`
+//! sends none.
+//!
 //! The UDP port must be open in the firewall and the router (see the
 //! README, Network setup).
 
@@ -43,19 +49,20 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use v6cast_media::audio::{window_identity, AudioCapture, AudioPlan, SilentReason, WindowIdentity};
 use v6cast_media::capture::{
     list_sources, pick_source, CaptureCounters, CaptureError, CaptureInfo, CaptureRequest,
-    CaptureSource, CaptureStats, ScreenCapture, SourceEntry, SourceId,
+    CaptureSource, CaptureStats, MediaEpoch, ScreenCapture, SourceEntry, SourceId,
 };
 use v6cast_media::codec::{BackendPreference, H264Profile};
 use v6cast_media::Backend;
 use v6cast_net::discovery::{select_gua, system_snapshot};
-use v6cast_protocol::{FrameRate, Preset};
+use v6cast_protocol::{AudioConfig, AudioOff, FrameRate, Preset};
 use v6cast_runtime::pacer::PacerStats;
 use v6cast_runtime::source::output_for;
 use v6cast_runtime::{
-    AutoEncoders, BitrateReason, HostConfig, HostEvent, HostSession, HostVideo, SessionSettings,
-    SharedClock, SystemClock,
+    AudioSetup, AutoEncoders, BitrateReason, HostAudioStats, HostConfig, HostEvent, HostSession,
+    HostVideo, SessionSettings, SharedClock, SystemClock,
 };
 
 const DEFAULT_PORT: u16 = 47600;
@@ -77,18 +84,29 @@ struct Args {
     bitrate: Option<u32>,
     baseline: bool,
     keyframe_interval: Option<Duration>,
+    /// `--no-audio`: send no audio.
+    no_audio: bool,
+    /// `--system-audio`: the whole system's audio, even for a window.
+    system_audio: bool,
+    /// `--audio-app`: the application whose audio goes with a window (Linux).
+    audio_app: Option<String>,
 }
 
 const USAGE: &str = "usage: host [--port N] [--token T] [--name NAME] [--monitor|--window] \
     [--source NUMBER|TITLE] [--list-sources] [--preset 720p|1080p|1440p|native] [--fps 30|60] \
-    [--software] [--bitrate MBIT] [--baseline] [--keyframe-interval SECONDS]\n\
+    [--software] [--bitrate MBIT] [--baseline] [--keyframe-interval SECONDS] \
+    [--no-audio|--system-audio|--audio-app NAME]\n\
     The group token can also come from V6CAST_TOKEN.\n\
     --list-sources (Windows) lists the monitors and windows; --source picks one by its number \
     or a part of a window's title (default: the primary monitor). On Linux the desktop's \
     sharing dialog asks instead.\n\
     --bitrate fixes the bitrate (Mbit/s); without it the bitrate adapts to the viewers.\n\
     --baseline codes H.264 Constrained Baseline instead of Main (CABAC) on a hardware encoder.\n\
-    --keyframe-interval sets the periodic IDR (default 2 s, 1 to 10 s).";
+    --keyframe-interval sets the periodic IDR (default 2 s, 1 to 10 s).\n\
+    Audio: a monitor sends the whole system's audio; a window only its application's, where \
+    it can be taken (Windows 11; on Linux name the application with --audio-app, e.g. \
+    firefox), else none. --system-audio sends the whole system's audio for a window too; \
+    --no-audio sends none.";
 
 /// `15` or `7.5`: Mbit/s, as bit/s.
 fn mbit(text: &str) -> Result<u32, String> {
@@ -115,6 +133,9 @@ fn parse_args() -> Result<Args, String> {
         bitrate: None,
         baseline: false,
         keyframe_interval: None,
+        no_audio: false,
+        system_audio: false,
+        audio_app: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -146,12 +167,25 @@ fn parse_args() -> Result<Args, String> {
                 }
                 args.keyframe_interval = Some(Duration::from_secs_f64(secs));
             }
+            "--no-audio" => args.no_audio = true,
+            "--system-audio" => args.system_audio = true,
+            "--audio-app" => args.audio_app = Some(value()?),
             "-h" | "--help" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
     if args.port == 0 {
         return Err("--port must not be 0: viewers need a fixed port".into());
+    }
+    let audio_choices = [args.no_audio, args.system_audio, args.audio_app.is_some()];
+    if audio_choices.into_iter().filter(|&c| c).count() > 1 {
+        return Err("give one of --no-audio, --system-audio and --audio-app".into());
+    }
+    if args.audio_app.is_some() && !cfg!(target_os = "linux") {
+        return Err(
+            "--audio-app is for Linux; on Windows a shared window's application is found by itself"
+                .into(),
+        );
     }
     Ok(args)
 }
@@ -313,6 +347,70 @@ fn describe_capture(info: &CaptureInfo) -> String {
     line
 }
 
+/// The audio sent with the capture, told to the operator. Application names
+/// are not printed.
+fn start_audio(
+    args: &Args,
+    source: CaptureSource,
+    source_id: Option<SourceId>,
+    epoch: MediaEpoch,
+) -> AudioSetup {
+    if args.no_audio {
+        println!("audio: none (--no-audio)");
+        return AudioSetup::Off(AudioOff::Disabled);
+    }
+    let capture = if args.system_audio {
+        AudioCapture::start_system(epoch)
+    } else {
+        let window = source_id.and_then(window_identity).or_else(|| {
+            args.audio_app.as_ref().map(|app| WindowIdentity {
+                process_id: None,
+                app_id: Some(app.clone()),
+            })
+        });
+        AudioCapture::start_with_epoch(source, window.as_ref(), epoch)
+    };
+    match capture.plan() {
+        AudioPlan::SystemLoopback => println!("audio: the whole system's audio"),
+        AudioPlan::Application { nodes } => println!(
+            "audio: the window's application ({} stream(s) playing now; streams it opens later are not taken)",
+            nodes.len()
+        ),
+        AudioPlan::Process { .. } => {
+            println!("audio: the window's application and its child processes")
+        }
+        AudioPlan::Silent(reason) => {
+            println!("audio: none, {reason}");
+            if let Some(hint) = audio_hint(reason, source) {
+                println!("  {hint}");
+            }
+        }
+    }
+    AudioSetup::from_capture(capture)
+}
+
+/// What the operator can do about a silent capture.
+fn audio_hint(reason: &SilentReason, source: CaptureSource) -> Option<&'static str> {
+    let window = source == CaptureSource::Window;
+    match reason {
+        SilentReason::UnknownWindowOwner if cfg!(target_os = "linux") => Some(
+            "name the window's application with --audio-app (e.g. firefox), or send the whole \
+             system's audio with --system-audio",
+        ),
+        SilentReason::ApplicationIsQuiet => Some(
+            "start the application's sound before the host (its streams are looked up once), \
+             or send the whole system's audio with --system-audio",
+        ),
+        SilentReason::UnknownWindowOwner | SilentReason::NeedsNewerWindows if window => {
+            Some("--system-audio sends the whole system's audio instead")
+        }
+        SilentReason::Unsupported if cfg!(target_os = "linux") => {
+            Some("audio needs the pipewire feature (dev/build-manual-tests.sh builds it)")
+        }
+        _ => None,
+    }
+}
+
 /// The address to give viewers, if this machine has a global IPv6 one.
 fn public_address() -> Option<(Ipv6Addr, String)> {
     let snapshot = system_snapshot();
@@ -339,6 +437,8 @@ struct Last {
     frames: u64,
     pacer: PacerStats,
     capture: CaptureStats,
+    audio: HostAudioStats,
+    audio_bytes: u64,
 }
 
 /// `60/1` as `60`, `30000/1001` as `29.97`, `0/1` as `any`.
@@ -390,12 +490,27 @@ fn print_viewers(host: &HostSession, counters: &CaptureCounters, method: &str, l
         String::new()
     };
     let queue_drops = per_sec(c.dropped, d.dropped);
+    let (a, b) = (host.audio_stats(), last.audio);
+    let audio_bytes = stats.audio.bytes;
+    let audio_line = matches!(host.audio_config(), AudioConfig::Opus(_)).then(|| {
+        format!(
+            "  audio: {:.0} packets/s sent, {:.0}/s silent and not sent, {:.0} kbit/s per viewer, \
+             {} dropped on a full queue, {} encode errors",
+            per_sec(a.packets, b.packets),
+            per_sec(a.silent, b.silent),
+            audio_bytes.saturating_sub(last.audio_bytes) as f64 * 8.0 / secs / 1000.0,
+            a.queue_drops,
+            a.encode_errors,
+        )
+    });
     *last = Last {
         at: now,
         bytes,
         frames,
         pacer: p,
         capture: c,
+        audio: a,
+        audio_bytes,
     };
     let mode = if host.fixed_bitrate().is_some() {
         "fixed"
@@ -430,6 +545,9 @@ fn print_viewers(host: &HostSession, counters: &CaptureCounters, method: &str, l
         c.buffer_kind.unwrap_or("-"),
         c.convert_max.as_secs_f64() * 1000.0,
     );
+    if let Some(line) = audio_line {
+        println!("{line}");
+    }
     if let Some(target) = target.filter(|&t| frames > 0 && fps < f64::from(t) * 0.9) {
         println!(
             "  the encoder does not keep up with {target} fps: try a smaller preset or 30 fps \
@@ -522,6 +640,7 @@ fn main() -> ExitCode {
         }
     };
     println!("{}", describe_capture(capture.info()));
+    let audio = start_audio(&args, source, source_id, epoch);
     let method = capture.info().method;
     let counters = capture.counters();
     let video = HostVideo::new(
@@ -530,12 +649,13 @@ fn main() -> ExitCode {
         Box::new(AutoEncoders(args.encoder)),
         clock.now(),
     );
-    let host = match HostSession::start(
+    let host = match HostSession::start_with_audio(
         &config,
         SessionSettings::default(),
         video,
         Box::new(capture),
         clock,
+        audio,
     ) {
         Ok(h) => h,
         Err(e) => {
@@ -559,6 +679,8 @@ fn main() -> ExitCode {
         frames: 0,
         pacer: PacerStats::default(),
         capture: CaptureStats::default(),
+        audio: HostAudioStats::default(),
+        audio_bytes: 0,
     };
     let mut last_address_check = Instant::now();
     let failed = loop {
@@ -647,8 +769,11 @@ fn main() -> ExitCode {
     println!("stopping...");
     match host.stop() {
         Ok(report) => println!(
-            "done: {} viewers joined, {} frames sent, {} keyframes",
-            report.stats.viewers_joined, report.video.frames, report.video.keyframes
+            "done: {} viewers joined, {} frames sent, {} keyframes, {} audio packets",
+            report.stats.viewers_joined,
+            report.video.frames,
+            report.video.keyframes,
+            report.audio.packets
         ),
         Err(e) => {
             eprintln!("stop: {e}");

@@ -14,14 +14,14 @@ v6cast is being built in four stages (see the technical plan in the issue tracke
 | 1 | Network engine: wire format, QUIC over IPv6, group-token auth, IPv6 discovery, telemetry | Done; validated between a Fedora host and a Windows viewer on different networks over the internet (the host behind IPv4 CGNAT, direct IPv6) |
 | 2A | Media pipeline on Linux: capture, scaling, H.264 encode/decode, rendering, conditional audio | Code done and tested in a container; live capture not yet tested on a real session |
 | 2B | Hardware H.264 and capture on Windows (NVIDIA, Intel, AMD) | Done in code: the Windows viewer decodes with the GPU (Media Foundation, DXVA) and the encoder selection picks the main GPU's Media Foundation encoder, both measured correct on AMD and NVIDIA with `codec_check`; Windows capture (Desktop Duplication for a monitor, Windows Graphics Capture for a window) works in `codec_check` and in the Windows host, tested with a viewer on the same machine. A Windows host across the internet is still to be tested. See [Windows hardware acceleration](docs/windows-hardware-acceleration.md) |
-| 3 | Runtime: connects the network engine to the media pipeline | S0–S6 merged in dev (host pipeline, host and viewer sessions, host and view programs, bitrate control); S7 (audio) pending |
+| 3 | Runtime: connects the network engine to the media pipeline | S0–S6 merged in dev (host pipeline, host and viewer sessions, host and view programs, bitrate control); S7 (audio) in progress: the host sends Opus audio, the viewer does not play it yet |
 | 4 | Graphical interface | Not implemented |
 
 Today the repository contains the network engine, the Linux media pipeline (see
 [Media pipeline](#media-pipeline)), the host and viewer sessions of Stage 3 and two test programs
 that use them, `host` and `view` (Linux and Windows): see
 [Sharing a screen](#sharing-a-screen-test-programs). There is no graphical application yet
-(Stage 4), and no audio (Stage 3, S7).
+(Stage 4), and the viewer does not play the host's audio yet (Stage 3, S7d).
 
 ## Supported platforms
 
@@ -37,7 +37,7 @@ The code is a Cargo workspace with five crates:
 | `v6cast-protocol` | Binary wire format: media datagram header, control messages, frame fragmentation and reassembly. No I/O, no async. | Implemented |
 | `v6cast-net` | Network engine: QUIC (`quinn`) server and client over IPv6-only sockets, multi-viewer fan-out, IPv6 discovery, telemetry | Implemented |
 | `v6cast-media` | Screen/window capture, scaling, H.264 codec, local rendering | Linux implemented (Stage 2A) |
-| `v6cast-runtime` | Ties the network and media crates together, session management | Host video pipeline and host session; viewer session (receive, keyframe recovery, decode); no audio or bitrate control yet |
+| `v6cast-runtime` | Ties the network and media crates together, session management | Host video and audio pipelines, host session, bitrate control; viewer session (receive, keyframe recovery, decode); no audio playback yet |
 | `v6cast-ui` | Graphical interface | Skeleton (Stage 4) |
 
 ### Transport
@@ -362,6 +362,8 @@ of the adaptive control, and every 5 seconds:
   shown on its own).
   Fewer buffers than the screen draws means the compositor sends fewer; a conversion near
   16 ms or more means v6cast cannot keep 60 fps;
+- the audio: Opus packets sent per second, those left out because they were silent, the
+  audio bitrate per viewer, packets dropped on a full queue and encoding errors;
 - each viewer's round trip, loss and jitter.
 
 Type a line to act on the stream: `720p 30`, `1080p 60`, `1440p 60` or `native 30` change the
@@ -371,6 +373,20 @@ preset and frame rate for everyone; `bitrate 15` fixes the bitrate at 15 Mbit/s 
 Options: `--bitrate MBIT` starts with a fixed bitrate, `--baseline` codes Constrained Baseline
 instead of Main on VA-API (if a viewer cannot decode Main), `--keyframe-interval SECONDS` sets
 the periodic IDR (2 s by default, 1 to 10 s), `--software` uses openh264 only.
+
+**Audio.** The host sends audio with the video, encoded with Opus at 128 kbit/s in 10 ms frames;
+the video's bitrate ceiling is lowered by as much. A monitor sends the whole system's audio
+(what the default output device plays). A window sends only its application's audio, and on
+Linux the portal does not say which application owns the window: name it with
+`--audio-app firefox` (its PipeWire application name, id or binary). Its streams are looked up
+once, when the host starts, so start its sound first. Without `--audio-app`, or when the
+application plays nothing, the window is sent without audio and the host says why;
+`--system-audio` sends the whole system's audio instead, and `--no-audio` sends none. Every
+viewer is told what audio comes, or why none does, when it joins. The viewer does not play it
+yet (S7d).
+
+The host and the viewers must come from the same version: the control protocol changed with the
+audio (version 2), and a viewer of an older build is refused.
 
 **Smooth motion needs the host's screen at 60 Hz** (or 120 Hz) when sending 60 fps. At 75 Hz,
 for example, the compositor draws 75 frames a second and v6cast sends 60, so one frame in five
@@ -402,6 +418,11 @@ minimized window sends nothing until it is restored. Windows sends a frame for e
 update and pointer move, often over 200 a second; the host reads and converts only the newest
 image when a frame is due, so the capture costs CPU for the frames it sends. The host encodes
 with the main GPU's Media Foundation encoder, or openh264 if there is none.
+
+A monitor sends the whole system's audio. A window sends its own application's audio (its process
+and the processes it started) on Windows 11 and on Windows 10 build 20348 or later; on
+Windows 10 22H2 and older it is sent without audio unless `--system-audio` asks for the whole
+system's. `--no-audio` sends none.
 
 The rest works as on Linux: the same lines every 5 seconds, the same commands.
 
@@ -532,7 +553,7 @@ the connection.
   that drives no display. A captured window shows a yellow border on
   Windows 10. See [Windows hardware acceleration](docs/windows-hardware-acceleration.md).
 - **No application yet.** Only the `host` and `view` test programs exist; the interface is
-  Stage 4. There is no audio (S7). A Windows viewer needs no inbound firewall rule; a
+  Stage 4. The viewer does not play audio yet (S7d). A Windows viewer needs no inbound firewall rule; a
   Windows host does.
 - **The bitrate adapts, the size does not.** When the encoder cannot keep the frame rate
   (openh264 at large sizes), the host says so but does not lower the preset itself.

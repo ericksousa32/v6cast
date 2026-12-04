@@ -51,7 +51,10 @@
 //! down at once on loss or a growing queue, up slowly on clean paths, the
 //! frame rate untouched.
 //!
-//! Audio arrives in the next slice (Etapa 3 plan).
+//! The host's audio ([`host_audio`]): the capture is encoded with Opus on its
+//! own thread and sent next to the video, on the same clock; the viewer is
+//! told about it with an `AudioConfig` when it joins. The viewer keeps that
+//! config and counts the audio frames; playing them comes in S7d.
 
 #![forbid(unsafe_code)]
 
@@ -61,6 +64,7 @@ pub mod clock;
 pub mod config;
 pub mod error;
 pub mod frame_gate;
+pub mod host_audio;
 pub mod host_session;
 pub mod host_thread;
 pub mod host_video;
@@ -72,11 +76,16 @@ pub mod viewer_session;
 pub mod viewer_video;
 
 pub use bitrate_control::{BitrateChange, BitrateController, BitrateReason, PathSignal};
-pub use broadcast::{BroadcastStats, SentFrame, VideoBroadcaster};
+pub use broadcast::{
+    AudioBroadcastStats, AudioBroadcaster, BroadcastStats, SentFrame, VideoBroadcaster,
+};
 pub use clock::{Clock, ManualClock, SharedClock, SystemClock};
 pub use config::{HostConfig, ViewerConfig};
 pub use error::{ConfigError, Result, RuntimeError};
 pub use frame_gate::{FrameGate, GateStats, Verdict};
+pub use host_audio::{
+    off_reason, AudioInput, AudioSetup, AudioThreadError, HostAudio, HostAudioStats, ScriptedAudio,
+};
 pub use host_session::{
     HostEvent, HostSession, LeaveReason, SessionError, SessionReport, SessionSettings,
     SessionStats, SinkWrapper, ViewerId, ViewerInfo,

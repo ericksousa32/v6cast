@@ -52,6 +52,13 @@
 //!   for everyone until that viewer keeps up (one stream, the worst path
 //!   sets it). Until then it waits for an IDR again and again, so the host
 //!   sends one per keyframe spacing (500 ms).
+//! * **Audio.** [`HostSession::start_with_audio`] also sends the host's audio
+//!   ([`crate::host_audio`]): each viewer is sent the [`AudioConfig`] when it
+//!   joins, before its `StreamConfig`, then the Opus packets as audio
+//!   datagrams, which the fan-out never holds back for an IDR. A session
+//!   without audio (or whose capture is silent) sends an `AudioConfig` that
+//!   says why. The audio's bitrate is kept out of the video's budget: the
+//!   adaptive control's ceiling is the preset's maximum less the audio.
 //! * **Bitrate.** Unless [`SessionSettings::adaptive_bitrate`] is off or the
 //!   host fixed one ([`HostSession::set_bitrate`]), a task updates a
 //!   [`BitrateController`] once a second with each
@@ -87,6 +94,7 @@ use bytes::Bytes;
 use thiserror::Error;
 use tokio::sync::{mpsc as async_mpsc, watch};
 use tokio::task::JoinSet;
+use v6cast_media::audio::opus::EncodedAudio;
 use v6cast_media::codec::bitrate_range;
 use v6cast_media::{Backend, Resolution};
 use v6cast_net::fanout::SinkError;
@@ -95,16 +103,18 @@ use v6cast_net::{
     SubscriberStats, TransportSettings,
 };
 use v6cast_protocol::{
-    ControlMessage, FrameRate, Preset, PresetRequest, StreamConfig, TelemetryReport,
+    AudioConfig, AudioOff, ControlMessage, FrameRate, Preset, PresetRequest, StreamConfig,
+    TelemetryReport,
 };
 
 use crate::bitrate_control::{
     BitrateController, BitrateReason, EncoderKind, PathSignal, STALE_REPORT, UPDATE_INTERVAL,
 };
-use crate::broadcast::{BroadcastStats, VideoBroadcaster};
+use crate::broadcast::{AudioBroadcastStats, AudioBroadcaster, BroadcastStats, VideoBroadcaster};
 use crate::clock::SharedClock;
 use crate::config::HostConfig;
 use crate::error::RuntimeError;
+use crate::host_audio::{AudioSetup, HostAudioStats, HostAudioThread};
 use crate::host_thread::{
     HostVideoThread, SharedSnapshot, ThreadError, ThreadResult, VideoCommand, VideoSnapshot,
 };
@@ -123,6 +133,8 @@ pub const SESSION_STOP_TIMEOUT: Duration = Duration::from_secs(3);
 pub const PRESET_EVENT_INTERVAL: Duration = Duration::from_secs(1);
 /// Encoded frames between the video thread and the network.
 const VIDEO_QUEUE: usize = 8;
+/// Opus packets between the audio thread and the network (320 ms).
+const AUDIO_QUEUE: usize = 32;
 /// How often the bridge thread looks at the stop flag while no frame comes.
 const BRIDGE_POLL: Duration = Duration::from_millis(10);
 /// Longest wait, when stopping, for the viewers to be told: the server's
@@ -289,6 +301,9 @@ pub struct SessionStats {
     pub broadcast: BroadcastStats,
     /// The backend that encoded the last frame (`None` before the first).
     pub encoder: Option<Backend>,
+    /// `AudioConfig`s queued, over all viewers.
+    pub audio_configs_sent: u64,
+    pub audio: AudioBroadcastStats,
 }
 
 /// What [`HostSession::stop`] returns.
@@ -296,6 +311,8 @@ pub struct SessionStats {
 pub struct SessionReport {
     pub stats: SessionStats,
     pub video: HostVideoStats,
+    /// The audio thread's counters (zero without audio).
+    pub audio: HostAudioStats,
 }
 
 #[derive(Debug, Error)]
@@ -353,6 +370,8 @@ struct Stream {
 
 struct Shared {
     settings: SessionSettings,
+    /// What every viewer is told about the audio; fixed for the session.
+    audio: AudioConfig,
     fanout: Arc<FanOut<ViewerSink>>,
     /// Viewers in the fan-out. Its lock orders joins against stream changes:
     /// whoever holds it sees `stream` and the list consistently (see
@@ -468,6 +487,14 @@ impl Shared {
     /// viewer is added to the fan-out with the current config queued, and
     /// every later stream change finds it in the registry.
     async fn join(&self, id: ViewerId, session: &Arc<Session>) -> Result<(), LeaveReason> {
+        // Fixed for the session, so no ordering against stream changes.
+        let audio = ControlMessage::AudioConfig(self.audio);
+        let sent = write_control(session, audio, self.settings.config_timeout).await;
+        if sent == Err(LeaveReason::SlowControl) {
+            self.kick(id, session, LeaveReason::SlowControl);
+        }
+        sent?;
+        lock(&self.stats).audio_configs_sent += 1;
         let written = *lock(&self.stream);
         if let Some(config) = written.config {
             self.join_config(id, session, config).await?;
@@ -651,6 +678,7 @@ pub struct HostSession {
     events: Receiver<HostEvent>,
     local_addr: SocketAddrV6,
     video: SharedSnapshot,
+    audio: Option<HostAudioThread>,
 }
 
 impl std::fmt::Debug for HostSession {
@@ -667,12 +695,31 @@ impl HostSession {
     /// on `clock`. Call it from a plain thread: inside an async context it
     /// returns [`RuntimeError::AsyncContext`] (the session owns a runtime,
     /// which cannot be blocked on or dropped there).
+    ///
+    /// The viewers are told the host sends no audio
+    /// ([`AudioOff::Disabled`]); see [`HostSession::start_with_audio`].
     pub fn start(
         config: &HostConfig,
         settings: SessionSettings,
         video: HostVideo,
         source: Box<dyn VideoSource>,
         clock: SharedClock,
+    ) -> Result<Self, RuntimeError> {
+        let audio = AudioSetup::Off(AudioOff::Disabled);
+        Self::start_with_audio(config, settings, video, source, clock, audio)
+    }
+
+    /// Like [`HostSession::start`], with the host's audio: sent to every
+    /// viewer when it is [`AudioSetup::On`], and announced as off, with the
+    /// reason, otherwise. Fails, with nothing started, when the audio
+    /// encoder does not open (a bitrate outside 32 to 256 kbit/s).
+    pub fn start_with_audio(
+        config: &HostConfig,
+        settings: SessionSettings,
+        video: HostVideo,
+        source: Box<dyn VideoSource>,
+        clock: SharedClock,
+        audio: AudioSetup,
     ) -> Result<Self, RuntimeError> {
         if tokio::runtime::Handle::try_current().is_ok() {
             return Err(RuntimeError::AsyncContext);
@@ -692,12 +739,19 @@ impl HostSession {
         };
         let local_addr = server.local_addr()?;
 
+        let audio_config = audio.config();
+        let (audio_tx, audio_rx) = async_mpsc::channel(AUDIO_QUEUE);
+        let audio = match audio {
+            AudioSetup::On(audio) => Some(HostAudioThread::spawn(audio, audio_tx)?),
+            AudioSetup::Off(_) => None,
+        };
         let thread = HostVideoThread::spawn(video, source, clock)?;
         let video = thread.shared_snapshot();
         let (event_tx, events) = mpsc::sync_channel(settings.event_queue.max(1));
         let (stop, stop_rx) = watch::channel(false);
         let shared = Arc::new(Shared {
             settings,
+            audio: audio_config,
             fanout: Arc::new(FanOut::new()),
             registry: tokio::sync::Mutex::new(Vec::new()),
             stream: Mutex::new(Stream::default()),
@@ -720,6 +774,7 @@ impl HostSession {
                 .spawn(move || bridge(thread, video_tx, flag, shared))?
         };
         runtime.spawn(pump(Arc::clone(&shared), video_rx));
+        runtime.spawn(pump_audio(Arc::clone(&shared), audio_rx));
         if shared.settings.adaptive_bitrate {
             runtime.spawn(adapt_bitrate(Arc::clone(&shared), shared.stop.subscribe()));
         }
@@ -733,6 +788,7 @@ impl HostSession {
             events,
             local_addr,
             video,
+            audio,
         })
     }
 
@@ -784,6 +840,18 @@ impl HostSession {
         self.shared.ask_keyframe();
     }
 
+    /// What the viewers are told about the audio.
+    pub fn audio_config(&self) -> AudioConfig {
+        self.shared.audio
+    }
+
+    /// The audio thread's counters (zero without audio).
+    pub fn audio_stats(&self) -> HostAudioStats {
+        self.audio
+            .as_ref()
+            .map_or_else(HostAudioStats::default, HostAudioThread::stats)
+    }
+
     /// The stream being sent, if one started.
     pub fn stream_config(&self) -> Option<StreamConfig> {
         lock(&self.shared.stream).config
@@ -825,6 +893,11 @@ impl HostSession {
         let deadline = Instant::now() + timeout;
         self.bridge_stop.store(true, Ordering::SeqCst);
         let _ = self.shared.stop.send(true);
+        // Within one capture poll (20 ms).
+        let audio = self
+            .audio
+            .take()
+            .map_or_else(HostAudioStats::default, HostAudioThread::stop);
 
         let video = match self.bridge.take() {
             None => Ok(HostVideoStats::default()),
@@ -859,7 +932,11 @@ impl HostSession {
         }
         let stats = *lock(&self.shared.stats);
         match video {
-            Ok(video) => Ok(SessionReport { stats, video }),
+            Ok(video) => Ok(SessionReport {
+                stats,
+                video,
+                audio,
+            }),
             Err(ThreadError::DidNotStop(_)) => Err(SessionError::DidNotStop(timeout)),
             Err(e) => Err(SessionError::Video(e)),
         }
@@ -943,6 +1020,25 @@ async fn pump(shared: Arc<Shared>, mut video: async_mpsc::Receiver<VideoEvent>) 
     }
 }
 
+/// Sends what the audio thread encodes, until it stops.
+async fn pump_audio(shared: Arc<Shared>, mut audio: async_mpsc::Receiver<EncodedAudio>) {
+    let mut broadcaster = AudioBroadcaster::new(Arc::clone(&shared.fanout));
+    while let Some(packet) = audio.recv().await {
+        if let Err(e) = broadcaster.send(&packet) {
+            tracing::debug!("an audio packet was not sent: {e}");
+        }
+        lock(&shared.stats).audio = broadcaster.stats();
+    }
+}
+
+/// The audio's bitrate, kept out of the video's budget.
+fn audio_reserve(audio: &AudioConfig) -> u32 {
+    match audio {
+        AudioConfig::Opus(c) => c.bitrate_bps,
+        AudioConfig::Off(_) => 0,
+    }
+}
+
 /// Adapts the bitrate once per [`UPDATE_INTERVAL`] until the session stops.
 async fn adapt_bitrate(shared: Arc<Shared>, mut stop: watch::Receiver<bool>) {
     let mut interval = tokio::time::interval(UPDATE_INTERVAL);
@@ -967,7 +1063,12 @@ async fn adapt_bitrate(shared: Arc<Shared>, mut stop: watch::Receiver<bool>) {
             // so to the pipeline too: a target sent for the old profile just
             // before the change would otherwise stay (a no-op when it did
             // not).
-            let range = bitrate_range(stream.preset, stream.frame_rate);
+            let mut range = bitrate_range(stream.preset, stream.frame_rate);
+            // Video and audio together stay within the preset's maximum.
+            range.max_bps = range
+                .max_bps
+                .saturating_sub(audio_reserve(&shared.audio))
+                .max(range.default_bps);
             control = Some((profile, BitrateController::new(range)));
             let _ = shared.commands.send(VideoCommand::SetBitrate(None));
         }
@@ -1039,7 +1140,15 @@ async fn write_config(
     config: StreamConfig,
     timeout: Duration,
 ) -> Result<(), LeaveReason> {
-    let msg = ControlMessage::StreamConfig(config);
+    write_control(session, ControlMessage::StreamConfig(config), timeout).await
+}
+
+/// Queues a control message, as [`write_config`] does.
+async fn write_control(
+    session: &Session,
+    msg: ControlMessage,
+    timeout: Duration,
+) -> Result<(), LeaveReason> {
     match tokio::time::timeout(timeout, session.send_control(&msg)).await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(_)) => Err(LeaveReason::Disconnected),

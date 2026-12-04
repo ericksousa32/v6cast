@@ -15,12 +15,13 @@ use v6cast_media::codec::{open_decoder, BackendPreference};
 use v6cast_media::Resolution;
 use v6cast_net::fanout::SinkError;
 use v6cast_net::{DatagramSink, GroupToken, NetError, Session};
-use v6cast_protocol::{FrameRate, Preset};
+use v6cast_protocol::{AudioConfig, AudioOff, FrameRate, Preset};
 use v6cast_runtime::source::output_for;
 use v6cast_runtime::{
-    AutoEncoders, BitrateReason, EndReason, HostConfig, HostEvent, HostSession, HostVideo, Picture,
-    RuntimeError, Segment, SessionSettings, SharedClock, SinkWrapper, SyntheticSource, SystemClock,
-    ViewerConfig, ViewerEvent, ViewerSession, ViewerSettings,
+    AudioInput, AudioSetup, AutoEncoders, BitrateReason, EndReason, HostAudio, HostConfig,
+    HostEvent, HostSession, HostVideo, Picture, RuntimeError, ScriptedAudio, Segment,
+    SessionSettings, SharedClock, SinkWrapper, SyntheticSource, SystemClock, ViewerConfig,
+    ViewerEvent, ViewerSession, ViewerSettings,
 };
 
 const TOKEN: &str = "a group token for the tests";
@@ -54,6 +55,10 @@ fn loopback(port: u16) -> SocketAddrV6 {
 /// A host sending the moving synthetic screen at Native 30 fps, software
 /// encoder.
 fn host(settings: SessionSettings) -> HostSession {
+    host_with_audio(settings, AudioSetup::Off(AudioOff::Disabled))
+}
+
+fn host_with_audio(settings: SessionSettings, audio: AudioSetup) -> HostSession {
     let clock: SharedClock = Arc::new(SystemClock);
     let mut config = HostConfig::new(0, GroupToken::new(TOKEN).unwrap(), "test host");
     config.bind = loopback(0);
@@ -72,7 +77,7 @@ fn host(settings: SessionSettings) -> HostSession {
         vec![Segment::moving(Duration::ZERO, SCREEN, 30)],
         output_for(Preset::Native),
     );
-    HostSession::start(&config, settings, video, Box::new(source), clock)
+    HostSession::start_with_audio(&config, settings, video, Box::new(source), clock, audio)
         .expect("host session starts")
 }
 
@@ -143,6 +148,11 @@ fn a_viewer_shows_the_host_stream() {
     };
     assert_eq!((config.width, config.height), (640, 368));
     assert_eq!(viewer.stream_config(), Some(config));
+    // Sent before the StreamConfig, on the same stream.
+    assert_eq!(
+        viewer.audio_config(),
+        Some(AudioConfig::Off(AudioOff::Disabled))
+    );
 
     let first = picture(&viewer);
     assert!(first.keyframe, "the first picture is the joining IDR");
@@ -160,6 +170,63 @@ fn a_viewer_shows_the_host_stream() {
     assert_eq!(host.stats().encoder, Some(v6cast_media::Backend::Software));
     host_event(&host, |e| matches!(e, HostEvent::ViewerLeft { .. }));
     host.stop().unwrap();
+}
+
+/// Scripted audio handed out at a capture's pace: a 10 ms chunk every 10 ms.
+struct RealTime {
+    inner: ScriptedAudio,
+    next: Instant,
+}
+
+impl AudioInput for RealTime {
+    fn recv_timeout(&mut self, timeout: Duration) -> Option<v6cast_media::audio::AudioChunk> {
+        let wait = self.next.saturating_duration_since(Instant::now());
+        if wait > timeout {
+            std::thread::sleep(timeout);
+            return None;
+        }
+        std::thread::sleep(wait);
+        self.next += Duration::from_millis(10);
+        self.inner.recv_timeout(timeout)
+    }
+}
+
+#[test]
+fn the_viewer_is_told_about_the_audio_and_receives_it() {
+    if !ipv6_or_skip() {
+        return;
+    }
+    let audio = HostAudio::new(Box::new(RealTime {
+        inner: ScriptedAudio::tone(20.0, 0),
+        next: Instant::now(),
+    }));
+    let opus = audio.config();
+    let host = host_with_audio(SessionSettings::default(), AudioSetup::On(audio));
+    let viewer = connect(&host, "listener");
+    let ViewerEvent::AudioAnnounced(announced) =
+        viewer_event(&viewer, |e| matches!(e, ViewerEvent::AudioAnnounced(_)))
+    else {
+        unreachable!()
+    };
+    assert_eq!(announced, AudioConfig::Opus(opus));
+    assert_eq!(viewer.audio_config(), Some(announced));
+    // The video is not held up by the audio next to it.
+    let first = picture(&viewer);
+    assert!(first.keyframe);
+    pictures(&viewer, 10);
+    let deadline = Instant::now() + STEP;
+    while viewer.stats().audio_frames < 20 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let report = viewer.stop().unwrap();
+    assert!(
+        report.stats.audio_frames >= 20,
+        "{} audio frames",
+        report.stats.audio_frames
+    );
+    assert_eq!(report.stats.decode.errors, 0);
+    let host_report = host.stop().unwrap();
+    assert_eq!(host_report.audio.queue_drops, 0);
 }
 
 #[test]

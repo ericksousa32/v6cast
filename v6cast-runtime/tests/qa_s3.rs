@@ -208,6 +208,8 @@ impl Viewer {
                 biased;
                 msg = self.session.recv_control() => match msg.expect("control stream") {
                     ControlMessage::StreamConfig(c) => return Got::Config(c),
+                    // Sent before the StreamConfig; S3 has no audio.
+                    ControlMessage::AudioConfig(_) => {}
                     other => panic!("unexpected control message {other:?}"),
                 },
                 datagram = self.session.recv_datagram() => {

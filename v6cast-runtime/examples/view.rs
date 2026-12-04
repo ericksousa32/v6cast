@@ -381,6 +381,9 @@ impl App {
                     );
                     self.stream = Some(c);
                 }
+                ViewerEvent::AudioAnnounced(c) => {
+                    println!("audio: {} (playback comes later)", common::audio_line(&c));
+                }
                 ViewerEvent::Ended(reason) => {
                     println!("the session ended: {reason:?}");
                     self.ended = Some(reason);
