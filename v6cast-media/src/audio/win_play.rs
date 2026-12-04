@@ -1,6 +1,7 @@
 //! WASAPI side of audio playback: a shared-mode render stream on the default
 //! output device, fed from one thread whenever Windows signals room in the
-//! buffer (every 10 ms at the latest).
+//! buffer (every 10 ms at the latest). Before each fill the source is told
+//! the frames still waiting in the buffer plus the stream's latency.
 //!
 //! It asks Windows for 48 kHz stereo 32-bit float with
 //! `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM`, so Windows converts to the device's
@@ -12,6 +13,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use windows::Win32::Media::Audio::{
     eConsole, eRender, IAudioClient, IAudioRenderClient, IMMDeviceEnumerator, MMDeviceEnumerator,
@@ -24,7 +26,7 @@ use super::playback::PlayoutSource;
 use super::win::{
     mix_layout, wanted_format, wasapi, ComThread, Event, Layout, CONVERT_FLAGS, POLL, REOPEN,
 };
-use super::{AudioError, CHANNELS};
+use super::{AudioError, CHANNELS, SAMPLE_RATE};
 
 /// The stream's buffer, in 100 ns units: 20 ms, refilled every 10 ms.
 const BUFFER_100NS: i64 = 200_000;
@@ -120,6 +122,8 @@ struct RenderStream {
     layout: Layout,
     /// Frames the buffer holds.
     size: u32,
+    /// The stream's latency after the buffer (the audio engine's).
+    latency: Duration,
     /// Stereo samples for a device with another layout.
     scratch: Vec<f32>,
 }
@@ -131,7 +135,7 @@ impl RenderStream {
         let (client, layout) = open_default()?;
         // SAFETY: COM calls on an initialized client; the event outlives the
         // stream (it is dropped after the client in `RenderStream`).
-        let (render, size) = unsafe {
+        let (render, size, latency) = unsafe {
             client
                 .SetEventHandle(event.0)
                 .map_err(|e| wasapi("SetEventHandle", &e))?;
@@ -141,7 +145,9 @@ impl RenderStream {
             let render: IAudioRenderClient = client
                 .GetService()
                 .map_err(|e| wasapi("GetService(IAudioRenderClient)", &e))?;
-            (render, size)
+            // In 100 ns units; unknown counts as none.
+            let latency = client.GetStreamLatency().unwrap_or(0).max(0);
+            (render, size, Duration::from_nanos(latency as u64 * 100))
         };
         let mut stream = Self {
             client,
@@ -149,6 +155,7 @@ impl RenderStream {
             event,
             layout,
             size,
+            latency,
             scratch: Vec::new(),
         };
         // A full buffer before the start, as Windows asks.
@@ -178,6 +185,8 @@ impl RenderStream {
         let data = unsafe { self.render.GetBuffer(frames) }.map_err(|e| wasapi("GetBuffer", &e))?;
         let n = frames as usize;
         if !data.is_null() {
+            let queued = Duration::from_secs_f64(f64::from(padding) / f64::from(SAMPLE_RATE));
+            source.heard_after(queued + self.latency);
             let channels = self.layout.channels;
             // SAFETY: WASAPI hands `frames` writable frames of the stream's
             // format (32-bit float, `channels` per frame), valid until

@@ -125,6 +125,12 @@ cannot be played. A host on the same machine (its address is `[::1]` or one of t
 starts the audio muted: the host's capture of the system's audio would send the viewer's sound
 back, an echo that grows.
 
+Every 5 seconds, with the pace, the viewer prints the audio counters and how far the sound lags
+the pictures shown: `sound after picture: +45 ms ±3 (+40 to +52)` (mean, spread, range; negative
+when the sound comes first). It counts the audio delay and the sound device's latency, as the
+device reports it, but not the display's delay, so the real lag is a refresh or two less. It is
+printed while sound plays (also muted); a silent host sends no audio, so the line is then absent.
+
 ### Keys in the window
 
 | Key | What it does |

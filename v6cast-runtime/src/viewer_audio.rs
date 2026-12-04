@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! network task -> JitterBuffer::push      (Opus packets by timestamp)
-//! device thread -> Playout::fill -> JitterBuffer::next -> decode / conceal
+//! device thread -> Playout::fill -> JitterBuffer::next_frame -> decode / conceal
 //!                                -> resample by +-0.2 % at most -> device
 //! ```
 //!
@@ -27,15 +27,18 @@
 //!
 //! The audio is not synchronised to the pictures: pictures are shown as soon
 //! as they are decoded, so the sound comes about the audio delay plus the
-//! device's own buffer (some 50 to 70 ms) after them.
+//! device's own buffer after them. The playout records which host timestamp
+//! is heard when ([`HeardAudio`], the device's delay included when the
+//! backend reports it), so a viewer can measure that offset against the
+//! pictures it shows, both being stamped on the host's one media clock.
 //!
 //! [`ViewerSettings::audio_delay`]: crate::ViewerSettings::audio_delay
 
 use std::any::Any;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use v6cast_media::audio::opus::{OpusDecoder, FRAME_SAMPLES};
 use v6cast_media::audio::playback::{AudioPlayer, PlayoutSource};
@@ -56,6 +59,10 @@ const LEVEL_SMOOTHING: f64 = 0.01;
 const DEADBAND_FRAMES: f64 = 1.0;
 /// Rate correction per frame of level beyond the dead band.
 const PPM_PER_FRAME: f64 = 1000.0;
+
+/// How old a [`HeardAudio`] can be and still describe what plays: the
+/// device asks for samples every 10 to 20 ms.
+const HEARD_FRESH: Duration = Duration::from_millis(100);
 
 const FRAME_US: u64 = 10_000;
 const HALF_FRAME_US: u64 = FRAME_US / 2;
@@ -126,6 +133,8 @@ pub struct JitterBuffer {
     packets: BTreeMap<u64, Vec<u8>>,
     /// Timestamp of the next frame to play; `None` while filling.
     next_ts: Option<u64>,
+    /// Timestamp of the frame last handed out; `None` for silence.
+    current: Option<u64>,
     stats: AudioPlayStats,
 }
 
@@ -138,6 +147,7 @@ impl JitterBuffer {
             target: usize::try_from(frames).unwrap_or(usize::MAX),
             packets: BTreeMap::new(),
             next_ts: None,
+            current: None,
             stats: AudioPlayStats::default(),
         }
     }
@@ -159,6 +169,12 @@ impl JitterBuffer {
 
     pub fn stats(&self) -> AudioPlayStats {
         self.stats
+    }
+
+    /// Host timestamp of the frame [`next_frame`](Self::next_frame) last
+    /// handed out (also a concealed one); `None` after silence.
+    pub fn current(&self) -> Option<u64> {
+        self.current
     }
 
     /// Adds a packet stamped `timestamp_us` (its first sample, host clock).
@@ -188,6 +204,7 @@ impl JitterBuffer {
 
     /// The next 10 ms frame.
     pub fn next_frame(&mut self) -> Next {
+        self.current = None;
         let next = match self.next_ts {
             Some(next) => next,
             None => match self.packets.keys().next() {
@@ -223,6 +240,7 @@ impl JitterBuffer {
             return self.take(ts);
         }
         self.stats.concealed += 1;
+        self.current = Some(next);
         self.next_ts = Some(next + FRAME_US);
         Next::Conceal
     }
@@ -230,8 +248,42 @@ impl JitterBuffer {
     fn take(&mut self, ts: u64) -> Next {
         let data = self.packets.remove(&ts).unwrap_or_default();
         self.next_ts = Some(ts + FRAME_US);
+        self.current = Some(ts);
         self.stats.played += 1;
         Next::Packet(data)
+    }
+}
+
+/// Which audio is heard when: the sample stamped `timestamp_us` (host
+/// clock) comes out of the speakers at `at` (viewer clock), as the device
+/// reported its delay. Muted audio counts as heard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeardAudio {
+    pub timestamp_us: u64,
+    pub at: Instant,
+    /// When the playout wrote that sample.
+    pub recorded_at: Instant,
+}
+
+impl HeardAudio {
+    /// The host timestamp heard at `when`, playing on at the normal rate.
+    pub fn timestamp_at(&self, when: Instant) -> i64 {
+        self.timestamp_us as i64 + signed_us(when, self.at)
+    }
+
+    /// How far the sound lags a picture stamped `picture_us` that is shown
+    /// at `shown_at`, in microseconds: positive when the sound comes after
+    /// the picture, negative when before.
+    pub fn lag_us(&self, picture_us: u64, shown_at: Instant) -> i64 {
+        picture_us as i64 - self.timestamp_at(shown_at)
+    }
+}
+
+/// `a - b` in microseconds, negative when `a` is earlier.
+fn signed_us(a: Instant, b: Instant) -> i64 {
+    match a.checked_duration_since(b) {
+        Some(d) => d.as_micros() as i64,
+        None => -(b.duration_since(a).as_micros() as i64),
     }
 }
 
@@ -240,6 +292,7 @@ impl JitterBuffer {
 pub struct AudioQueue {
     buffer: Mutex<JitterBuffer>,
     muted: Arc<AtomicBool>,
+    heard: Mutex<Option<HeardAudio>>,
 }
 
 impl AudioQueue {
@@ -247,6 +300,7 @@ impl AudioQueue {
         Arc::new(Self {
             buffer: Mutex::new(JitterBuffer::new(delay)),
             muted,
+            heard: Mutex::new(None),
         })
     }
 
@@ -257,6 +311,13 @@ impl AudioQueue {
     pub fn stats(&self) -> AudioPlayStats {
         lock(&self.buffer).stats()
     }
+
+    /// What plays now, when the output pulled sound (not silence) in the
+    /// last 100 ms.
+    pub fn heard(&self) -> Option<HeardAudio> {
+        let heard = (*lock(&self.heard))?;
+        (heard.recorded_at.elapsed() <= HEARD_FRESH).then_some(heard)
+    }
 }
 
 /// Plays an [`AudioQueue`]: decodes, conceals and resamples on the device's
@@ -264,10 +325,17 @@ impl AudioQueue {
 pub struct Playout {
     queue: Arc<AudioQueue>,
     decoder: OpusDecoder,
-    /// Decoded interleaved stereo not yet played.
+    /// Decoded interleaved stereo not yet played, 10 ms segments in a row.
     pending: Vec<f32>,
+    /// Host timestamp of each segment in `pending` (`None`: silence); the
+    /// first may be partly played already.
+    segments: VecDeque<Option<u64>>,
+    /// Frames of the first segment already played and drained.
+    drained: usize,
     /// Read position in `pending`, in frames (fractional while resampling).
     pos: f64,
+    /// Until the next fill is heard, as the output last said.
+    delay: Duration,
     /// Smoothed buffer level, in frames.
     level: f64,
     ppm: f64,
@@ -279,7 +347,10 @@ impl Playout {
             queue,
             decoder,
             pending: Vec::new(),
+            segments: VecDeque::new(),
+            drained: 0,
             pos: 0.0,
+            delay: Duration::ZERO,
             level: 0.0,
             ppm: 0.0,
         }
@@ -289,13 +360,29 @@ impl Playout {
         self.pending.len() / STEREO
     }
 
+    /// Host timestamp of the sample at read position `pos`, when it is not
+    /// silence.
+    fn timestamp_at(&self, pos: f64) -> Option<u64> {
+        let frames = self.drained as f64 + pos;
+        let segment = frames as usize / FRAME_SAMPLES;
+        let into = frames - (segment * FRAME_SAMPLES) as f64;
+        let start = (*self.segments.get(segment)?)?;
+        Some(start + (into * 1e6 / f64::from(SAMPLE_RATE)) as u64)
+    }
+
     /// Decodes (or conceals) the next frame into `pending` and updates the
     /// rate correction.
     fn pull(&mut self) {
-        let (next, level, target, playing) = {
+        let (next, current, level, target, playing) = {
             let mut buffer = lock(&self.queue.buffer);
             let next = buffer.next_frame();
-            (next, buffer.level(), buffer.target(), buffer.playing())
+            (
+                next,
+                buffer.current(),
+                buffer.level(),
+                buffer.target(),
+                buffer.playing(),
+            )
         };
         let samples = match next {
             Next::Packet(data) => match self.decoder.decode(&data) {
@@ -309,12 +396,13 @@ impl Playout {
             Next::Conceal => self.conceal(),
             Next::Silence => Vec::new(),
         };
-        if samples.is_empty() {
-            self.pending
-                .resize(self.pending.len() + FRAME_SAMPLES * STEREO, 0.0);
-        } else {
-            self.pending.extend_from_slice(&samples);
-        }
+        // Exactly one 10 ms segment, whatever came out, so that positions
+        // map to timestamps.
+        let start = self.pending.len();
+        let silent = samples.is_empty();
+        self.pending.extend_from_slice(&samples);
+        self.pending.resize(start + FRAME_SAMPLES * STEREO, 0.0);
+        self.segments.push_back(if silent { None } else { current });
         self.steer(level, target, playing);
     }
 
@@ -348,11 +436,17 @@ impl Playout {
 
 impl PlayoutSource for Playout {
     fn fill(&mut self, out: &mut [f32]) {
+        let now = Instant::now();
         let step = 1.0 + self.ppm * 1e-6;
-        for frame in out.as_chunks_mut::<STEREO>().0 {
+        // The first sample of sound (not silence) and where it is in `out`.
+        let mut first = None;
+        for (i, frame) in out.as_chunks_mut::<STEREO>().0.iter_mut().enumerate() {
             let k = self.pos as usize;
             while k + 1 >= self.pending_frames() {
                 self.pull();
+            }
+            if first.is_none() {
+                first = self.timestamp_at(self.pos).map(|ts| (ts, i));
             }
             let f = (self.pos - k as f64) as f32;
             let (a, b) = (k * STEREO, (k + 1) * STEREO);
@@ -365,9 +459,26 @@ impl PlayoutSource for Playout {
         let used = self.pos as usize;
         self.pending.drain(..used * STEREO);
         self.pos -= used as f64;
+        self.drained += used;
+        while self.drained >= FRAME_SAMPLES && !self.segments.is_empty() {
+            self.segments.pop_front();
+            self.drained -= FRAME_SAMPLES;
+        }
+        if let Some((timestamp_us, i)) = first {
+            let into = Duration::from_secs_f64(i as f64 / f64::from(SAMPLE_RATE));
+            *lock(&self.queue.heard) = Some(HeardAudio {
+                timestamp_us,
+                at: now + self.delay + into,
+                recorded_at: now,
+            });
+        }
         if self.queue.muted.load(Ordering::Relaxed) {
             out.fill(0.0);
         }
+    }
+
+    fn heard_after(&mut self, delay: Duration) {
+        self.delay = delay;
     }
 }
 
@@ -649,6 +760,70 @@ mod tests {
         assert!(s.rate_ppm > 0, "speeds up: {s:?}");
         assert!(s.rate_ppm <= MAX_RATE_PPM as i32);
         assert_eq!(s.overflow_drops, 0, "{s:?}");
+    }
+
+    #[test]
+    fn the_current_timestamp_is_the_frame_handed_out() {
+        let mut b = buffer();
+        for f in [0, 1, 2, 3, 5] {
+            b.push(ts(f), p(f));
+        }
+        assert_eq!(b.current(), None);
+        for f in 0..4 {
+            b.next_frame();
+            assert_eq!(b.current(), Some(ts(f)));
+        }
+        assert_eq!(b.next_frame(), Next::Conceal);
+        assert_eq!(b.current(), Some(ts(4)), "a concealed frame has its slot");
+        b.next_frame();
+        assert_eq!(b.current(), Some(ts(5)));
+        assert_eq!(b.next_frame(), Next::Silence);
+        assert_eq!(b.current(), None);
+    }
+
+    #[test]
+    fn the_playout_records_which_timestamp_is_heard_when() {
+        let queue = AudioQueue::new(DEFAULT_AUDIO_DELAY, Arc::new(AtomicBool::new(false)));
+        let mut playout = Playout::new(Arc::clone(&queue), OpusDecoder::new().unwrap());
+        let start = 5_000_000;
+        let mut out = vec![0.0; 333 * STEREO];
+        // Silence while filling: nothing is heard.
+        playout.fill(&mut out);
+        assert_eq!(queue.heard(), None);
+        for (ts, data) in tone_packets(10, start) {
+            queue.push(ts, data);
+        }
+        playout.heard_after(Duration::from_millis(30));
+        let before = Instant::now();
+        playout.fill(&mut out);
+        let after = Instant::now();
+        let heard = queue.heard().expect("sound plays");
+        // The rest of the 10 ms of silence (147 frames, 3.06 ms) plays
+        // first, then the first packet.
+        assert_eq!(heard.timestamp_us, start, "{heard:?}");
+        let ahead = Duration::from_micros(30_000 + 3_062);
+        assert!(heard.at >= before + ahead && heard.at <= after + ahead + Duration::from_micros(1));
+        // Then 186 frames into the first packet, and 39 into the second.
+        playout.fill(&mut out);
+        assert_eq!(queue.heard().unwrap().timestamp_us, start + 3_875);
+        playout.fill(&mut out);
+        assert_eq!(queue.heard().unwrap().timestamp_us, start + 10_812);
+    }
+
+    #[test]
+    fn the_lag_compares_the_heard_and_the_shown_timestamps() {
+        let at = Instant::now();
+        let heard = HeardAudio {
+            timestamp_us: 1_000_000,
+            at,
+            recorded_at: at,
+        };
+        // 10 ms later the sample stamped 1_010_000 is heard.
+        let shown = at + Duration::from_millis(10);
+        assert_eq!(heard.timestamp_at(shown), 1_010_000);
+        assert_eq!(heard.lag_us(1_050_000, shown), 40_000, "sound after");
+        assert_eq!(heard.lag_us(1_000_000, shown), -10_000, "sound before");
+        assert_eq!(heard.timestamp_at(at - Duration::from_millis(5)), 995_000);
     }
 
     #[test]

@@ -67,7 +67,8 @@ use crate::config::ViewerConfig;
 use crate::error::RuntimeError;
 use crate::frame_gate::{FrameGate, GateStats};
 use crate::viewer_audio::{
-    playable, AudioOutput, AudioPlayStats, AudioQueue, OutputGuard, Playout, DEFAULT_AUDIO_DELAY,
+    playable, AudioOutput, AudioPlayStats, AudioQueue, HeardAudio, OutputGuard, Playout,
+    DEFAULT_AUDIO_DELAY,
 };
 use crate::viewer_video::{
     DecodeStats, DecodeThreadError, Pictures, ReceivedFrame, ViewerVideoThread,
@@ -495,6 +496,14 @@ impl ViewerSession {
 
     pub fn audio_muted(&self) -> bool {
         self.shared.muted.load(Ordering::Relaxed)
+    }
+
+    /// Which host timestamp the speakers play when, while sound plays (also
+    /// muted). Compared with the timestamp of the picture on screen
+    /// ([`HeardAudio::lag_us`]), it tells how far the sound lags the
+    /// pictures.
+    pub fn audio_heard(&self) -> Option<HeardAudio> {
+        lock(&self.shared.audio_queue).as_ref()?.heard()
     }
 
     /// Stops within [`VIEWER_STOP_TIMEOUT`]. See [`ViewerSession::stop_within`].

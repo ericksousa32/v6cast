@@ -240,6 +240,10 @@ fn the_viewer_is_told_about_the_audio_and_receives_it() {
     }
     let peak = played.iter().fold(0f32, |p, s| p.max(s.abs()));
     assert!(peak > 0.3, "the host's tone plays: peak {peak}");
+    // The sound heard and the pictures are stamped on the host's one clock.
+    let heard = viewer.audio_heard().expect("sound is heard");
+    let apart = heard.timestamp_us.abs_diff(first.timestamp_us);
+    assert!(apart < 5_000_000, "{apart} us between sound and picture");
     let report = viewer.stop().unwrap();
     assert!(
         report.stats.audio_frames >= 20,

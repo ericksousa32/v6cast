@@ -26,6 +26,11 @@
 //! absorb the network's jitter (`--mute` starts muted, `--no-audio` does not
 //! open the device). A host on this machine would capture that sound again
 //! and send it back, an echo that grows: the viewer then starts muted.
+//! The audio line also gives how far the sound lags the pictures, measured
+//! on each new picture shown: the host stamps sound and pictures on one
+//! clock, and the sound device says how long its samples take to be heard.
+//! The display's own delay is not counted, so the real lag is about a
+//! refresh or two less.
 
 #[path = "common/mod.rs"]
 mod common;
@@ -309,6 +314,46 @@ impl Pace {
     }
 }
 
+/// How far the sound lags the pictures shown, sampled at each new picture.
+#[derive(Default)]
+struct Lag {
+    count: u32,
+    sum_ms: f64,
+    sum_sq: f64,
+    min_ms: f64,
+    max_ms: f64,
+}
+
+impl Lag {
+    fn record(&mut self, lag_us: i64) {
+        let ms = lag_us as f64 / 1000.0;
+        if self.count == 0 {
+            (self.min_ms, self.max_ms) = (ms, ms);
+        }
+        self.count += 1;
+        self.sum_ms += ms;
+        self.sum_sq += ms * ms;
+        self.min_ms = self.min_ms.min(ms);
+        self.max_ms = self.max_ms.max(ms);
+    }
+
+    /// The lag since the last call (mean, spread, range), if measured.
+    fn take(&mut self) -> Option<String> {
+        if self.count == 0 {
+            return None;
+        }
+        let n = f64::from(self.count);
+        let mean = self.sum_ms / n;
+        let spread = (self.sum_sq / n - mean * mean).max(0.0).sqrt();
+        let text = format!(
+            "{mean:+.0} ms ±{spread:.0} ({:+.0} to {:+.0})",
+            self.min_ms, self.max_ms
+        );
+        *self = Self::default();
+        Some(text)
+    }
+}
+
 /// What the window shows about the stream.
 #[derive(Default)]
 struct Shown {
@@ -337,6 +382,10 @@ struct App {
     decodes: Decodes,
     /// A picture was uploaded and not shown yet.
     fresh: bool,
+    /// Host timestamp of the picture uploaded last.
+    uploaded_us: Option<u64>,
+    /// How far the sound lags the pictures shown.
+    lag: Lag,
     /// The display's refresh rate, when the system says.
     display_hz: Option<f64>,
     ended: Option<EndReason>,
@@ -367,6 +416,7 @@ impl App {
         self.arrived.record(picture.received_at);
         self.decodes.record(&picture);
         self.fresh = true;
+        self.uploaded_us = Some(picture.timestamp_us);
         if let Some(gpu) = &mut self.gpu {
             gpu.renderer.upload(&picture.frame);
         }
@@ -467,6 +517,17 @@ impl App {
                     if s.audio_muted { ", muted" } else { "" }
                 );
             }
+            if let Some(lag) = self.lag.take() {
+                println!("  sound after picture: {lag}, display delay not counted");
+            }
+        }
+    }
+
+    /// Compares the sound heard now with the picture just shown.
+    fn measure_lag(&mut self, shown_at: Instant) {
+        let heard = self.viewer.as_ref().and_then(ViewerSession::audio_heard);
+        if let (Some(heard), Some(picture_us)) = (heard, self.uploaded_us) {
+            self.lag.record(heard.lag_us(picture_us, shown_at));
         }
     }
 
@@ -642,7 +703,9 @@ impl ApplicationHandler<Wake> for App {
             WindowEvent::RedrawRequested => {
                 let presented = self.gpu.as_mut().is_some_and(Gpu::draw);
                 if presented && std::mem::take(&mut self.fresh) {
-                    self.presented.record(Instant::now());
+                    let now = Instant::now();
+                    self.presented.record(now);
+                    self.measure_lag(now);
                 }
             }
             WindowEvent::KeyboardInput {
@@ -856,6 +919,8 @@ fn main() -> ExitCode {
         presented: Pace::default(),
         decodes: Decodes::default(),
         fresh: false,
+        uploaded_us: None,
+        lag: Lag::default(),
         display_hz: None,
         ended: None,
         error: None,

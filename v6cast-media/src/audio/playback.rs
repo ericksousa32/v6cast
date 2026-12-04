@@ -6,11 +6,15 @@
 //! ([`SAMPLE_RATE`](super::SAMPLE_RATE), [`CHANNELS`](super::CHANNELS)) from
 //! a [`PlayoutSource`] whenever the device wants more. The system converts
 //! them to the device's format. The source decides what to play: it must
-//! answer at once, with silence when it has nothing.
+//! answer at once, with silence when it has nothing. Before each fill the
+//! backend tells it, when it can, how long until that fill is heard
+//! ([`PlayoutSource::heard_after`]).
 //!
 //! The stream follows no device change: it plays on the device that was the
 //! default when it opened. On Windows a stream whose device goes away is
 //! opened again on the new default.
+
+use std::time::Duration;
 
 use super::AudioError;
 
@@ -20,6 +24,13 @@ pub trait PlayoutSource: Send + 'static {
     /// Fills `out` (interleaved stereo, an even length) with the next
     /// samples.
     fn fill(&mut self, out: &mut [f32]);
+
+    /// Called right before [`fill`](Self::fill) by a backend that knows it:
+    /// how long until the first sample of that fill is heard (the samples
+    /// already queued in the stream plus the device's own latency).
+    fn heard_after(&mut self, delay: Duration) {
+        let _ = delay;
+    }
 }
 
 /// A running output stream. Dropping it stops the stream.

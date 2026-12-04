@@ -1,9 +1,11 @@
 //! PipeWire side of audio playback: one output stream, which PipeWire links
 //! to the default sink, on its own thread and main loop. The process
-//! callback asks the source for exactly the frames PipeWire requests.
+//! callback asks the source for exactly the frames PipeWire requests, after
+//! telling it the stream's delay to the device.
 
 use std::sync::mpsc;
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use pipewire as pw;
 use pw::properties::properties;
@@ -11,7 +13,7 @@ use pw::spa;
 
 use super::linux::format_pod;
 use super::playback::PlayoutSource;
-use super::{AudioError, CHANNELS};
+use super::{AudioError, CHANNELS, SAMPLE_RATE};
 
 fn pw_err(e: pw::Error) -> AudioError {
     AudioError::PipeWire(e.to_string())
@@ -71,6 +73,18 @@ struct State {
     scratch: Vec<f32>,
 }
 
+/// How long until the next sample written is heard: the stream's delay to
+/// the device (all filters on the path) plus what is still queued in it.
+fn delay(time: &pw::stream::Time) -> Option<Duration> {
+    let rate = time.rate();
+    if rate.denom == 0 {
+        return None;
+    }
+    let device = time.delay().max(0) as f64 * f64::from(rate.num) / f64::from(rate.denom);
+    let queued = (time.queued() as usize / STRIDE) as f64 / f64::from(SAMPLE_RATE);
+    Some(Duration::from_secs_f64(device + queued))
+}
+
 type Ready = Result<pw::channel::Sender<()>, AudioError>;
 
 fn run(source: Box<dyn PlayoutSource>, ready: &mpsc::Sender<Ready>) -> Result<(), AudioError> {
@@ -96,6 +110,9 @@ fn run(source: Box<dyn PlayoutSource>, ready: &mpsc::Sender<Ready>) -> Result<()
     let _listener = stream
         .add_local_listener_with_user_data(state)
         .process(|stream, state| {
+            if let Some(delay) = stream.time().ok().and_then(|t| delay(&t)) {
+                state.source.heard_after(delay);
+            }
             let Some(mut buffer) = stream.dequeue_buffer() else {
                 return;
             };

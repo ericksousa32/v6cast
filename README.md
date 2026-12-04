@@ -460,15 +460,28 @@ cannot show evenly on a 144 Hz display (each picture stays 2 or 3 refreshes); a 
 refresh rate (G-SYNC, FreeSync) or 120 Hz fixes that.
 
 The viewer plays the host's audio on the default output device, 40 ms behind to absorb the
-network's jitter (some 50 to 70 ms after the pictures, which are shown as soon as they are
-decoded). `M` mutes and unmutes it, `--mute` starts muted, and `--no-audio` does not open the
+network's jitter, so it comes after the pictures, which are shown as soon as they are decoded.
+`M` mutes and unmutes it, `--mute` starts muted, and `--no-audio` does not open the
 sound device. When the host runs on the same machine, the viewer starts muted: the host's capture
 of the system's audio would take the viewer's sound and send it back, an echo that grows. Unmute
 with `M` when the host shares a window's own audio, or with headphones on a machine whose host
 captures the speakers only. Every 5 seconds the terminal adds the audio: frames played,
 concealed (lost), skipped, late, the times it ran dry (also when the host's sound pauses: a
 silent host sends nothing), the audio buffered and the playback rate correction, in parts per
-million, that keeps the delay steady although the two sound cards' clocks differ.
+million, that keeps the delay steady although the two sound cards' clocks differ. A second line
+gives how far the sound lags the pictures (`sound after picture: +45 ms ±3 (+40 to +52)`),
+measured at each new picture shown: the host stamps sound and pictures on one clock, and the sound
+device reports how long its samples take to be heard. The display's own delay (a refresh or two
+between drawing a picture and seeing it) is not counted, so the real lag is that much smaller.
+Broadcast guidelines put sound lagging the picture by up to about 60 ms as unnoticeable, and over
+125 ms as noticeable.
+
+To check the sync end to end, play an audio–video sync test video on the host (a flash with a beep
+every second; search for "audio video sync test") and watch it in the viewer: the flash and the
+beep should seem to come together, and the line above should stay well under 100 ms. For a
+number that covers everything (the host's capture, the network, the display), film the viewer's
+screen and speaker with a phone in slow motion and count the frames between a flash and its beep
+(at 240 fps a frame is about 4 ms).
 
 What to check on a first test: the picture appears within a second or two of connecting; the
 frame rate in the title stays at the host's (30 or 60); a preset change on the host shows a
