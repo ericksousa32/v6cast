@@ -271,6 +271,7 @@ impl HostVideo {
             self.preset = preset;
         }
         if rate != self.frame_rate {
+            source.set_frame_rate(rate);
             // Start after the last tick of any pacer, so timestamps keep
             // increasing, and hand the new pacer the frame to send.
             let after = self.last_tick.map_or(now, |last| {

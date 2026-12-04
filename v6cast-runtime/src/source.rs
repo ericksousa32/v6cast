@@ -4,7 +4,8 @@
 //! pacing thread polls it at every tick and keeps the newest frame. Two
 //! sources exist:
 //!
-//! * [`ScreenCapture`], the portal + PipeWire capture of `v6cast-media`;
+//! * [`ScreenCapture`], the capture of `v6cast-media` (portal + PipeWire on
+//!   Linux, Desktop Duplication or Windows Graphics Capture on Windows);
 //! * [`SyntheticSource`], a scripted source for tests and demos. It follows
 //!   a [`ManualClock`](crate::ManualClock) or the system clock and behaves
 //!   like a compositor: a moving picture sends frames at its own rate, a
@@ -18,7 +19,7 @@
 use std::time::{Duration, Instant};
 
 use v6cast_media::capture::{CaptureError, CapturedFrame, MediaEpoch, OutputSize, ScreenCapture};
-use v6cast_media::{Alignment, Preset, Resolution, YuvFrame};
+use v6cast_media::{Alignment, FrameRate, Preset, Resolution, YuvFrame};
 
 use crate::clock::SharedClock;
 
@@ -31,6 +32,11 @@ pub trait VideoSource: Send {
 
     /// Size the following frames are scaled to (a preset change).
     fn set_output(&mut self, output: OutputSize);
+
+    /// The stream's frame rate: a source that sends more frames than that
+    /// may stop converting the ones the pacer would drop. The default does
+    /// nothing.
+    fn set_frame_rate(&mut self, _rate: FrameRate) {}
 }
 
 /// True for capture errors that concern one buffer, after which the capture
@@ -65,6 +71,10 @@ impl VideoSource for ScreenCapture {
 
     fn set_output(&mut self, output: OutputSize) {
         ScreenCapture::set_output(self, output);
+    }
+
+    fn set_frame_rate(&mut self, rate: FrameRate) {
+        self.set_max_rate(Some(rate));
     }
 }
 

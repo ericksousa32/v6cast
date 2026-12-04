@@ -13,7 +13,7 @@ v6cast is being built in four stages (see the technical plan in the issue tracke
 |-------|-------|--------|
 | 1 | Network engine: wire format, QUIC over IPv6, group-token auth, IPv6 discovery, telemetry | Done; validated between a Fedora host and a Windows viewer on different networks over the internet (the host behind IPv4 CGNAT, direct IPv6) |
 | 2A | Media pipeline on Linux: capture, scaling, H.264 encode/decode, rendering, conditional audio | Code done and tested in a container; live capture not yet tested on a real session |
-| 2B | Hardware H.264 and capture on Windows (NVIDIA, Intel, AMD) | In progress: the Windows viewer decodes with the GPU (Media Foundation, DXVA), measured correct on AMD and NVIDIA with `codec_check`; the encoder selection picks the main GPU's Media Foundation encoder, but no Windows program encodes yet because Windows capture is not written. See [Windows hardware acceleration](docs/windows-hardware-acceleration.md) |
+| 2B | Hardware H.264 and capture on Windows (NVIDIA, Intel, AMD) | In progress: the Windows viewer decodes with the GPU (Media Foundation, DXVA) and the encoder selection picks the main GPU's Media Foundation encoder, both measured correct on AMD and NVIDIA with `codec_check`; Windows capture (Desktop Duplication for a monitor, Windows Graphics Capture for a window) works in `codec_check` on Windows 10; the host is not yet tested end to end. See [Windows hardware acceleration](docs/windows-hardware-acceleration.md) |
 | 3 | Runtime: connects the network engine to the media pipeline | S0–S5 merged in dev (host pipeline, host and viewer sessions, host and view programs); S6 (bitrate control) in review; S7 (audio) pending |
 | 4 | Graphical interface | Not implemented |
 
@@ -176,9 +176,12 @@ The `v6cast-media` crate (Linux, Stage 2A) contains these modules:
   [`vendor/README.md`](vendor/README.md) for the patches and the reasons).
 - **Renderer** (`render`): a wgpu renderer that draws I420 frames centred, aspect ratio
   kept, on black.
-- **Capture** (`capture`, feature `pipewire`): a monitor or a window through the XDG Desktop
-  Portal (ScreenCast) and PipeWire. Frames are delivered as scaled I420 with monotonic
-  timestamps; frames the consumer cannot take are dropped and counted.
+- **Capture** (`capture`): on Linux (feature `pipewire`), a monitor or a window through the
+  XDG Desktop Portal (ScreenCast) and PipeWire. On Windows, a monitor through DXGI Desktop
+  Duplication (no border) and a window through Windows Graphics Capture (Windows 10 draws a
+  yellow border around it; Windows 11 lets v6cast turn it off). Frames are delivered as
+  scaled I420 with monotonic timestamps; frames the consumer cannot take are dropped and
+  counted.
 - **Audio** (`audio`, feature `pipewire`): a monitor shares the system output (loopback of
   the default sink). A window shares only its application's audio when that can be found;
   otherwise the stream carries silence and no error is raised.
@@ -312,12 +315,15 @@ What it does not cover:
 
 Two programs in `v6cast-runtime/examples` run a real session until the interface exists:
 
-- `host` (Linux, Wayland): shares a monitor or a window through the portal;
+- `host` (Linux with Wayland, and Windows): shares a monitor or a window;
 - `view` (Linux and Windows): shows a host's stream in a window.
 
 Both read the group token from `--token` or, better (it then stays out of the shell history),
 from the `V6CAST_TOKEN` environment variable. It must be the same secret on every machine, at
 least 16 bytes long.
+
+[Command reference](docs/commands.md) lists every option and command of these programs (and of
+`codec_check` and the Linux test programs), with examples for Linux and Windows.
 
 ### On the Fedora host
 
@@ -341,10 +347,14 @@ of the adaptive control, and every 5 seconds:
   (openh264)`), the bitrate sent and its target (`auto` or `fixed`);
 - the capture pace: frames captured per second, those replaced before a tick could send
   them, frames sent twice (a still screen) and late ticks (the encoder did not keep up);
-- what PipeWire delivers: buffers per second, their kind (`MemFd`, `DmaBuf`...), the frame
-  rate negotiated with the compositor, and how long the conversion to I420 takes (mean and
-  longest). Fewer buffers than the screen draws means the compositor sends fewer; a
-  conversion near 16 ms or more means v6cast cannot keep 60 fps;
+- what the capture delivers (`portal + PipeWire` on Linux, `Desktop Duplication` or `Windows
+  Graphics Capture` on Windows): buffers per second, their kind (`MemFd`, `DmaBuf`...), the
+  frame rate negotiated with the compositor (Linux), how many are converted per second
+  (on Windows, about 64 for 60 fps: Windows delivers far more, see below), and how long the
+  conversion to I420 takes (mean and longest; on Windows it includes the copy from the GPU,
+  shown on its own).
+  Fewer buffers than the screen draws means the compositor sends fewer; a conversion near
+  16 ms or more means v6cast cannot keep 60 fps;
 - each viewer's round trip, loss and jitter.
 
 Type a line to act on the stream: `720p 30`, `1080p 60`, `1440p 60` or `native 30` change the
@@ -359,6 +369,34 @@ the periodic IDR (2 s by default, 1 to 10 s), `--software` uses openh264 only.
 for example, the compositor draws 75 frames a second and v6cast sends 60, so one frame in five
 is skipped and fast motion stutters; the capture line shows it as about 15 frames replaced a
 second. v6cast sends 30 or 60 fps only.
+
+### On a Windows host
+
+Download `host.exe` from the `v6cast-host-windows` artifact of the latest CI run (GitHub,
+Actions tab), or build it with `cargo build --release -p v6cast-runtime --example host`. Open
+the UDP port in the Windows firewall (see [Network setup](#network-setup)), then, in
+PowerShell:
+
+```powershell
+$env:V6CAST_TOKEN = 'a long secret shared with the group'
+.\host.exe --port 47600                        # the primary monitor, 1080p60
+.\host.exe --list-sources                      # numbered monitors and windows
+.\host.exe --source 2                          # the second entry of the list
+.\host.exe --source "firefox" --preset 720p    # the window whose title contains "firefox"
+```
+
+Windows has no sharing dialog like the Linux portal: without `--source` the host shares the
+primary monitor. A monitor is captured with Desktop Duplication, which draws nothing on the
+screen; a window with Windows Graphics Capture, around which Windows 10 draws a yellow border
+(Windows 11 lets v6cast turn it off). A rotated monitor, or one Desktop Duplication cannot
+open, falls back to Windows Graphics Capture, and the host says so. The picture is black while
+Windows shows a UAC prompt or the lock screen, and for video protected against copying; a
+minimized window sends nothing until it is restored. Windows sends a frame for every screen
+update and pointer move, often over 200 a second; the host reads and converts only the newest
+image when a frame is due, so the capture costs CPU for the frames it sends. The host encodes
+with the main GPU's Media Foundation encoder, or openh264 if there is none.
+
+The rest works as on Linux: the same lines every 5 seconds, the same commands.
 
 ### On the Windows viewer
 
@@ -425,9 +463,9 @@ Run PowerShell as administrator. Allow the v6cast program, or the UDP port:
 New-NetFirewallRule -DisplayName "v6cast (UDP PORT)" -Direction Inbound `
   -Protocol UDP -LocalPort PORT -Profile Private -Action Allow
 
-# Or allow one program (the v6cast.exe path is an example; the binary is not built yet):
-New-NetFirewallRule -DisplayName "v6cast" -Direction Inbound `
-  -Program "C:\path\to\v6cast.exe" -Protocol UDP -Profile Private -Action Allow
+# Or allow one program (the path is an example; use where you saved host.exe):
+New-NetFirewallRule -DisplayName "v6cast host" -Direction Inbound `
+  -Program "C:\path\to\host.exe" -Protocol UDP -Profile Private -Action Allow
 ```
 
 Use the `Private` profile for home networks. Only use `Public` if you understand the risk.
@@ -453,15 +491,13 @@ The menu names depend on the router, so follow its own documentation.
   late.
 - **No overlay fallback.** If IPv6 is not reachable end to end, v6cast does not connect.
   There is no relay or alternative transport.
-- **No Windows host yet.** On Windows the encoder selection picks the Media Foundation hardware
-  encoder of the main GPU (openh264 if it is missing or fails), but there is no Windows capture,
-  so no program encodes there yet; `codec_check` checks that choice. Only the main GPU's encoder
-  is used: NVIDIA's did not start on a GPU that drives no display. See
-  [Windows hardware acceleration](docs/windows-hardware-acceleration.md).
+- **The Windows host has not yet run end to end on a real machine.** Windows capture works in
+  `codec_check` on Windows 10 (both methods), but the host with a viewer is still to be tested. Only the main GPU's encoder is used: NVIDIA's did
+  not start on a GPU that drives no display. A captured window shows a yellow border on
+  Windows 10. See [Windows hardware acceleration](docs/windows-hardware-acceleration.md).
 - **No application yet.** Only the `host` and `view` test programs exist; the interface is
-  Stage 4. Windows can only view (no Windows capture, Stage 2B) and there is no audio (S7). The
-  Windows firewall example refers to a `v6cast.exe` that does not exist yet; a Windows viewer
-  needs no inbound rule.
+  Stage 4. There is no audio (S7). A Windows viewer needs no inbound firewall rule; a
+  Windows host does.
 - **The bitrate adapts, the size does not.** When the encoder cannot keep the frame rate
   (openh264 at large sizes), the host says so but does not lower the preset itself.
 

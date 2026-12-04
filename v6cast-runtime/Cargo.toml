@@ -41,6 +41,7 @@ pipewire = ["v6cast-media/pipewire"]
 name = "host_pipeline"
 required-features = ["pipewire"]
 
+# No required feature: on Linux the host needs `pipewire` to capture (and
+# says so when it is missing); on Windows it captures without any feature.
 [[example]]
 name = "host"
-required-features = ["pipewire"]

@@ -10,10 +10,13 @@
 //! the encoder the programs pick automatically, Microsoft's software encoder
 //! and openh264 (as a reference), then decodes
 //! the streams they made with DXVA on every GPU, Microsoft's software
-//! decoder and openh264. Elsewhere only openh264 is checked.
+//! decoder and openh264. Last, it captures the primary monitor for a few
+//! seconds with Desktop Duplication and with Windows Graphics Capture, as
+//! the host does. Elsewhere only openh264 is checked.
 //!
 //! The log holds no user or computer name.
 
+mod capture;
 mod cases;
 mod diagnose;
 mod pattern;
@@ -91,6 +94,11 @@ fn run_case(args: &[String]) {
     let num = |k: &str| get(k).parse::<u32>().unwrap_or(0);
     match kind.as_str() {
         "inventory" => cases::run_inventory(),
+        "capture" => capture::run_capture(
+            &get("method"),
+            &get("subject"),
+            get("seconds").parse().unwrap_or(3.0),
+        ),
         "swstreams" => cases::run_sw_streams(Path::new(&get("dir"))),
         "decode" => cases::run_decode(
             &get("decoder"),
@@ -471,6 +479,9 @@ fn item_of(r: (u32, u32), fps: u32, profile: &str) -> String {
     format!("{}x{} {fps} {p}", r.0, r.1)
 }
 
+/// How long each capture method is measured.
+const CAPTURE_SECONDS: u32 = 3;
+
 fn orchestrate(o: &Options) {
     let started = Instant::now();
     let (when, stamp) = utc_now();
@@ -839,6 +850,31 @@ fn orchestrate(o: &Options) {
             );
         }
     }
+    // 6. Screen capture of the primary monitor, with each method.
+    if cfg!(windows) {
+        for method in ["dda", "wgc"] {
+            let subject = format!("capture {}", capture::method_name(method));
+            log.line(&format!(
+                "== {subject} (primary monitor, {CAPTURE_SECONDS} s)"
+            ));
+            log.line("  (move the mouse or keep a video playing on the primary monitor meanwhile)");
+            let args = vec![
+                "capture".to_string(),
+                format!("method={method}"),
+                format!("seconds={CAPTURE_SECONDS}"),
+                format!("subject={subject}"),
+            ];
+            run_child(
+                &mut log,
+                &mut rec,
+                &args,
+                Duration::from_secs(30),
+                &subject,
+                "primary monitor",
+            );
+        }
+    }
+
     if o.keep_streams {
         log.line("(test streams kept in the temp directory)");
     } else {
@@ -882,9 +918,12 @@ fn summary(log: &mut Log, rec: &Records, chosen: &[(String, String, String)]) {
             counts.get("INFO").unwrap_or(&0)
         ));
     }
-    log.line("== Verdict per encoder and decoder");
+    log.line("== Verdict per encoder, decoder and capture method");
     for subject in &subjects {
-        if !(subject.starts_with("encoder") || subject.starts_with("decoder")) {
+        if !["encoder", "decoder", "capture"]
+            .iter()
+            .any(|p| subject.starts_with(p))
+        {
             continue;
         }
         let fails: Vec<&Check> = rec

@@ -7,23 +7,35 @@ repository knows what exists, what does not, and what is needed to continue.
 
 Stage 2B is **in progress**. A Media Foundation backend exists in code (`v6cast_media::mf`) and
 is measured on real GPUs with `codec_check` (below) before it is wired into the programs, in
-this order: hardware decode in the viewer, then hardware encode, then Windows capture (Windows
-Graphics Capture).
+this order: hardware decode in the viewer, then hardware encode, then Windows capture (Desktop
+Duplication and Windows Graphics Capture).
 
 - **Decode: in use.** On Windows, `open_decoder` gives the viewer Microsoft's H.264 decoder with
   DXVA on the first real GPU in DXGI order (the GPU of the main display comes first; Microsoft's
   Basic Render Driver is never used). It is opened at the first SPS of 320x192 or larger; smaller
   streams, a GPU that refuses DXVA and any decoding error go to openh264, as on VA-API. Pictures
   are copied to system memory and drawn by the same wgpu renderer as before.
-- **Encode: in the encoder selection, not yet in a program.** On Windows, `open_encoder` opens the
+- **Encode: in the encoder selection, used by the Windows host.** On Windows, `open_encoder` opens the
   first hardware H.264 encoder MFT of the same GPU (the main display's), fed from Direct3D 11
   textures that the backend fills (system memory if the encoder refuses them), Main with CABAC
   by default and Baseline on request. A missing encoder, one that does not open and any encoding
   error go to openh264, as on VA-API. No minimum size: AMD's and NVIDIA's encoders passed down
   to 176x144. Other GPUs are not tried: NVIDIA's encoder did not start on a GTX 1060 that drives
-  no display next to an AMD primary. No Windows program encodes yet, as there is no Windows
-  capture; `codec_check` runs this choice as its "automatic choice" case.
-- **Capture: not written.**
+  no display next to an AMD primary. `codec_check` runs this choice as its "automatic choice"
+  case.
+- **Capture: measured with `codec_check` on Windows 10 (GTX 1060); the host not yet run end to
+  end.** `ScreenCapture` captures a monitor with
+  DXGI Desktop Duplication, on a Direct3D 11 device of the GPU that drives it, and draws the
+  pointer in itself; Windows draws nothing on the screen. A window, a rotated monitor and a
+  monitor Desktop Duplication cannot open go to Windows Graphics Capture, which shows a yellow
+  border on Windows 10 (Windows 11 lets the capture turn it off). Either way the BGRA texture is
+  copied to memory and converted to I420 on the CPU, as on Linux, so the GPU that draws the
+  monitor does not have to be the encoder's. The `host` program picks the source with
+  `--source` (number or window title, see `--list-sources`); the primary monitor by default.
+  Windows sends a frame for every screen update and every pointer move (over 200 a second while
+  the mouse moves, on a 90 Hz monitor), so the host limits the capture to its frame rate: each
+  new image is still copied on the GPU, but only the newest is read into memory and converted
+  when a frame is due, about 64 a second for 60 fps.
 
 Testers lined up: an AMD Radeon RX 9060 XT and an NVIDIA GeForce GTX 1060 6GB in one PC, and an
 NVIDIA GeForce RTX 3060.
@@ -32,7 +44,9 @@ NVIDIA GeForce RTX 3060.
 
 - **Windows decoding with DXVA** (Media Foundation), in the viewer, with openh264 as fallback.
 - **Windows hardware encoding** (Media Foundation) chosen by `open_encoder`, with openh264 as
-  fallback; checked with `codec_check`, waiting for Windows capture to be used by a program.
+  fallback; checked with `codec_check`, used by the Windows host.
+- **Windows capture** for the host, in code: Desktop Duplication for a monitor, Windows
+  Graphics Capture for a window; `codec_check` captures the primary monitor with both.
 - **Linux with VA-API** (AMD and Intel), behind the opt-in `vaapi` feature of `v6cast-media`.
   Tested in a container on an AMD GPU; see the [media pipeline](../README.md#media-pipeline).
 - **Software H.264 with openh264** on all platforms, including Windows. It is built from the
@@ -54,7 +68,8 @@ NVIDIA GeForce RTX 3060.
 - **`MfDecoder`**: Microsoft's H.264 decoder MFT, with DXVA on a chosen adapter or in software,
   low-latency mode, NV12 read back and cropped to the SPS size.
 - Not done: no direct NVENC/AMF/Quick Sync SDKs (Media Foundation reaches the same hardware
-  through the vendors' MFTs), no Windows capture yet.
+  through the vendors' MFTs). Capture is in `v6cast_media::capture` (its Windows part also uses
+  `unsafe` code).
 
 ## 4. codec_check
 
@@ -89,8 +104,17 @@ The log holds no user or computer name.
   works, one more probe in Baseline (CAVLC) narrows it down.
 - The lowest-quality frames of each encode (frame, PSNR, IDR or not, size), and for the
   Media Foundation decoders the part of the decode time spent copying pictures to system memory.
+- Screen capture: the primary monitor for 3 s with Desktop Duplication, then with Windows
+  Graphics Capture (its yellow border shows meanwhile on Windows 10): whether each starts,
+  frames received, captured size against the monitor's mode, the time to copy each image from
+  the GPU and convert it, frames converted against frames Windows delivered under the host's
+  60 fps limit, the share of a CPU core the capture thread uses, and whether the picture is
+  black. Move the mouse or play a video
+  meanwhile; Windows sends a frame only when something changes. Only the monitor's device name
+  (`\\.\DISPLAY1`) reaches the log, never a window title.
 - A second DXGI entry for the same card, or a transform listed twice, is checked only once.
-- A summary of every check (OK, WARN, FAIL, INFO) and a verdict per encoder and decoder.
+- A summary of every check (OK, WARN, FAIL, INFO) and a verdict per encoder, decoder and
+  capture method.
 
 Run it from a folder you can write to, with no other GPU-heavy program open:
 
@@ -145,9 +169,10 @@ The H.264 abstraction in `v6cast-media` already supports more backends:
 `open_encoder` and `open_decoder` choose a backend from a `BackendPreference`, and
 `FallbackEncoder` and `FallbackDecoder` switch to software when a hardware backend fails.
 The Media Foundation decoder and the main GPU's hardware encoder are in that choice (Windows
-`hardware_caps`); what is left is Windows capture (Windows Graphics Capture), so that a Windows
-host encodes, and then feeding captured textures to the encoder without the copy through
-system memory.
+`hardware_caps`), and the Windows host captures with Desktop Duplication and Windows Graphics
+Capture. What is left is testing the Windows host on real machines, and then, if the copy
+through system memory shows in the measurements, feeding captured textures to the encoder on
+the GPU (only when the captured monitor and the encoder share a GPU).
 
 What is needed:
 

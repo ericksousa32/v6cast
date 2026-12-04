@@ -193,6 +193,7 @@ fn run(
     events: SyncSender<VideoEvent>,
     snapshot: SharedSnapshot,
 ) -> ThreadResult {
+    source.set_frame_rate(video.profile().1);
     loop {
         *snapshot.lock().unwrap_or_else(|p| p.into_inner()) = snapshot_of(&video);
         if !apply_commands(&commands, &mut video, source.as_mut(), &clock) {
@@ -517,6 +518,45 @@ mod tests {
             thread.stop(),
             Err(ThreadError::Capture(CaptureError::Closed))
         ));
+    }
+
+    #[test]
+    fn the_source_learns_the_frame_rate_at_start_and_on_a_change() {
+        struct Rates(Arc<Mutex<Vec<FrameRate>>>);
+        impl VideoSource for Rates {
+            fn poll(&mut self) -> Result<Option<CapturedFrame>, CaptureError> {
+                Ok(None)
+            }
+            fn set_output(&mut self, _output: OutputSize) {}
+            fn set_frame_rate(&mut self, rate: FrameRate) {
+                self.0.lock().unwrap().push(rate);
+            }
+        }
+        let rates = Arc::new(Mutex::new(Vec::new()));
+        let clock = ManualClock::new();
+        let shared: SharedClock = Arc::new(clock.clone());
+        let video = HostVideo::new(
+            &host_config(Preset::P720, FrameRate::Fps30),
+            clock.epoch_now(),
+            Box::new(FakeEncoders::default()),
+            clock.now(),
+        );
+        let source = Box::new(Rates(Arc::clone(&rates)));
+        let thread = HostVideoThread::spawn(video, source, shared).unwrap();
+        // A preset change alone does not repeat the rate.
+        thread.send(VideoCommand::SetProfile(Preset::P1080, FrameRate::Fps30));
+        thread.send(VideoCommand::SetProfile(Preset::P1080, FrameRate::Fps60));
+        let give_up = Instant::now() + WAIT;
+        while rates.lock().unwrap().len() < 2 {
+            assert!(Instant::now() < give_up, "{:?}", rates.lock().unwrap());
+            clock.advance(Duration::from_millis(40));
+            std::thread::yield_now();
+        }
+        drop(thread);
+        assert_eq!(
+            *rates.lock().unwrap(),
+            vec![FrameRate::Fps30, FrameRate::Fps60]
+        );
     }
 
     #[test]

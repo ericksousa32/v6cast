@@ -7,10 +7,12 @@
 //!   openh264 software fallback.
 //! * `vaapi` (Linux, `vaapi` feature): VA-API hardware H.264 encode and decode.
 //! * `mf` (Windows): Media Foundation H.264 encode and decode on a chosen GPU.
-//!   The only module with `unsafe` code (COM and Direct3D 11 calls).
+//!   With the Windows part of [`capture`], the only code with `unsafe` (COM,
+//!   WinRT, DXGI and Direct3D 11 calls).
 //! * [`render`]: wgpu renderer with an aspect-ratio-preserving viewport.
 //! * [`capture`]: monitor and window capture (Linux portal + PipeWire with the
-//!   `pipewire` feature), delivering scaled I420 frames with monotonic timestamps.
+//!   `pipewire` feature; Windows Desktop Duplication and Windows Graphics
+//!   Capture), delivering scaled I420 frames with monotonic timestamps.
 //! * [`audio`]: conditional audio (system loopback for a monitor, the window's
 //!   application only for a window, silence when that is not possible).
 
