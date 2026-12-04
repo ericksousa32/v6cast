@@ -141,8 +141,8 @@ fn main() -> ExitCode {
     };
     let info = capture.info().clone();
     println!(
-        "granted: {:?}, PipeWire node {}, portal size {:?}",
-        info.source, info.node_id, info.size
+        "granted: {:?} via {}, PipeWire node {:?}, portal size {:?}",
+        info.source, info.method, info.node_id, info.size
     );
 
     let h264_path = args.out.join("capture.h264");

@@ -1,5 +1,5 @@
-//! Shares a monitor or a window with viewers over IPv6 (Linux, `pipewire`
-//! feature): portal capture -> encoder -> host session.
+//! Shares a monitor or a window with viewers over IPv6: capture -> encoder
+//! -> host session. Linux (with the `pipewire` feature) and Windows.
 //!
 //! ```text
 //! dev/build-manual-tests.sh
@@ -7,7 +7,18 @@
 //! V6CAST_TOKEN='a long shared secret' target/manual/host --window --preset 720p --fps 30
 //! ```
 //!
-//! The portal dialog asks what to share. The program prints the address
+//! On Linux the portal dialog asks what to share. Windows has no such
+//! dialog: the primary monitor is shared unless `--source` names another
+//! monitor or a window, by its number in `--list-sources` or a part of the
+//! window's title:
+//!
+//! ```text
+//! host.exe --list-sources
+//! host.exe --source 2
+//! host.exe --source "firefox" --preset 720p
+//! ```
+//!
+//! The program prints the address
 //! viewers connect to (the stable global IPv6 address of the active
 //! interface) and, every few seconds, each viewer's round trip, loss and the
 //! bitrate sent. Commands on standard input, one per line:
@@ -33,7 +44,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use v6cast_media::capture::{
-    CaptureCounters, CaptureRequest, CaptureSource, CaptureStats, ScreenCapture,
+    list_sources, pick_source, CaptureCounters, CaptureError, CaptureInfo, CaptureRequest,
+    CaptureSource, CaptureStats, ScreenCapture, SourceEntry, SourceId,
 };
 use v6cast_media::codec::{BackendPreference, H264Profile};
 use v6cast_media::Backend;
@@ -55,6 +67,9 @@ struct Args {
     token: Option<String>,
     name: String,
     source: CaptureSource,
+    /// `--source`: a number from `--list-sources` or a part of a window title.
+    source_choice: Option<String>,
+    list_sources: bool,
     preset: Preset,
     rate: FrameRate,
     encoder: BackendPreference,
@@ -65,9 +80,12 @@ struct Args {
 }
 
 const USAGE: &str = "usage: host [--port N] [--token T] [--name NAME] [--monitor|--window] \
-    [--preset 720p|1080p|1440p|native] [--fps 30|60] [--software] [--bitrate MBIT] \
-    [--baseline] [--keyframe-interval SECONDS]\n\
+    [--source NUMBER|TITLE] [--list-sources] [--preset 720p|1080p|1440p|native] [--fps 30|60] \
+    [--software] [--bitrate MBIT] [--baseline] [--keyframe-interval SECONDS]\n\
     The group token can also come from V6CAST_TOKEN.\n\
+    --list-sources (Windows) lists the monitors and windows; --source picks one by its number \
+    or a part of a window's title (default: the primary monitor). On Linux the desktop's \
+    sharing dialog asks instead.\n\
     --bitrate fixes the bitrate (Mbit/s); without it the bitrate adapts to the viewers.\n\
     --baseline codes H.264 Constrained Baseline instead of Main (CABAC) on a hardware encoder.\n\
     --keyframe-interval sets the periodic IDR (default 2 s, 1 to 10 s).";
@@ -89,6 +107,8 @@ fn parse_args() -> Result<Args, String> {
         token: None,
         name: "v6cast host".into(),
         source: CaptureSource::Monitor,
+        source_choice: None,
+        list_sources: false,
         preset: Preset::P1080,
         rate: FrameRate::Fps60,
         encoder: BackendPreference::Auto,
@@ -109,6 +129,8 @@ fn parse_args() -> Result<Args, String> {
             "--name" => args.name = value()?,
             "--window" => args.source = CaptureSource::Window,
             "--monitor" => args.source = CaptureSource::Monitor,
+            "--source" => args.source_choice = Some(value()?),
+            "--list-sources" => args.list_sources = true,
             "--preset" => args.preset = common::preset(&value()?)?,
             "--fps" => args.rate = common::rate(&value()?)?,
             "--software" => args.encoder = BackendPreference::SoftwareOnly,
@@ -189,6 +211,108 @@ fn read_commands() -> mpsc::Receiver<Command> {
     rx
 }
 
+/// One line of `--list-sources`. Window titles stay on this terminal.
+fn source_line(entry: &SourceEntry) -> String {
+    let size = entry
+        .size
+        .map_or(String::new(), |s| format!(" {}x{}", s.width, s.height));
+    let mut line = format!("{}{size}", entry.name);
+    if entry.primary {
+        line.push_str(" (primary)");
+    }
+    if entry.minimized {
+        line.push_str(" (minimized: sends nothing until restored)");
+    }
+    line
+}
+
+fn print_sources() -> ExitCode {
+    let list = match list_sources() {
+        Ok(list) => list,
+        Err(CaptureError::Unsupported) => {
+            eprintln!(
+                "--list-sources is for Windows; on Linux the desktop's sharing dialog lists them"
+            );
+            return ExitCode::from(2);
+        }
+        Err(e) => {
+            eprintln!("cannot list the monitors and windows: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut kind = None;
+    for (i, entry) in list.iter().enumerate() {
+        if kind != Some(entry.kind) {
+            kind = Some(entry.kind);
+            println!(
+                "{}",
+                match entry.kind {
+                    CaptureSource::Monitor => "monitors (no border on any Windows version):",
+                    CaptureSource::Window =>
+                        "windows (Windows 10 draws a yellow border around a captured window):",
+                }
+            );
+        }
+        println!("{:>4}  {}", i + 1, source_line(entry));
+    }
+    println!("share one with --source NUMBER, or --source \"part of a window title\"");
+    ExitCode::SUCCESS
+}
+
+/// What `--source` names: the kind and id to capture.
+fn chosen_source(args: &Args) -> Result<(CaptureSource, Option<SourceId>), String> {
+    let Some(choice) = &args.source_choice else {
+        if cfg!(windows) && args.source == CaptureSource::Window {
+            return Err(
+                "Windows has no dialog to pick a window: name it with --source (see --list-sources)"
+                    .into(),
+            );
+        }
+        return Ok((args.source, None));
+    };
+    let list = match list_sources() {
+        Ok(list) => list,
+        Err(CaptureError::Unsupported) => {
+            return Err(
+                "--source is for Windows; on Linux the desktop's sharing dialog asks".into(),
+            )
+        }
+        Err(e) => return Err(format!("cannot list the monitors and windows: {e}")),
+    };
+    let entry = pick_source(&list, choice).map_err(|e| format!("{e} (see --list-sources)"))?;
+    Ok((entry.kind, Some(entry.id)))
+}
+
+/// What is being shared, for the operator.
+fn describe_capture(info: &CaptureInfo) -> String {
+    let what = match info.source {
+        CaptureSource::Monitor => "monitor",
+        CaptureSource::Window => "window",
+    };
+    let mut line = format!("sharing a {what}");
+    if let Some(name) = &info.name {
+        line.push_str(&format!(" ({name})"));
+    }
+    if let Some(size) = info.size {
+        line.push_str(&format!(", {}x{}", size.width, size.height));
+    }
+    line.push_str(&format!(", via {}", info.method));
+    if let Some(node) = info.node_id {
+        line.push_str(&format!(" (node {node})"));
+    }
+    if info.border == Some(true) {
+        line.push_str(
+            "\n  Windows draws a yellow border around it (Windows 10 cannot capture a window without it)",
+        );
+    }
+    if let Some(reason) = &info.fallback_reason {
+        line.push_str(&format!(
+            "\n  Desktop Duplication could not capture this monitor: {reason}"
+        ));
+    }
+    line
+}
+
 /// The address to give viewers, if this machine has a global IPv6 one.
 fn public_address() -> Option<(Ipv6Addr, String)> {
     let snapshot = system_snapshot();
@@ -230,7 +354,7 @@ fn fps_of((num, denom): (u32, u32)) -> String {
     }
 }
 
-fn print_viewers(host: &HostSession, counters: &CaptureCounters, last: &mut Last) {
+fn print_viewers(host: &HostSession, counters: &CaptureCounters, method: &str, last: &mut Last) {
     let stats = host.stats();
     let now = Instant::now();
     let secs = (now - last.at).as_secs_f64();
@@ -255,6 +379,14 @@ fn print_viewers(host: &HostSession, counters: &CaptureCounters, last: &mut Last
         (c.convert_total.saturating_sub(d.convert_total)).as_secs_f64() * 1000.0 / converted as f64
     } else {
         0.0
+    };
+    let copy = if converted > 0 && c.copy_total > d.copy_total {
+        format!(
+            " (GPU copy {:.1} ms avg)",
+            (c.copy_total - d.copy_total).as_secs_f64() * 1000.0 / converted as f64
+        )
+    } else {
+        String::new()
     };
     let queue_drops = per_sec(c.dropped, d.dropped);
     *last = Last {
@@ -284,15 +416,15 @@ fn print_viewers(host: &HostSession, counters: &CaptureCounters, last: &mut Last
         "  capture {captured:.0} fps: {replaced:.0}/s replaced before sending, {repeats:.0}/s sent twice, \
          {late:.0}/s ticks late"
     );
-    let negotiated = c.negotiated.map_or("-".to_string(), |n| {
+    let negotiated = c.negotiated.map_or(String::new(), |n| {
         format!(
-            "{} fps, max {}",
+            ", negotiated {} fps, max {}",
             fps_of(n.framerate),
             fps_of(n.max_framerate)
         )
     });
     println!(
-        "  pipewire: {delivered:.0}/s delivered ({}, negotiated {negotiated}), conversion {convert_avg:.1} ms avg, \
+        "  {method}: {delivered:.0}/s delivered ({}{negotiated}), conversion {convert_avg:.1} ms avg{copy}, \
          {:.1} ms max, {queue_drops:.0}/s dropped on a full queue",
         c.buffer_kind.unwrap_or("-"),
         c.convert_max.as_secs_f64() * 1000.0,
@@ -338,6 +470,16 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if args.list_sources {
+        return print_sources();
+    }
+    let (source, source_id) = match chosen_source(&args) {
+        Ok(chosen) => chosen,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(2);
+        }
+    };
     let token = match common::token(args.token.clone()) {
         Ok(t) => t,
         Err(e) => {
@@ -346,7 +488,7 @@ fn main() -> ExitCode {
         }
     };
     let mut config = HostConfig::new(args.port, token, args.name.clone());
-    config.source = args.source;
+    config.source = source;
     config.preset = args.preset;
     config.frame_rate = args.rate;
     config.encoder = args.encoder;
@@ -363,9 +505,14 @@ fn main() -> ExitCode {
 
     let clock: SharedClock = Arc::new(SystemClock);
     let epoch = clock.epoch_now();
-    let mut request = CaptureRequest::new(args.source, output_for(args.preset));
+    let mut request = CaptureRequest::new(source, output_for(args.preset));
     request.epoch = Some(epoch);
-    println!("Opening the screen sharing dialog ({:?})...", args.source);
+    request.source_id = source_id;
+    if cfg!(windows) {
+        println!("Starting the capture ({source:?})...");
+    } else {
+        println!("Opening the screen sharing dialog ({source:?})...");
+    }
     let capture = match ScreenCapture::start(request) {
         Ok(c) => c,
         Err(e) => {
@@ -373,7 +520,8 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    println!("sharing: {:?}", capture.info());
+    println!("{}", describe_capture(capture.info()));
+    let method = capture.info().method;
     let counters = capture.counters();
     let video = HostVideo::new(
         &config,
@@ -484,7 +632,7 @@ fn main() -> ExitCode {
         }
         if last_report.elapsed() >= REPORT_EVERY {
             last_report = Instant::now();
-            print_viewers(&host, &counters, &mut last);
+            print_viewers(&host, &counters, method, &mut last);
         }
         if last_address_check.elapsed() >= REPORT_EVERY {
             last_address_check = Instant::now();

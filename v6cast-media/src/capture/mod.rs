@@ -6,13 +6,30 @@
 //! hands over. Frames arrive as [`CapturedFrame`]s: I420, already scaled to the
 //! requested [`OutputSize`], with a monotonic timestamp.
 //!
+//! On Windows there is no such dialog: [`list_sources`] lists the monitors
+//! and windows, and [`CaptureRequest::source_id`] names one (the primary
+//! monitor by default). A monitor is captured with DXGI Desktop Duplication,
+//! which draws nothing around it; when that fails, and for a window, with
+//! Windows Graphics Capture, under which Windows 10 draws a yellow border
+//! around the source (Windows 11 lets the capture turn it off).
+//!
 //! Everywhere else `start` returns [`CaptureError::Unsupported`]; the pure
 //! parts (pixel conversion, scaling, timestamps) are available on every
-//! platform. Windows capture is Etapa 2B.
+//! platform.
 
 mod convert;
 #[cfg(all(target_os = "linux", feature = "pipewire"))]
 mod linux;
+#[cfg(any(windows, test))]
+mod pointer;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod win;
+
+#[cfg(all(target_os = "linux", feature = "pipewire"))]
+use linux::Session as Backend;
+#[cfg(windows)]
+use win::Session as Backend;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -60,6 +77,14 @@ pub struct CaptureRequest {
     /// Draw the mouse cursor into the frames.
     pub show_cursor: bool,
     pub output: OutputSize,
+    /// Which monitor or window, from [`list_sources`] (Windows). `None`: the
+    /// primary monitor; a window must be named. Linux ignores it: the
+    /// portal dialog asks.
+    pub source_id: Option<SourceId>,
+    /// Windows: capture a monitor with Windows Graphics Capture even when
+    /// Desktop Duplication works, to test the fallback (Windows 10 then
+    /// draws its yellow border around the monitor).
+    pub force_graphics_capture: bool,
     /// Time origin of the timestamps. Give the same epoch to the video
     /// capture and to [`crate::audio::AudioCapture::start_with_epoch`] so audio
     /// and video timestamps can be compared (lip-sync). `None`: the first frame
@@ -80,6 +105,8 @@ impl CaptureRequest {
             source,
             show_cursor: true,
             output,
+            source_id: None,
+            force_graphics_capture: false,
             epoch: None,
         }
     }
@@ -105,15 +132,109 @@ impl MediaEpoch {
     }
 }
 
-/// What the portal granted.
+/// What is being captured, and how.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CaptureInfo {
     /// Source type the user picked (the portal may offer both kinds).
     pub source: CaptureSource,
-    /// PipeWire node of the stream.
-    pub node_id: u32,
-    /// Size reported by the portal, if any. The stream's own format wins.
+    /// How: `portal + PipeWire`, `Desktop Duplication` or `Windows Graphics
+    /// Capture`.
+    pub method: &'static str,
+    /// The monitor's device name or the window's title (Windows). A window
+    /// title can hold personal details: show it to the user, keep it out of
+    /// logs that leave the machine.
+    pub name: Option<String>,
+    /// PipeWire node of the stream (Linux).
+    pub node_id: Option<u32>,
+    /// Size reported when the capture started, if any. The frames' own size
+    /// wins.
     pub size: Option<Resolution>,
+    /// Whether Windows draws its yellow border around the source; `None`
+    /// where there is no such border.
+    pub border: Option<bool>,
+    /// Why the method is not the usual one for this source, for example
+    /// Desktop Duplication's error before Windows Graphics Capture took over.
+    pub fallback_reason: Option<String>,
+}
+
+/// Identifies a monitor or a window of [`list_sources`] for the lifetime of
+/// that monitor or window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SourceId(pub u64);
+
+/// A monitor or a window that can be captured.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceEntry {
+    pub id: SourceId,
+    pub kind: CaptureSource,
+    /// A monitor's device name (`\\.\DISPLAY1`) or a window's title. A
+    /// title can hold personal details; see [`CaptureInfo::name`].
+    pub name: String,
+    /// Size in pixels, when known.
+    pub size: Option<Resolution>,
+    /// The primary monitor.
+    pub primary: bool,
+    /// A minimized window: it sends no frames until it is restored.
+    pub minimized: bool,
+}
+
+/// The monitors (primary first) and then the windows that can be captured,
+/// for a program to offer the choice. Windows only; elsewhere the desktop's
+/// own dialog chooses and this returns [`CaptureError::Unsupported`].
+pub fn list_sources() -> Result<Vec<SourceEntry>, CaptureError> {
+    #[cfg(windows)]
+    {
+        win::list_sources()
+    }
+    #[cfg(not(windows))]
+    {
+        Err(CaptureError::Unsupported)
+    }
+}
+
+/// The entry `choice` names: its number in `list` counting from 1, or a part
+/// of a window's title (case-insensitive; a title equal to `choice` wins
+/// over titles that only contain it).
+pub fn pick_source<'a>(list: &'a [SourceEntry], choice: &str) -> Result<&'a SourceEntry, String> {
+    let choice = choice.trim();
+    if let Ok(n) = choice.parse::<usize>() {
+        return n
+            .checked_sub(1)
+            .and_then(|i| list.get(i))
+            .ok_or_else(|| format!("there is no source {n}: the list has {}", list.len()));
+    }
+    let wanted = choice.to_lowercase();
+    if wanted.is_empty() {
+        return Err("name a source by its number or a part of a window's title".into());
+    }
+    let numbered = || {
+        list.iter()
+            .enumerate()
+            .filter(|(_, e)| e.kind == CaptureSource::Window)
+    };
+    let exact: Vec<_> = numbered()
+        .filter(|(_, e)| e.name.to_lowercase() == wanted)
+        .collect();
+    let matches = if exact.is_empty() {
+        numbered()
+            .filter(|(_, e)| e.name.to_lowercase().contains(&wanted))
+            .collect()
+    } else {
+        exact
+    };
+    match matches.as_slice() {
+        [(_, entry)] => Ok(entry),
+        [] => Err(format!("no window title contains \"{choice}\"")),
+        several => Err(format!(
+            "{} windows match \"{choice}\" (numbers {}): pick one by its number",
+            several.len(),
+            several
+                .iter()
+                .map(|(i, _)| (i + 1).to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
 }
 
 /// One captured frame.
@@ -137,6 +258,10 @@ pub enum CaptureError {
     Portal(String),
     #[error("PipeWire error: {0}")]
     PipeWire(String),
+    #[error("Windows capture error: {0}")]
+    Windows(String),
+    #[error("{0}")]
+    NoSource(String),
     #[error("bad captured frame: {0}")]
     BadFrame(&'static str),
     #[error("bad frame size: {0}")]
@@ -204,6 +329,8 @@ pub struct CaptureCounters {
     dropped: AtomicU64,
     convert_us_total: AtomicU64,
     convert_us_max: AtomicU64,
+    copy_us_total: AtomicU64,
+    copy_us_max: AtomicU64,
     negotiated: Mutex<Option<Negotiated>>,
     buffer_kind: Mutex<Option<&'static str>>,
 }
@@ -221,8 +348,14 @@ pub struct CaptureStats {
     pub convert_total: Duration,
     /// The longest conversion since the previous reading.
     pub convert_max: Duration,
+    /// Time spent copying images from the GPU to memory before converting
+    /// them (Windows; included in `convert_total`), in total.
+    pub copy_total: Duration,
+    /// The longest copy since the previous reading.
+    pub copy_max: Duration,
     pub negotiated: Option<Negotiated>,
-    /// How the compositor shares the pixels: `MemPtr`, `MemFd` or `DmaBuf`.
+    /// How the compositor shares the pixels: `MemPtr`, `MemFd` or `DmaBuf`
+    /// (PipeWire), `D3D11 texture` (Windows).
     pub buffer_kind: Option<&'static str>,
 }
 
@@ -246,6 +379,14 @@ impl CaptureCounters {
         self.converted.fetch_add(1, Ordering::Relaxed);
         self.convert_us_total.fetch_add(us, Ordering::Relaxed);
         self.convert_us_max.fetch_max(us, Ordering::Relaxed);
+    }
+
+    /// An image was copied from the GPU to memory in `took` (part of the
+    /// conversion time).
+    pub fn on_copied(&self, took: Duration) {
+        let us = u64::try_from(took.as_micros()).unwrap_or(u64::MAX);
+        self.copy_us_total.fetch_add(us, Ordering::Relaxed);
+        self.copy_us_max.fetch_max(us, Ordering::Relaxed);
     }
 
     /// A converted frame found the consumer's queue full.
@@ -276,6 +417,8 @@ impl CaptureCounters {
             dropped: self.dropped.load(Ordering::Relaxed),
             convert_total: Duration::from_micros(self.convert_us_total.load(Ordering::Relaxed)),
             convert_max: Duration::from_micros(self.convert_us_max.swap(0, Ordering::Relaxed)),
+            copy_total: Duration::from_micros(self.copy_us_total.load(Ordering::Relaxed)),
+            copy_max: Duration::from_micros(self.copy_us_max.swap(0, Ordering::Relaxed)),
             negotiated: *lock(&self.negotiated),
             buffer_kind: *lock(&self.buffer_kind),
         }
@@ -285,25 +428,26 @@ impl CaptureCounters {
 /// A running capture session. Dropping it stops the stream and closes the
 /// portal session.
 pub struct ScreenCapture {
-    #[cfg(all(target_os = "linux", feature = "pipewire"))]
-    inner: linux::Session,
+    #[cfg(any(all(target_os = "linux", feature = "pipewire"), windows))]
+    inner: Backend,
     /// Without capture support no value can exist, inside or outside the
     /// crate; `start` is the only constructor.
-    #[cfg(not(all(target_os = "linux", feature = "pipewire")))]
+    #[cfg(not(any(all(target_os = "linux", feature = "pipewire"), windows)))]
     never: std::convert::Infallible,
 }
 
 impl ScreenCapture {
-    /// Opens the portal dialog and starts streaming. Blocks until the user
-    /// picks a source (or cancels).
+    /// Starts streaming. On Linux this opens the portal dialog and blocks
+    /// until the user picks a source (or cancels); on Windows it starts on
+    /// [`CaptureRequest::source_id`] right away.
     pub fn start(request: CaptureRequest) -> Result<Self, CaptureError> {
-        #[cfg(all(target_os = "linux", feature = "pipewire"))]
+        #[cfg(any(all(target_os = "linux", feature = "pipewire"), windows))]
         {
             Ok(Self {
-                inner: linux::Session::start(request)?,
+                inner: Backend::start(request)?,
             })
         }
-        #[cfg(not(all(target_os = "linux", feature = "pipewire")))]
+        #[cfg(not(any(all(target_os = "linux", feature = "pipewire"), windows)))]
         {
             let _ = request;
             Err(CaptureError::Unsupported)
@@ -311,11 +455,11 @@ impl ScreenCapture {
     }
 
     pub fn info(&self) -> &CaptureInfo {
-        #[cfg(all(target_os = "linux", feature = "pipewire"))]
+        #[cfg(any(all(target_os = "linux", feature = "pipewire"), windows))]
         {
             self.inner.info()
         }
-        #[cfg(not(all(target_os = "linux", feature = "pipewire")))]
+        #[cfg(not(any(all(target_os = "linux", feature = "pipewire"), windows)))]
         {
             match self.never {}
         }
@@ -323,11 +467,11 @@ impl ScreenCapture {
 
     /// Waits up to `timeout` for the next frame.
     pub fn recv_timeout(&self, timeout: Duration) -> Result<CapturedFrame, CaptureError> {
-        #[cfg(all(target_os = "linux", feature = "pipewire"))]
+        #[cfg(any(all(target_os = "linux", feature = "pipewire"), windows))]
         {
             self.inner.recv_timeout(timeout)
         }
-        #[cfg(not(all(target_os = "linux", feature = "pipewire")))]
+        #[cfg(not(any(all(target_os = "linux", feature = "pipewire"), windows)))]
         {
             let _ = timeout;
             match self.never {}
@@ -338,11 +482,11 @@ impl ScreenCapture {
     /// the session; frames already queued keep their size. The portal
     /// session and the stream are not restarted.
     pub fn set_output(&self, output: OutputSize) {
-        #[cfg(all(target_os = "linux", feature = "pipewire"))]
+        #[cfg(any(all(target_os = "linux", feature = "pipewire"), windows))]
         {
             self.inner.set_output(output)
         }
-        #[cfg(not(all(target_os = "linux", feature = "pipewire")))]
+        #[cfg(not(any(all(target_os = "linux", feature = "pipewire"), windows)))]
         {
             let _ = output;
             match self.never {}
@@ -352,11 +496,11 @@ impl ScreenCapture {
     /// The session's live counters, for another thread (they outlive the
     /// session).
     pub fn counters(&self) -> std::sync::Arc<CaptureCounters> {
-        #[cfg(all(target_os = "linux", feature = "pipewire"))]
+        #[cfg(any(all(target_os = "linux", feature = "pipewire"), windows))]
         {
             self.inner.counters()
         }
-        #[cfg(not(all(target_os = "linux", feature = "pipewire")))]
+        #[cfg(not(any(all(target_os = "linux", feature = "pipewire"), windows)))]
         {
             match self.never {}
         }
@@ -364,11 +508,11 @@ impl ScreenCapture {
 
     /// Frames dropped because the consumer was too slow.
     pub fn dropped_frames(&self) -> u64 {
-        #[cfg(all(target_os = "linux", feature = "pipewire"))]
+        #[cfg(any(all(target_os = "linux", feature = "pipewire"), windows))]
         {
             self.inner.dropped_frames()
         }
-        #[cfg(not(all(target_os = "linux", feature = "pipewire")))]
+        #[cfg(not(any(all(target_os = "linux", feature = "pipewire"), windows)))]
         {
             match self.never {}
         }
@@ -378,6 +522,40 @@ impl ScreenCapture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn entry(kind: CaptureSource, name: &str) -> SourceEntry {
+        SourceEntry {
+            id: SourceId(0),
+            kind,
+            name: name.into(),
+            size: None,
+            primary: false,
+            minimized: false,
+        }
+    }
+
+    #[test]
+    fn sources_are_picked_by_number_or_title() {
+        let list = [
+            entry(CaptureSource::Monitor, r"\\.\DISPLAY1"),
+            entry(CaptureSource::Monitor, r"\\.\DISPLAY2"),
+            entry(CaptureSource::Window, "Notes - Editor"),
+            entry(CaptureSource::Window, "Notes"),
+            entry(CaptureSource::Window, "Video Player"),
+        ];
+        assert_eq!(pick_source(&list, "2").unwrap().name, r"\\.\DISPLAY2");
+        assert_eq!(pick_source(&list, " 5 ").unwrap().name, "Video Player");
+        assert!(pick_source(&list, "0").is_err());
+        assert!(pick_source(&list, "6").is_err());
+        assert_eq!(pick_source(&list, "player").unwrap().name, "Video Player");
+        // An exact title wins over titles that contain it.
+        assert_eq!(pick_source(&list, "NOTES").unwrap().name, "Notes");
+        let several = pick_source(&list, "e").unwrap_err();
+        assert!(several.contains("3, 4, 5"), "{several}");
+        // Monitors are picked by number only.
+        assert!(pick_source(&list, "DISPLAY").is_err());
+        assert!(pick_source(&list, "  ").is_err());
+    }
 
     #[test]
     fn timestamps_start_at_zero_and_always_increase() {

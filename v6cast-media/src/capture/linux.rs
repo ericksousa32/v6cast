@@ -186,8 +186,12 @@ fn capture_thread(
         });
         let info = CaptureInfo {
             source,
-            node_id: stream.pipe_wire_node_id(),
+            method: "portal + PipeWire",
+            name: None,
+            node_id: Some(stream.pipe_wire_node_id()),
             size,
+            border: None,
+            fallback_reason: None,
         };
         Ok::<_, CaptureError>((session, info, fd))
     });
@@ -371,7 +375,7 @@ fn stream_frames(
     stream
         .connect(
             spa::utils::Direction::Input,
-            Some(info.node_id),
+            info.node_id,
             pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
             &mut params,
         )

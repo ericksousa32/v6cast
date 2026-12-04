@@ -4,7 +4,8 @@
 //! pacing thread polls it at every tick and keeps the newest frame. Two
 //! sources exist:
 //!
-//! * [`ScreenCapture`], the portal + PipeWire capture of `v6cast-media`;
+//! * [`ScreenCapture`], the capture of `v6cast-media` (portal + PipeWire on
+//!   Linux, Desktop Duplication or Windows Graphics Capture on Windows);
 //! * [`SyntheticSource`], a scripted source for tests and demos. It follows
 //!   a [`ManualClock`](crate::ManualClock) or the system clock and behaves
 //!   like a compositor: a moving picture sends frames at its own rate, a
