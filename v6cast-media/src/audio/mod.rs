@@ -20,9 +20,13 @@
 //!
 //! Samples are 32-bit float, interleaved stereo at 48 kHz ([`SAMPLE_RATE`],
 //! [`CHANNELS`]); PipeWire converts whatever the source produces.
+//!
+//! [`opus`] encodes them for the network, in 10 ms frames, and decodes them
+//! on the viewer.
 
 #[cfg(all(target_os = "linux", feature = "pipewire"))]
 mod linux;
+pub mod opus;
 
 use std::time::Duration;
 

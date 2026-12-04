@@ -117,6 +117,9 @@ rustup component add rustfmt clippy
 
 The network engine uses `ring`, which compiles C and assembly code. A C compiler
 (for example `gcc` on Fedora or the MSVC build tools on Windows) must be available.
+The audio codec builds libopus from source with CMake, so `cmake` must be installed too
+(`sudo dnf install cmake` on Fedora; on Windows, the CMake that comes with the Visual Studio
+build tools or `winget install Kitware.CMake`).
 
 ### Build, test and lint
 

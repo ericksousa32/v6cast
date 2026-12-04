@@ -20,6 +20,7 @@ and must ship with any binary or source distribution.
 | Crate | Version | License | Feature |
 |-------|---------|---------|---------|
 | openh264 | 0.9.10 | BSD-2-Clause | default (software H.264) |
+| opus | 0.4.0 | MIT OR Apache-2.0 | default (audio) |
 | pollster | 1.0.3 | MIT OR Apache-2.0 | default |
 | thiserror | 2.0.21 | MIT OR Apache-2.0 | default |
 | tracing | 0.1.44 | MIT | default |
@@ -36,6 +37,15 @@ you may use either one.
 Other crates in the dependency tree (transitive) are not listed one by one here. Their
 licenses can be read with `cargo metadata` or `cargo tree`. The project's audit found that
 all of them are permissive (MIT, Apache-2.0, BSD, ISC, Zlib or Unlicense).
+
+## libopus
+
+The audio codec is libopus 1.6.1, built from the source bundled with `opusic-sys` 0.7.9
+(BSD-3-Clause, both) during the build and linked statically: Copyright 2001-2023 Xiph.Org,
+Skype Limited, Octasic, Jean-Marc Valin, Timothy B. Terriberry, CSIRO, Gregory Maxwell, Mark
+Borgerding, Erik de Castro Lopo, Mozilla, Amazon. A binary distribution must include that
+notice and the license text (`COPYING` in the libopus source). Opus is royalty-free; the
+patent licences that cover it are described at https://opus-codec.org/license/.
 
 ## openh264 and patents
 
