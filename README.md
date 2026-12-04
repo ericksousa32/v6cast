@@ -185,9 +185,13 @@ The `v6cast-media` crate (Linux, Stage 2A) contains these modules:
   yellow border around it; Windows 11 lets v6cast turn it off). Frames are delivered as
   scaled I420 with monotonic timestamps; frames the consumer cannot take are dropped and
   counted.
-- **Audio** (`audio`, feature `pipewire`): a monitor shares the system output (loopback of
-  the default sink). A window shares only its application's audio when that can be found;
-  otherwise the stream carries silence and no error is raised.
+- **Audio** (`audio`; on Linux with the `pipewire` feature, on Windows through WASAPI): a
+  monitor shares the system output (loopback of the default output device). A window shares
+  only its application's audio when that can be found; otherwise the stream goes on without
+  audio and no error is raised. On Windows the window's process and its child processes are
+  captured with process loopback, which needs Windows 11 or Windows 10 build 20348 or later
+  (not Windows 10 22H2). The whole system's audio can be asked for instead. Audio is encoded
+  with Opus (`audio::opus`) in 10 ms frames.
 
 Features:
 

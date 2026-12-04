@@ -114,9 +114,16 @@ The log holds no user or computer name.
   black. Move the mouse or play a video
   meanwhile; Windows sends a frame only when something changes. Only the monitor's device name
   (`\\.\DISPLAY1`) reaches the log, never a window title.
+- Audio: the system's audio for 4 s, as the host takes it for a monitor (WASAPI loopback of the
+  default output device), through the Opus encoder: whether it opens, seconds of audio received
+  and the peak level, timestamps always moving forward, and Opus frames, bitrate and encode
+  time. Then whether a window's own audio can be taken (process loopback, tried on
+  `codec_check` itself): Windows 11 and Windows 10 from build 20348 can, Windows 10 22H2 cannot.
+  Keep some sound playing meanwhile; a loopback sends nothing while the device is quiet. No
+  device or application name reaches the log.
 - A second DXGI entry for the same card, or a transform listed twice, is checked only once.
-- A summary of every check (OK, WARN, FAIL, INFO) and a verdict per encoder, decoder and
-  capture method.
+- A summary of every check (OK, WARN, FAIL, INFO) and a verdict per encoder, decoder, capture
+  method and audio.
 
 Run it from a folder you can write to, with no other GPU-heavy program open:
 

@@ -25,6 +25,8 @@ and must ship with any binary or source distribution.
 | thiserror | 2.0.21 | MIT OR Apache-2.0 | default |
 | tracing | 0.1.44 | MIT | default |
 | wgpu | 30.0.2 | MIT OR Apache-2.0 | default |
+| windows | 0.62.2 | MIT OR Apache-2.0 | Windows only |
+| windows-core | 0.62.2 | MIT OR Apache-2.0 | Windows only |
 | cros-codecs | 0.0.6 | BSD-3-Clause | `vaapi` (vendored, see above) |
 | gbm | 0.15.0 | MIT | `vaapi` |
 | pipewire | 0.10.1 | MIT | `pipewire` |

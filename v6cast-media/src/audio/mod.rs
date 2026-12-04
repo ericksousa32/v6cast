@@ -3,23 +3,29 @@
 //! The rule from the plan:
 //!
 //! * **Desktop** ([`CaptureSource::Monitor`]): the full system output, through
-//!   a loopback of the default sink.
+//!   a loopback of the default output device.
 //! * **Window** ([`CaptureSource::Window`]): only the audio of that window's
-//!   application. When the application plays nothing, or when the window
-//!   cannot be tied to an application, the stream goes on **without audio,
-//!   silently**: [`AudioCapture::start`] then returns a silent capture, not an
-//!   error.
+//!   application. When the window cannot be tied to an application, or its
+//!   audio cannot be taken apart from the rest, the stream goes on **without
+//!   audio**: [`AudioCapture::start`] then returns a silent capture whose
+//!   plan says why, not an error. [`AudioCapture::start_system`] sends the
+//!   whole system's audio instead, for a user who asks for it.
 //!
-//! [`plan_audio`] makes that decision from plain data (the window's identity
-//! and the PipeWire audio nodes), so it is tested without hardware.
+//! On Linux (PipeWire, with the `pipewire` feature), [`plan_audio`] makes that
+//! decision from plain data (the window's identity and the PipeWire audio
+//! nodes), so it is tested without hardware. The ScreenCast portal does not
+//! tell which process owns a shared window, so unless the caller supplies a
+//! [`WindowIdentity`] (for example the UI lets the user pick the application
+//! from [`list_audio_applications`]), window capture is silent.
 //!
-//! Limit: the ScreenCast portal does not tell which process owns a shared
-//! window. Unless the caller supplies a [`WindowIdentity`] (for example the UI
-//! lets the user pick the application from [`list_audio_applications`]),
-//! window capture is silent.
+//! On Windows (WASAPI), [`plan_audio_windows`] decides: a window's process is
+//! known from the window ([`window_identity`]), and its audio, with that of
+//! its child processes, is taken by process loopback, which needs Windows 11
+//! or Windows 10 build 20348 or later ([`PROCESS_LOOPBACK_MIN_BUILD`]).
+//! Unlike PipeWire, it also catches sound the application starts later.
 //!
 //! Samples are 32-bit float, interleaved stereo at 48 kHz ([`SAMPLE_RATE`],
-//! [`CHANNELS`]); PipeWire converts whatever the source produces.
+//! [`CHANNELS`]); PipeWire and Windows convert whatever the source produces.
 //!
 //! [`opus`] encodes them for the network, in 10 ms frames, and decodes them
 //! on the viewer.
@@ -27,17 +33,24 @@
 #[cfg(all(target_os = "linux", feature = "pipewire"))]
 mod linux;
 pub mod opus;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod win;
 
 use std::time::Duration;
 
 use thiserror::Error;
 
-use crate::capture::{CaptureSource, MediaEpoch};
+use crate::capture::{CaptureSource, MediaEpoch, SourceId};
 
 /// Sample rate of captured audio.
 pub const SAMPLE_RATE: u32 = 48_000;
 /// Channels of captured audio (interleaved).
 pub const CHANNELS: u32 = 2;
+
+/// The first Windows build with process loopback (Windows 10 build 20348,
+/// that is Windows Server 2022; every Windows 11).
+pub const PROCESS_LOOPBACK_MIN_BUILD: u32 = 20_348;
 
 /// PipeWire `media.class` of an application's playback stream.
 pub const CLASS_APP_OUTPUT: &str = "Stream/Output/Audio";
@@ -85,6 +98,31 @@ pub enum SilentReason {
     Unsupported,
     /// PipeWire could not be reached or refused the stream.
     PipeWire(String),
+    /// A window's own audio needs process loopback, which this Windows
+    /// version lacks (Windows 10 before build 20348).
+    NeedsNewerWindows,
+    /// Windows audio (WASAPI) refused the stream.
+    Wasapi(String),
+}
+
+impl std::fmt::Display for SilentReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownWindowOwner => {
+                f.write_str("the window could not be tied to an application")
+            }
+            Self::ApplicationIsQuiet => f.write_str("the window's application plays no audio"),
+            Self::NoSink => f.write_str("there is no output device to capture"),
+            Self::Unsupported => {
+                f.write_str("audio capture is not available in this build or on this platform")
+            }
+            Self::PipeWire(e) => write!(f, "PipeWire: {e}"),
+            Self::NeedsNewerWindows => f.write_str(
+                "a window's own audio needs Windows 11 or Windows 10 build 20348 or later",
+            ),
+            Self::Wasapi(e) => write!(f, "Windows audio: {e}"),
+        }
+    }
 }
 
 /// The decision of [`plan_audio`].
@@ -95,6 +133,10 @@ pub enum AudioPlan {
     /// These application streams (an app may have several), mixed together.
     Application {
         nodes: Vec<AudioNode>,
+    },
+    /// This process and its child processes (Windows process loopback).
+    Process {
+        process_id: u32,
     },
     Silent(SilentReason),
 }
@@ -163,6 +205,45 @@ pub fn plan_audio(
     }
 }
 
+/// Decides what audio to capture on Windows, given the Windows build number
+/// (`None` when unknown: process loopback is then tried).
+pub fn plan_audio_windows(
+    source: CaptureSource,
+    window: Option<&WindowIdentity>,
+    build: Option<u32>,
+) -> AudioPlan {
+    match source {
+        CaptureSource::Monitor => AudioPlan::SystemLoopback,
+        CaptureSource::Window => {
+            let Some(process_id) = window.and_then(|w| w.process_id) else {
+                return AudioPlan::Silent(SilentReason::UnknownWindowOwner);
+            };
+            if build.is_some_and(|b| b < PROCESS_LOOPBACK_MIN_BUILD) {
+                return AudioPlan::Silent(SilentReason::NeedsNewerWindows);
+            }
+            AudioPlan::Process { process_id }
+        }
+    }
+}
+
+/// The application behind a window of [`crate::capture::list_sources`], for
+/// [`AudioCapture::start`]. Windows only; `None` elsewhere, or when the
+/// window is gone.
+pub fn window_identity(id: SourceId) -> Option<WindowIdentity> {
+    #[cfg(windows)]
+    {
+        win::window_process(id).map(|pid| WindowIdentity {
+            process_id: Some(pid),
+            app_id: None,
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = id;
+        None
+    }
+}
+
 /// Applications that are playing audio right now, one entry per stream.
 /// Meant for a UI that lets the user tie a shared window to its audio.
 pub fn list_audio_applications() -> Result<Vec<AudioNode>, AudioError> {
@@ -185,6 +266,8 @@ pub enum AudioError {
     Unsupported,
     #[error("PipeWire error: {0}")]
     PipeWire(String),
+    #[error("Windows audio error: {0}")]
+    Wasapi(String),
 }
 
 /// Captured samples from one source stream.
@@ -206,11 +289,16 @@ pub fn mix_into(dst: &mut [f32], src: &[f32]) {
     }
 }
 
+#[cfg(all(target_os = "linux", feature = "pipewire"))]
+use linux::AudioSession;
+#[cfg(windows)]
+use win::AudioSession;
+
 /// Audio that goes with a capture. Silent captures yield no chunks.
 pub struct AudioCapture {
     plan: AudioPlan,
-    #[cfg(all(target_os = "linux", feature = "pipewire"))]
-    session: Option<linux::AudioSession>,
+    #[cfg(any(windows, all(target_os = "linux", feature = "pipewire")))]
+    session: Option<AudioSession>,
 }
 
 impl AudioCapture {
@@ -238,33 +326,54 @@ impl AudioCapture {
                 Ok(nodes) => nodes,
                 Err(e) => return Self::silent(SilentReason::PipeWire(e.to_string())),
             };
-            let plan = plan_audio(source, window, &nodes);
-            if let AudioPlan::Silent(_) = plan {
-                return Self {
-                    plan,
-                    session: None,
-                };
-            }
-            match linux::AudioSession::start(&plan, epoch) {
-                Ok(session) => Self {
-                    plan,
-                    session: Some(session),
-                },
-                Err(e) => Self::silent(SilentReason::PipeWire(e.to_string())),
-            }
+            Self::run(plan_audio(source, window, &nodes), epoch)
         }
-        #[cfg(not(all(target_os = "linux", feature = "pipewire")))]
+        #[cfg(windows)]
+        {
+            let build = crate::mf::system::build_number();
+            Self::run(plan_audio_windows(source, window, build), epoch)
+        }
+        #[cfg(not(any(windows, all(target_os = "linux", feature = "pipewire"))))]
         {
             let _ = (source, window, epoch);
             Self::silent(SilentReason::Unsupported)
         }
     }
 
+    /// The whole system's audio (everything the default output device
+    /// plays), whatever is shared: for a user who wants a window's sound
+    /// where it cannot be taken alone. Timestamps count from `epoch`.
+    pub fn start_system(epoch: MediaEpoch) -> Self {
+        Self::start_with_epoch(CaptureSource::Monitor, None, epoch)
+    }
+
+    #[cfg(any(windows, all(target_os = "linux", feature = "pipewire")))]
+    fn run(plan: AudioPlan, epoch: MediaEpoch) -> Self {
+        if let AudioPlan::Silent(reason) = plan {
+            return Self::silent(reason);
+        }
+        match AudioSession::start(&plan, epoch) {
+            Ok(session) => Self {
+                plan,
+                session: Some(session),
+            },
+            Err(e) => Self::silent(match e {
+                AudioError::Wasapi(e)
+                    if plan == AudioPlan::SystemLoopback && e.starts_with("no output device") =>
+                {
+                    SilentReason::NoSink
+                }
+                AudioError::Wasapi(e) => SilentReason::Wasapi(e),
+                e => SilentReason::PipeWire(e.to_string()),
+            }),
+        }
+    }
+
     fn silent(reason: SilentReason) -> Self {
-        tracing::info!("sending without audio: {reason:?}");
+        tracing::info!("sending without audio: {reason}");
         Self {
             plan: AudioPlan::Silent(reason),
-            #[cfg(all(target_os = "linux", feature = "pipewire"))]
+            #[cfg(any(windows, all(target_os = "linux", feature = "pipewire")))]
             session: None,
         }
     }
@@ -279,11 +388,11 @@ impl AudioCapture {
 
     /// Next chunk, or `None` when silent or nothing arrived within `timeout`.
     pub fn recv_timeout(&self, timeout: Duration) -> Option<AudioChunk> {
-        #[cfg(all(target_os = "linux", feature = "pipewire"))]
+        #[cfg(any(windows, all(target_os = "linux", feature = "pipewire")))]
         {
             self.session.as_ref()?.recv_timeout(timeout)
         }
-        #[cfg(not(all(target_os = "linux", feature = "pipewire")))]
+        #[cfg(not(any(windows, all(target_os = "linux", feature = "pipewire"))))]
         {
             let _ = timeout;
             None
@@ -442,7 +551,68 @@ mod tests {
         assert_eq!(a, vec![0.5, -0.75, 1.0, -1.0]);
     }
 
-    #[cfg(not(all(target_os = "linux", feature = "pipewire")))]
+    #[test]
+    fn windows_takes_the_system_or_the_windows_process() {
+        let w = WindowIdentity {
+            process_id: Some(4242),
+            app_id: None,
+        };
+        assert_eq!(
+            plan_audio_windows(CaptureSource::Monitor, Some(&w), Some(19045)),
+            AudioPlan::SystemLoopback
+        );
+        assert_eq!(
+            plan_audio_windows(CaptureSource::Window, Some(&w), Some(22631)),
+            AudioPlan::Process { process_id: 4242 }
+        );
+        assert_eq!(
+            plan_audio_windows(CaptureSource::Window, Some(&w), Some(20348)),
+            AudioPlan::Process { process_id: 4242 }
+        );
+        // Unknown build: try, and let Windows refuse.
+        assert_eq!(
+            plan_audio_windows(CaptureSource::Window, Some(&w), None),
+            AudioPlan::Process { process_id: 4242 }
+        );
+    }
+
+    #[test]
+    fn windows_10_22h2_sends_a_window_without_audio() {
+        let w = WindowIdentity {
+            process_id: Some(4242),
+            app_id: None,
+        };
+        assert_eq!(
+            plan_audio_windows(CaptureSource::Window, Some(&w), Some(19045)),
+            AudioPlan::Silent(SilentReason::NeedsNewerWindows)
+        );
+        assert_eq!(
+            plan_audio_windows(CaptureSource::Window, None, Some(22631)),
+            AudioPlan::Silent(SilentReason::UnknownWindowOwner)
+        );
+        let named_only = WindowIdentity {
+            process_id: None,
+            app_id: Some("spotify".into()),
+        };
+        assert_eq!(
+            plan_audio_windows(CaptureSource::Window, Some(&named_only), Some(22631)),
+            AudioPlan::Silent(SilentReason::UnknownWindowOwner)
+        );
+    }
+
+    #[test]
+    fn reasons_read_as_sentences() {
+        assert_eq!(
+            SilentReason::NeedsNewerWindows.to_string(),
+            "a window's own audio needs Windows 11 or Windows 10 build 20348 or later"
+        );
+        assert_eq!(
+            SilentReason::Wasapi("x".into()).to_string(),
+            "Windows audio: x"
+        );
+    }
+
+    #[cfg(not(any(windows, all(target_os = "linux", feature = "pipewire"))))]
     #[test]
     fn builds_without_capture_send_silently() {
         let audio = AudioCapture::start(CaptureSource::Monitor, None);

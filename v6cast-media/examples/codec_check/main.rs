@@ -12,10 +12,13 @@
 //! the streams they made with DXVA on every GPU, Microsoft's software
 //! decoder and openh264. Last, it captures the primary monitor for a few
 //! seconds with Desktop Duplication and with Windows Graphics Capture, as
-//! the host does. Elsewhere only openh264 is checked.
+//! the host does, and a few seconds of the system's audio through the Opus
+//! encoder, with whether a window's own audio can be taken (process
+//! loopback). Elsewhere only openh264 is checked.
 //!
 //! The log holds no user or computer name.
 
+mod audio;
 mod capture;
 mod cases;
 mod diagnose;
@@ -99,6 +102,7 @@ fn run_case(args: &[String]) {
             &get("subject"),
             get("seconds").parse().unwrap_or(3.0),
         ),
+        "audio" => audio::run_audio(&get("subject"), get("seconds").parse().unwrap_or(3.0)),
         "swstreams" => cases::run_sw_streams(Path::new(&get("dir"))),
         "decode" => cases::run_decode(
             &get("decoder"),
@@ -481,6 +485,7 @@ fn item_of(r: (u32, u32), fps: u32, profile: &str) -> String {
 
 /// How long each capture method is measured.
 const CAPTURE_SECONDS: u32 = 3;
+const AUDIO_SECONDS: u32 = 4;
 
 fn orchestrate(o: &Options) {
     let started = Instant::now();
@@ -875,6 +880,26 @@ fn orchestrate(o: &Options) {
         }
     }
 
+    // 7. Audio: the system loopback through Opus, and process loopback.
+    if cfg!(windows) {
+        let subject = "audio";
+        log.line(&format!("== {subject} (system audio, {AUDIO_SECONDS} s)"));
+        log.line("  (keep some sound playing meanwhile, a video or music)");
+        let args = vec![
+            "audio".to_string(),
+            format!("seconds={AUDIO_SECONDS}"),
+            format!("subject={subject}"),
+        ];
+        run_child(
+            &mut log,
+            &mut rec,
+            &args,
+            Duration::from_secs(30),
+            subject,
+            "system audio",
+        );
+    }
+
     if o.keep_streams {
         log.line("(test streams kept in the temp directory)");
     } else {
@@ -918,9 +943,9 @@ fn summary(log: &mut Log, rec: &Records, chosen: &[(String, String, String)]) {
             counts.get("INFO").unwrap_or(&0)
         ));
     }
-    log.line("== Verdict per encoder, decoder and capture method");
+    log.line("== Verdict per encoder, decoder, capture method and audio");
     for subject in &subjects {
-        if !["encoder", "decoder", "capture"]
+        if !["encoder", "decoder", "capture", "audio"]
             .iter()
             .any(|p| subject.starts_with(p))
         {

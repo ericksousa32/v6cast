@@ -97,7 +97,11 @@ impl AudioSession {
         let targets: Vec<Option<u64>> = match plan {
             AudioPlan::SystemLoopback => vec![None],
             AudioPlan::Application { nodes } => nodes.iter().map(|n| n.serial).collect(),
-            AudioPlan::Silent(_) => return Err(AudioError::PipeWire("silent plan".into())),
+            AudioPlan::Silent(_) | AudioPlan::Process { .. } => {
+                return Err(AudioError::PipeWire(
+                    "nothing to capture with PipeWire".into(),
+                ))
+            }
         };
         if targets.iter().skip(1).any(Option::is_none)
             || (targets.len() > 1 && targets[0].is_none())

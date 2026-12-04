@@ -7,7 +7,7 @@ README explains what each one prints and how to read it; this page is the quick 
 |---|---|---|---|
 | `host` | Shares a monitor or a window with viewers | Yes (Wayland, `pipewire` feature) | Yes |
 | `view` | Shows a host's stream in a window | Yes | Yes |
-| `codec_check` | Measures the H.264 encoders, decoders and screen capture of the machine; writes a log | openh264 only | Everything (Media Foundation, DXVA, capture) |
+| `codec_check` | Measures the H.264 encoders, decoders, screen capture and audio capture of the machine; writes a log | openh264 only | Everything (Media Foundation, DXVA, capture, audio) |
 | `capture_portal` | Captures a few seconds through the portal and writes them to files (no network) | Yes | No |
 | `host_pipeline` | Runs the host's capture, pacing and encoding to a file (no network) | Yes | No |
 
@@ -141,7 +141,7 @@ codec_check [--quick] [--no-small] [--keep-streams]
 
 | Option | What it does |
 |---|---|
-| (none) | The full pass: every encoder and decoder at several sizes and rates, then the screen capture (Windows) |
+| (none) | The full pass: every encoder and decoder at several sizes and rates, then the screen and audio capture (Windows) |
 | `--quick` | A short pass: 1080p60 only, about a minute |
 | `--no-small` | Skips the 320x192 and 176x144 encoder cases |
 | `--keep-streams` | Keeps the encoded test streams (in the temporary directory) |
@@ -149,8 +149,8 @@ codec_check [--quick] [--no-small] [--keep-streams]
 
 It writes `codec_check-<date>-<time>.log` in the current directory, with no user or computer
 name. Run it from a folder you can write to, with no other GPU-heavy program open. On Windows,
-move the mouse or keep a video playing during the capture sections at the end: Windows sends a
-frame only when the screen changes.
+keep a video with sound playing during the capture and audio sections at the end: Windows sends a
+frame only when the screen changes, and no audio while nothing plays.
 
 | Goal | Linux | Windows |
 |---|---|---|

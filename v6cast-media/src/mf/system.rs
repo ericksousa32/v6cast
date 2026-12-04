@@ -32,9 +32,18 @@ pub struct SystemInfo {
     pub memory_bytes: Option<u64>,
 }
 
+const CURRENT: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+
+/// The Windows build number (19045, 22631, ...), from the registry.
+pub fn build_number() -> Option<u32> {
+    registry_string(CURRENT, "CurrentBuild")?
+        .trim()
+        .parse()
+        .ok()
+}
+
 impl SystemInfo {
     pub fn collect() -> Self {
-        const CURRENT: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
         const CPU: &str = r"HARDWARE\DESCRIPTION\System\CentralProcessor\0";
         let mut status = MEMORYSTATUSEX {
             dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
