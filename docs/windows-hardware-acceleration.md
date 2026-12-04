@@ -1,14 +1,15 @@
-# Windows hardware acceleration (Stage 2B, in progress)
+# Windows hardware acceleration (Stage 2B)
 
 This page records the state of the Windows hardware H.264 work, so that anyone reading the
 repository knows what exists, what does not, and what is needed to continue.
 
 ## 1. Status
 
-Stage 2B is **in progress**. A Media Foundation backend exists in code (`v6cast_media::mf`) and
-is measured on real GPUs with `codec_check` (below) before it is wired into the programs, in
-this order: hardware decode in the viewer, then hardware encode, then Windows capture (Desktop
-Duplication and Windows Graphics Capture).
+Stage 2B is **done in code**. A Media Foundation backend (`v6cast_media::mf`) was measured on
+real GPUs with `codec_check` (below) before it was wired into the programs, in this order:
+hardware decode in the viewer, then hardware encode, then Windows capture (Desktop Duplication
+and Windows Graphics Capture). The Windows host has run with a viewer on the same machine; a
+Windows host across the internet is still to be tested.
 
 - **Decode: in use.** On Windows, `open_decoder` gives the viewer Microsoft's H.264 decoder with
   DXVA on the first real GPU in DXGI order (the GPU of the main display comes first; Microsoft's
@@ -23,8 +24,8 @@ Duplication and Windows Graphics Capture).
   to 176x144. Other GPUs are not tried: NVIDIA's encoder did not start on a GTX 1060 that drives
   no display next to an AMD primary. `codec_check` runs this choice as its "automatic choice"
   case.
-- **Capture: measured with `codec_check` on Windows 10 (GTX 1060); the host not yet run end to
-  end.** `ScreenCapture` captures a monitor with
+- **Capture: in use by the Windows host.** Measured with `codec_check` on Windows 10 (GTX 1060),
+  and run in the host with a viewer on the same machine. `ScreenCapture` captures a monitor with
   DXGI Desktop Duplication, on a Direct3D 11 device of the GPU that drives it, and draws the
   pointer in itself; Windows draws nothing on the screen. A window, a rotated monitor and a
   monitor Desktop Duplication cannot open go to Windows Graphics Capture, which shows a yellow
@@ -45,8 +46,9 @@ NVIDIA GeForce RTX 3060.
 - **Windows decoding with DXVA** (Media Foundation), in the viewer, with openh264 as fallback.
 - **Windows hardware encoding** (Media Foundation) chosen by `open_encoder`, with openh264 as
   fallback; checked with `codec_check`, used by the Windows host.
-- **Windows capture** for the host, in code: Desktop Duplication for a monitor, Windows
-  Graphics Capture for a window; `codec_check` captures the primary monitor with both.
+- **Windows capture** in the host: Desktop Duplication for a monitor, Windows Graphics Capture
+  for a window, limited to the stream's frame rate; `codec_check` captures the primary monitor
+  with both.
 - **Linux with VA-API** (AMD and Intel), behind the opt-in `vaapi` feature of `v6cast-media`.
   Tested in a container on an AMD GPU; see the [media pipeline](../README.md#media-pipeline).
 - **Software H.264 with openh264** on all platforms, including Windows. It is built from the
@@ -138,7 +140,7 @@ codec_check.exe --quick   (1080p60 only, about a minute)
 
 - On Windows, the software path uses the CPU. It may need more CPU than a hardware path and may
   limit the frame rate or resolution at 1440p and Native.
-- No performance is promised for Windows. No Windows numbers have been measured.
+- No performance is promised for Windows. The numbers measured so far are in section 7.
 
 ## 7. What has been tested on Windows
 
@@ -161,7 +163,15 @@ codec_check.exe --quick   (1080p60 only, about a minute)
     memory", state 0x4000). The software decoder now relabels Main-profile SPS as Baseline, which
     decodes the recorded streams frame by frame (v6cast streams have no B-slices). The
     comparisons against openh264 in the decoder section failed for the same reason.
-- Not yet: the `view` program with DXVA decoding on a real machine; live audio.
+- Screen capture with `codec_check` on Windows 10 (GTX 1060, a 1920x1000 monitor at 90 Hz):
+  both methods start, deliver frames at the monitor's size and convert each in 4.4 ms (Desktop
+  Duplication, GPU copy 0.5 ms) and 5.9 ms (Windows Graphics Capture, GPU copy 1.6 ms). Desktop
+  Duplication delivered 218 frames a second while the mouse moved, hence the rate limit.
+- The `host` and `view` programs on one machine (RTX 3060): Desktop Duplication, NVIDIA's encoder
+  MFT, DXVA decoding. Under the 60 fps limit the capture converted 60 of the 195 frames a second
+  Windows delivered, in 4.2 ms each.
+- Not yet: a Windows host watched from another network (blocked by the host's router so far);
+  live audio.
 
 ## 8. How to continue
 
@@ -170,7 +180,7 @@ The H.264 abstraction in `v6cast-media` already supports more backends:
 `FallbackEncoder` and `FallbackDecoder` switch to software when a hardware backend fails.
 The Media Foundation decoder and the main GPU's hardware encoder are in that choice (Windows
 `hardware_caps`), and the Windows host captures with Desktop Duplication and Windows Graphics
-Capture. What is left is testing the Windows host on real machines, and then, if the copy
+Capture. What is left is testing the Windows host across the internet, and then, if the copy
 through system memory shows in the measurements, feeding captured textures to the encoder on
 the GPU (only when the captured monitor and the encoder share a GPU).
 

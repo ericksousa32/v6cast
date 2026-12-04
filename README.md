@@ -13,20 +13,20 @@ v6cast is being built in four stages (see the technical plan in the issue tracke
 |-------|-------|--------|
 | 1 | Network engine: wire format, QUIC over IPv6, group-token auth, IPv6 discovery, telemetry | Done; validated between a Fedora host and a Windows viewer on different networks over the internet (the host behind IPv4 CGNAT, direct IPv6) |
 | 2A | Media pipeline on Linux: capture, scaling, H.264 encode/decode, rendering, conditional audio | Code done and tested in a container; live capture not yet tested on a real session |
-| 2B | Hardware H.264 and capture on Windows (NVIDIA, Intel, AMD) | In progress: the Windows viewer decodes with the GPU (Media Foundation, DXVA) and the encoder selection picks the main GPU's Media Foundation encoder, both measured correct on AMD and NVIDIA with `codec_check`; Windows capture (Desktop Duplication for a monitor, Windows Graphics Capture for a window) works in `codec_check` on Windows 10; the host is not yet tested end to end. See [Windows hardware acceleration](docs/windows-hardware-acceleration.md) |
-| 3 | Runtime: connects the network engine to the media pipeline | S0–S5 merged in dev (host pipeline, host and viewer sessions, host and view programs); S6 (bitrate control) in review; S7 (audio) pending |
+| 2B | Hardware H.264 and capture on Windows (NVIDIA, Intel, AMD) | Done in code: the Windows viewer decodes with the GPU (Media Foundation, DXVA) and the encoder selection picks the main GPU's Media Foundation encoder, both measured correct on AMD and NVIDIA with `codec_check`; Windows capture (Desktop Duplication for a monitor, Windows Graphics Capture for a window) works in `codec_check` and in the Windows host, tested with a viewer on the same machine. A Windows host across the internet is still to be tested. See [Windows hardware acceleration](docs/windows-hardware-acceleration.md) |
+| 3 | Runtime: connects the network engine to the media pipeline | S0–S6 merged in dev (host pipeline, host and viewer sessions, host and view programs, bitrate control); S7 (audio) pending |
 | 4 | Graphical interface | Not implemented |
 
 Today the repository contains the network engine, the Linux media pipeline (see
 [Media pipeline](#media-pipeline)), the host and viewer sessions of Stage 3 and two test programs
-that use them, `host` (Linux) and `view` (Linux and Windows): see
+that use them, `host` and `view` (Linux and Windows): see
 [Sharing a screen](#sharing-a-screen-test-programs). There is no graphical application yet
 (Stage 4), and no audio (Stage 3, S7).
 
 ## Supported platforms
 
 - Fedora Linux
-- Windows, as a viewer (CI builds and tests it; the `view` program was tested on a real Windows machine, watching a Fedora host over the internet)
+- Windows, as a viewer and as a host (CI builds and tests it; the `view` program was tested on a real Windows machine, watching a Fedora host over the internet; the `host` program was tested with a viewer on the same Windows machine)
 
 ## Architecture
 
@@ -274,8 +274,8 @@ Known limits:
 - Done in code and tested in the container: presets, scaler, codec abstraction, VA-API
   encode and decode, renderer, capture and audio planning.
 - Not yet tested: live capture on a real Wayland session, and the hardware encoder on
-  real hardware through the host. Windows, NVIDIA, Intel and AMD hardware is Stage 2B, in
-  progress; see [Windows hardware acceleration](docs/windows-hardware-acceleration.md).
+  real hardware through the host. Windows, NVIDIA, Intel and AMD hardware is Stage 2B;
+  see [Windows hardware acceleration](docs/windows-hardware-acceleration.md).
 
 ## Isolated build environment
 
@@ -470,6 +470,29 @@ New-NetFirewallRule -DisplayName "v6cast host" -Direction Inbound `
 
 Use the `Private` profile for home networks. Only use `Public` if you understand the risk.
 
+If a viewer still cannot connect (it reports that the host did not answer):
+
+- **A block rule for `host.exe`.** The first time `host.exe` listens, Windows asks whether to
+  allow it. Closing or cancelling that prompt creates an inbound rule that blocks the program,
+  and a block rule wins over any allow rule. List the rules and remove a `Block` one named
+  `host.exe` (as administrator):
+
+  ```powershell
+  Get-NetFirewallRule -Direction Inbound | Where-Object { $_.DisplayName -like "*host*" -or $_.DisplayName -like "v6cast*" } | Format-Table DisplayName, Enabled, Action, Profile
+  Remove-NetFirewallRule -DisplayName "host.exe"
+  ```
+
+- **The network is marked Public.** A rule with `-Profile Private` does not apply then. Check
+  with `Get-NetConnectionProfile` (`NetworkCategory`), and either mark the network private
+  (`Set-NetConnectionProfile -InterfaceAlias "Ethernet" -NetworkCategory Private`, with the
+  alias that command showed) or create the rule with `-Profile Any`.
+- **A test on the host itself.** `view.exe '[::1]:47600'` on the host's machine checks the host
+  and the token without the network. If that works and a remote viewer does not, look at the
+  router (below).
+- **Ping is not a test.** Windows answers no IPv6 ping by default, and a router may let ping
+  through while it blocks UDP. To make ping answer, allow ICMPv6 echo (as administrator):
+  `New-NetFirewallRule -DisplayName "v6cast ping (ICMPv6 echo)" -Direction Inbound -Protocol ICMPv6 -IcmpType 128 -Profile Any -Action Allow`.
+
 ### Router (IPv6 inbound)
 
 Viewers reach the host only if the router forwards inbound UDP to the host's global IPv6
@@ -479,7 +502,12 @@ address. Many routers block inbound IPv6 by default. In the router's firewall se
    `ipconfig` on Windows, look for the address that is not `fe80::` or `fd…`/`fc…`).
 2. Add an inbound rule that allows UDP `PORT` to that address.
 
-The menu names depend on the router, so follow its own documentation.
+The menu names depend on the router ("IPv6 firewall", "IPv6 security", "IPv6 pinhole",
+"allow inbound IPv6 connections"), so follow its own documentation. Some routers supplied by an
+internet provider offer no such setting; the provider can open it, or the modem can be put in
+bridge mode behind a router of your own. This is the usual cause when a viewer on the same
+machine connects and one on another network does not. A viewer needs nothing of this: it opens
+the connection.
 
 ## Known limits
 
@@ -491,9 +519,10 @@ The menu names depend on the router, so follow its own documentation.
   late.
 - **No overlay fallback.** If IPv6 is not reachable end to end, v6cast does not connect.
   There is no relay or alternative transport.
-- **The Windows host has not yet run end to end on a real machine.** Windows capture works in
-  `codec_check` on Windows 10 (both methods), but the host with a viewer is still to be tested. Only the main GPU's encoder is used: NVIDIA's did
-  not start on a GPU that drives no display. A captured window shows a yellow border on
+- **The Windows host is tested on one machine only.** It works with a viewer on the same
+  machine (Desktop Duplication, NVIDIA's encoder, DXVA decoding); a viewer on another network
+  is still to be tested. Only the main GPU's encoder is used: NVIDIA's did not start on a GPU
+  that drives no display. A captured window shows a yellow border on
   Windows 10. See [Windows hardware acceleration](docs/windows-hardware-acceleration.md).
 - **No application yet.** Only the `host` and `view` test programs exist; the interface is
   Stage 4. There is no audio (S7). A Windows viewer needs no inbound firewall rule; a
