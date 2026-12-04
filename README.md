@@ -13,7 +13,7 @@ v6cast is being built in four stages (see the technical plan in the issue tracke
 |-------|-------|--------|
 | 1 | Network engine: wire format, QUIC over IPv6, group-token auth, IPv6 discovery, telemetry | Done; validated between a Fedora host and a Windows viewer on different networks over the internet (the host behind IPv4 CGNAT, direct IPv6) |
 | 2A | Media pipeline on Linux: capture, scaling, H.264 encode/decode, rendering, conditional audio | Code done and tested in a container; live capture not yet tested on a real session |
-| 2B | Hardware H.264 and capture on Windows (NVIDIA, Intel, AMD) | In progress: the Windows viewer decodes with the GPU (Media Foundation, DXVA), measured correct on AMD and NVIDIA with `codec_check`; hardware encoding is still being measured and Windows capture is not written. See [Windows hardware acceleration](docs/windows-hardware-acceleration.md) |
+| 2B | Hardware H.264 and capture on Windows (NVIDIA, Intel, AMD) | In progress: the Windows viewer decodes with the GPU (Media Foundation, DXVA), measured correct on AMD and NVIDIA with `codec_check`; the encoder selection picks the main GPU's Media Foundation encoder, but no Windows program encodes yet because Windows capture is not written. See [Windows hardware acceleration](docs/windows-hardware-acceleration.md) |
 | 3 | Runtime: connects the network engine to the media pipeline | S0–S5 merged in dev (host pipeline, host and viewer sessions, host and view programs); S6 (bitrate control) in review; S7 (audio) pending |
 | 4 | Graphical interface | Not implemented |
 
@@ -453,9 +453,10 @@ The menu names depend on the router, so follow its own documentation.
   late.
 - **No overlay fallback.** If IPv6 is not reachable end to end, v6cast does not connect.
   There is no relay or alternative transport.
-- **No Windows hardware encoding in the programs yet.** The Windows viewer decodes with the GPU
-  (DXVA); encoding on Windows would use openh264, and the Media Foundation encoders are still
-  being measured with `codec_check`; see
+- **No Windows host yet.** On Windows the encoder selection picks the Media Foundation hardware
+  encoder of the main GPU (openh264 if it is missing or fails), but there is no Windows capture,
+  so no program encodes there yet; `codec_check` checks that choice. Only the main GPU's encoder
+  is used: NVIDIA's did not start on a GPU that drives no display. See
   [Windows hardware acceleration](docs/windows-hardware-acceleration.md).
 - **No application yet.** Only the `host` and `view` test programs exist; the interface is
   Stage 4. Windows can only view (no Windows capture, Stage 2B) and there is no audio (S7). The

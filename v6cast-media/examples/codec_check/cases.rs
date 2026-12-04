@@ -342,8 +342,11 @@ pub fn run_encode(c: &EncodeCase) {
     let subject = c.subject.as_str();
     let item = c.item();
     // A reference backend is not a candidate: its problems are information.
+    // So is openh264 when the automatic choice lands on it (no GPU encoder):
+    // its limits are known and measured in the openh264 section.
+    let reference = std::cell::Cell::new(c.reference);
     let chk = |item: &str, status: &str, note: &str| {
-        let status = if c.reference && status != "OK" {
+        let status = if reference.get() && status != "OK" {
             "INFO"
         } else {
             status
@@ -388,6 +391,12 @@ pub fn run_encode(c: &EncodeCase) {
     };
     for line in setup {
         println!("  {line}");
+    }
+    if let Enc::Auto(e) = &enc {
+        if e.backend() == v6cast_media::codec::Backend::Software {
+            println!("  no hardware encoder chosen: openh264's known limits count as information");
+            reference.set(true);
+        }
     }
     println!(
         "  open took {:.1} ms",
@@ -506,7 +515,7 @@ pub fn run_encode(c: &EncodeCase) {
     };
 
     // Speed.
-    let (status, note) = if c.reference && s_all.avg > budget {
+    let (status, note) = if reference.get() && s_all.avg > budget {
         (
             "INFO",
             format!(

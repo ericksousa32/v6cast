@@ -2,9 +2,9 @@
 //!
 //! [`open_encoder`] and [`open_decoder`] pick the best available backend for a
 //! [`BackendPreference`]: hardware first (VA-API on Linux, when compiled in and
-//! when the device reports the needed H.264 profile; on Windows, decoding
-//! only, Media Foundation with DXVA on a GPU), then the software backend
-//! (openh264). The returned [`FallbackEncoder`] and [`FallbackDecoder`]
+//! when the device reports the needed H.264 profile; on Windows, Media
+//! Foundation on the main GPU: its hardware encoder, and Microsoft's decoder
+//! with DXVA), then the software backend (openh264). The returned [`FallbackEncoder`] and [`FallbackDecoder`]
 //! also switch to software if a hardware backend fails while running.
 //!
 //! Low-latency settings on every backend: Constrained Baseline or Main, no
@@ -303,11 +303,14 @@ fn hardware_caps() -> Vec<BackendCaps> {
     crate::vaapi::probe().into_iter().collect()
 }
 
-/// Hardware backends on Windows: Media Foundation, for decoding only (the
-/// encoders are still being measured with `codec_check`).
+/// Hardware backends on Windows: Media Foundation, as two entries (the
+/// encoder and the decoder say which transform and GPU they use).
 #[cfg(windows)]
 fn hardware_caps() -> Vec<BackendCaps> {
-    crate::mf::decoder_caps().into_iter().collect()
+    crate::mf::encoder_caps()
+        .into_iter()
+        .chain(crate::mf::decoder_caps())
+        .collect()
 }
 
 /// Hardware backends compiled into this build: none without the `vaapi` feature.
@@ -323,6 +326,8 @@ fn open_hardware_encoder(
     match backend {
         #[cfg(all(target_os = "linux", feature = "vaapi"))]
         Backend::Vaapi => Ok(Box::new(crate::vaapi::VaapiEncoder::new(config)?)),
+        #[cfg(windows)]
+        Backend::MediaFoundation => Ok(Box::new(crate::mf::open_hardware_encoder(config)?)),
         _ => {
             let _ = config;
             Err(CodecError::Unavailable("hardware encoder"))

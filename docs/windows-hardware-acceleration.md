@@ -15,7 +15,14 @@ Graphics Capture).
   Basic Render Driver is never used). It is opened at the first SPS of 320x192 or larger; smaller
   streams, a GPU that refuses DXVA and any decoding error go to openh264, as on VA-API. Pictures
   are copied to system memory and drawn by the same wgpu renderer as before.
-- **Encode: not used yet.** Windows encodes with openh264 while the encoders are measured.
+- **Encode: in the encoder selection, not yet in a program.** On Windows, `open_encoder` opens the
+  first hardware H.264 encoder MFT of the same GPU (the main display's), fed from Direct3D 11
+  textures that the backend fills (system memory if the encoder refuses them), Main with CABAC
+  by default and Baseline on request. A missing encoder, one that does not open and any encoding
+  error go to openh264, as on VA-API. No minimum size: AMD's and NVIDIA's encoders passed down
+  to 176x144. Other GPUs are not tried: NVIDIA's encoder did not start on a GTX 1060 that drives
+  no display next to an AMD primary. No Windows program encodes yet, as there is no Windows
+  capture; `codec_check` runs this choice as its "automatic choice" case.
 - **Capture: not written.**
 
 Testers lined up: an AMD Radeon RX 9060 XT and an NVIDIA GeForce GTX 1060 6GB in one PC, and an
@@ -24,6 +31,8 @@ NVIDIA GeForce RTX 3060.
 ## 2. What works today
 
 - **Windows decoding with DXVA** (Media Foundation), in the viewer, with openh264 as fallback.
+- **Windows hardware encoding** (Media Foundation) chosen by `open_encoder`, with openh264 as
+  fallback; checked with `codec_check`, waiting for Windows capture to be used by a program.
 - **Linux with VA-API** (AMD and Intel), behind the opt-in `vaapi` feature of `v6cast-media`.
   Tested in a container on an AMD GPU; see the [media pipeline](../README.md#media-pipeline).
 - **Software H.264 with openh264** on all platforms, including Windows. It is built from the
@@ -45,7 +54,7 @@ NVIDIA GeForce RTX 3060.
 - **`MfDecoder`**: Microsoft's H.264 decoder MFT, with DXVA on a chosen adapter or in software,
   low-latency mode, NV12 read back and cropped to the SPS size.
 - Not done: no direct NVENC/AMF/Quick Sync SDKs (Media Foundation reaches the same hardware
-  through the vendors' MFTs), no Windows capture yet, no use in `open_encoder`.
+  through the vendors' MFTs), no Windows capture yet.
 
 ## 4. codec_check
 
@@ -64,6 +73,9 @@ The log holds no user or computer name.
   (CABAC for Main), no B-frames, SPS on every IDR and the right SPS size, decoding by openh264
   and PSNR against the source. Edge cases: a new encoder at a new size, a 250 ms keyframe
   period, 1366x768, 320x192 and 176x144 (skip the last two with `--no-small`).
+- The automatic choice: the encoder `open_encoder` picks, as the programs open it, through the
+  same checks at 1080p30 Main (openh264's known limits count as information when no hardware
+  encoder is chosen).
 - Microsoft's software encoder and openh264, for comparison.
 - Decoders (DXVA on each GPU, Microsoft's software decoder, openh264) on the streams made above,
   including across GPUs (AMD-encoded on NVIDIA and the reverse) and a resolution change: errors,
@@ -132,8 +144,10 @@ codec_check.exe --quick   (1080p60 only, about a minute)
 The H.264 abstraction in `v6cast-media` already supports more backends:
 `open_encoder` and `open_decoder` choose a backend from a `BackendPreference`, and
 `FallbackEncoder` and `FallbackDecoder` switch to software when a hardware backend fails.
-The Media Foundation decoder is already in that choice (Windows `hardware_caps`); the encoders
-join it once `codec_check` shows which encoders, input modes and sizes work.
+The Media Foundation decoder and the main GPU's hardware encoder are in that choice (Windows
+`hardware_caps`); what is left is Windows capture (Windows Graphics Capture), so that a Windows
+host encodes, and then feeding captured textures to the encoder without the copy through
+system memory.
 
 What is needed:
 
