@@ -102,7 +102,7 @@ Type a line in the host's terminal and press Enter:
 ## `view`
 
 ```text
-view ADDRESS [--token T] [--name NAME] [--software]
+view ADDRESS [--token T] [--name NAME] [--software] [--mute|--no-audio]
 view --test-pattern
 ```
 
@@ -115,10 +115,15 @@ view --test-pattern
 | `--name NAME` | Name the host sees | The login name (`USER` or `USERNAME`) |
 | `--software` | Decodes with openh264 only | GPU when available (VA-API on Linux, Media Foundation with DXVA on Windows) |
 | `--test-pattern` | Opens the window with a moving test pattern, no network: checks the window and the GPU | - |
+| `--mute` | Starts with the host's audio muted (`M` unmutes it) | Audio on, except with a host on the same machine |
+| `--no-audio` | Does not play the host's audio or open the sound device | Audio on |
 | `--help` | Prints the usage | - |
 
 When it joins, the viewer prints what audio the host sends (`audio: Opus 128 kbit/s, 2 channels,
-10 ms frames`) or why it sends none. It does not play it yet (S7d).
+10 ms frames`) or why it sends none, then `audio plays through PipeWire` (or `WASAPI`), or why it
+cannot be played. A host on the same machine (its address is `[::1]` or one of this machine's)
+starts the audio muted: the host's capture of the system's audio would send the viewer's sound
+back, an echo that grows.
 
 ### Keys in the window
 
@@ -128,6 +133,7 @@ When it joins, the viewer prints what audio the host sends (`audio: Opus 128 kbi
 | `Esc` | Leaves full screen, or quits |
 | `1`, `2`, `3`, `4` | Asks the host for 720p, 1080p, 1440p or native (the host decides) |
 | `R` | Asks the host for the other frame rate (30 or 60) |
+| `M` | Mutes or unmutes the audio |
 
 ### Examples
 
@@ -136,6 +142,8 @@ When it joins, the viewer prints what audio the host sends (`audio: Opus 128 kbi
 | Check the window and the GPU | `./view --test-pattern` | `.\view.exe --test-pattern` |
 | Connect to a host | `./view '[2001:db8::1]:47600'` | `.\view.exe '[2001:db8::1]:47600'` |
 | Connect on the default port | `./view 2001:db8::1` | `.\view.exe 2001:db8::1` |
+| Start with the audio muted | `./view '[2001:db8::1]:47600' --mute` | `.\view.exe '[2001:db8::1]:47600' --mute` |
+| Without audio | `./view '[2001:db8::1]:47600' --no-audio` | `.\view.exe '[2001:db8::1]:47600' --no-audio` |
 | With a name and the token on the command line | `./view '[2001:db8::1]:47600' --name alice --token 'a long secret shared with the group'` | `.\view.exe '[2001:db8::1]:47600' --name alice --token "a long secret shared with the group"` |
 | Software decoding | `./view '[2001:db8::1]:47600' --software` | `.\view.exe '[2001:db8::1]:47600' --software` |
 | Host on the same machine | `./view '[::1]:47600'` | `.\view.exe '[::1]:47600'` |

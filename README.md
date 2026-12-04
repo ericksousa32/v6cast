@@ -14,14 +14,15 @@ v6cast is being built in four stages (see the technical plan in the issue tracke
 | 1 | Network engine: wire format, QUIC over IPv6, group-token auth, IPv6 discovery, telemetry | Done; validated between a Fedora host and a Windows viewer on different networks over the internet (the host behind IPv4 CGNAT, direct IPv6) |
 | 2A | Media pipeline on Linux: capture, scaling, H.264 encode/decode, rendering, conditional audio | Code done and tested in a container; live capture not yet tested on a real session |
 | 2B | Hardware H.264 and capture on Windows (NVIDIA, Intel, AMD) | Done in code: the Windows viewer decodes with the GPU (Media Foundation, DXVA) and the encoder selection picks the main GPU's Media Foundation encoder, both measured correct on AMD and NVIDIA with `codec_check`; Windows capture (Desktop Duplication for a monitor, Windows Graphics Capture for a window) works in `codec_check` and in the Windows host, tested with a viewer on the same machine. A Windows host across the internet is still to be tested. See [Windows hardware acceleration](docs/windows-hardware-acceleration.md) |
-| 3 | Runtime: connects the network engine to the media pipeline | S0–S6 merged in dev (host pipeline, host and viewer sessions, host and view programs, bitrate control); S7 (audio) in progress: the host sends Opus audio, the viewer does not play it yet |
+| 3 | Runtime: connects the network engine to the media pipeline | S0–S6 merged in dev (host pipeline, host and viewer sessions, host and view programs, bitrate control); S7 (audio) in progress: the host sends Opus audio and the viewer plays it; manual tests pending |
 | 4 | Graphical interface | Not implemented |
 
 Today the repository contains the network engine, the Linux media pipeline (see
 [Media pipeline](#media-pipeline)), the host and viewer sessions of Stage 3 and two test programs
 that use them, `host` and `view` (Linux and Windows): see
 [Sharing a screen](#sharing-a-screen-test-programs). There is no graphical application yet
-(Stage 4), and the viewer does not play the host's audio yet (Stage 3, S7d).
+(Stage 4). Audio (Stage 3, S7) works in code and in automated tests; it is not yet tested by
+hand on real machines.
 
 ## Supported platforms
 
@@ -37,7 +38,7 @@ The code is a Cargo workspace with five crates:
 | `v6cast-protocol` | Binary wire format: media datagram header, control messages, frame fragmentation and reassembly. No I/O, no async. | Implemented |
 | `v6cast-net` | Network engine: QUIC (`quinn`) server and client over IPv6-only sockets, multi-viewer fan-out, IPv6 discovery, telemetry | Implemented |
 | `v6cast-media` | Screen/window capture, scaling, H.264 codec, local rendering | Linux implemented (Stage 2A) |
-| `v6cast-runtime` | Ties the network and media crates together, session management | Host video and audio pipelines, host session, bitrate control; viewer session (receive, keyframe recovery, decode); no audio playback yet |
+| `v6cast-runtime` | Ties the network and media crates together, session management | Host video and audio pipelines, host session, bitrate control; viewer session (receive, keyframe recovery, decode, audio playback) |
 | `v6cast-ui` | Graphical interface | Skeleton (Stage 4) |
 
 ### Transport
@@ -191,14 +192,15 @@ The `v6cast-media` crate (Linux, Stage 2A) contains these modules:
   audio and no error is raised. On Windows the window's process and its child processes are
   captured with process loopback, which needs Windows 11 or Windows 10 build 20348 or later
   (not Windows 10 22H2). The whole system's audio can be asked for instead. Audio is encoded
-  with Opus (`audio::opus`) in 10 ms frames.
+  with Opus (`audio::opus`) in 10 ms frames, and played on the default output device
+  (`audio::playback`: a PipeWire stream on Linux, WASAPI shared mode on Windows).
 
 Features:
 
 | Feature | What it adds | Build needs (Linux) |
 |---------|--------------|---------------------|
 | `vaapi` | VA-API H.264 encode and decode | `libva`, `libgbm`, `libdrm` development files, `clang`, `pkg-config` |
-| `pipewire` | Portal screen/window capture and audio | `libpipewire-0.3` and `libspa-0.2` development files, `clang`, `pkg-config` |
+| `pipewire` | Portal screen/window capture, audio capture and playback | `libpipewire-0.3` (0.3.49 or newer) and `libspa-0.2` development files, `clang`, `pkg-config` |
 
 On Debian and Ubuntu the packages are `libva-dev libgbm-dev libdrm-dev libclang-dev clang
 pkg-config libpipewire-0.3-dev libspa-0.2-dev`. On Fedora, `libva-devel`, `mesa-libgbm-devel`,
@@ -382,8 +384,8 @@ Linux the portal does not say which application owns the window: name it with
 once, when the host starts, so start its sound first. Without `--audio-app`, or when the
 application plays nothing, the window is sent without audio and the host says why;
 `--system-audio` sends the whole system's audio instead, and `--no-audio` sends none. Every
-viewer is told what audio comes, or why none does, when it joins. The viewer does not play it
-yet (S7d).
+viewer is told what audio comes, or why none does, when it joins, and plays it (see the viewer
+below).
 
 The host and the viewers must come from the same version: the control protocol changed with the
 audio (version 2), and a viewer of an older build is refused.
@@ -456,6 +458,17 @@ arrive and as they are shown (mean, spread, worst), the display's refresh rate, 
 each frame took to decode (mean, longest, longest keyframe) with the frame sizes. 60 fps
 cannot show evenly on a 144 Hz display (each picture stays 2 or 3 refreshes); a variable
 refresh rate (G-SYNC, FreeSync) or 120 Hz fixes that.
+
+The viewer plays the host's audio on the default output device, 40 ms behind to absorb the
+network's jitter (some 50 to 70 ms after the pictures, which are shown as soon as they are
+decoded). `M` mutes and unmutes it, `--mute` starts muted, and `--no-audio` does not open the
+sound device. When the host runs on the same machine, the viewer starts muted: the host's capture
+of the system's audio would take the viewer's sound and send it back, an echo that grows. Unmute
+with `M` when the host shares a window's own audio, or with headphones on a machine whose host
+captures the speakers only. Every 5 seconds the terminal adds the audio: frames played,
+concealed (lost), skipped, late, the times it ran dry (also when the host's sound pauses: a
+silent host sends nothing), the audio buffered and the playback rate correction, in parts per
+million, that keeps the delay steady although the two sound cards' clocks differ.
 
 What to check on a first test: the picture appears within a second or two of connecting; the
 frame rate in the title stays at the host's (30 or 60); a preset change on the host shows a
@@ -553,7 +566,7 @@ the connection.
   that drives no display. A captured window shows a yellow border on
   Windows 10. See [Windows hardware acceleration](docs/windows-hardware-acceleration.md).
 - **No application yet.** Only the `host` and `view` test programs exist; the interface is
-  Stage 4. The viewer does not play audio yet (S7d). A Windows viewer needs no inbound firewall rule; a
+  Stage 4. Audio is not yet tested by hand on real machines (S7e). A Windows viewer needs no inbound firewall rule; a
   Windows host does.
 - **The bitrate adapts, the size does not.** When the encoder cannot keep the frame rate
   (openh264 at large sizes), the host says so but does not lower the preset itself.

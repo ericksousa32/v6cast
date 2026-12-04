@@ -53,8 +53,9 @@
 //!
 //! The host's audio ([`host_audio`]): the capture is encoded with Opus on its
 //! own thread and sent next to the video, on the same clock; the viewer is
-//! told about it with an `AudioConfig` when it joins. The viewer keeps that
-//! config and counts the audio frames; playing them comes in S7d.
+//! told about it with an `AudioConfig` when it joins. The viewer plays it
+//! ([`viewer_audio`]): a jitter buffer of 40 ms, Opus loss concealment, and a
+//! slow rate correction against the drift between the two sound cards.
 
 #![forbid(unsafe_code)]
 
@@ -72,6 +73,7 @@ pub mod keyframe;
 pub mod keyframe_cover;
 pub mod pacer;
 pub mod source;
+pub mod viewer_audio;
 pub mod viewer_session;
 pub mod viewer_video;
 
@@ -98,6 +100,9 @@ pub use keyframe::{KeyframeScheduler, KeyframeStats};
 pub use keyframe_cover::KeyframeCover;
 pub use pacer::{FramePacer, PacedFrame, PacerStats, Tick};
 pub use source::{Motion, Segment, SyntheticSource, VideoSource};
+pub use viewer_audio::{
+    AudioOutput, AudioPlayStats, DeviceOutput, ManualOutput, OutputGuard, DEFAULT_AUDIO_DELAY,
+};
 pub use viewer_session::{
     EndReason, ViewerEvent, ViewerReport, ViewerSession, ViewerSettings, ViewerStats,
 };

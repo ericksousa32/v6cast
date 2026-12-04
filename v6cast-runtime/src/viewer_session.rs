@@ -34,30 +34,41 @@
 //! * **Ending.** The session ends when the host closes it, the connection is
 //!   lost, the host breaks the protocol, the decode thread dies, or on
 //!   [`ViewerSession::stop`]; one [`ViewerEvent::Ended`] says why (none for
-//!   a stop). Dropping the session stops it. The host's `AudioConfig` is
-//!   kept ([`ViewerSession::audio_config`]) and reported as
-//!   [`ViewerEvent::AudioAnnounced`]; audio frames are counted and dropped
-//!   until playback comes (S7d).
+//!   a stop). Dropping the session stops it.
+//! * **Audio.** The host's `AudioConfig` is kept
+//!   ([`ViewerSession::audio_config`]) and reported as
+//!   [`ViewerEvent::AudioAnnounced`]. With an [`AudioOutput`]
+//!   ([`ViewerSession::connect_with_audio`]) Opus audio is played through
+//!   it ([`crate::viewer_audio`]): the output is started off the network
+//!   task when the host announces it, reported as
+//!   [`ViewerEvent::AudioStarted`] or [`ViewerEvent::AudioUnavailable`], and
+//!   audio frames go to its jitter buffer. Without one they are counted and
+//!   dropped. [`ViewerSession::set_audio_muted`] mutes it.
 
 use std::future::Future;
 use std::net::SocketAddrV6;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self as std_mpsc, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use tokio::sync::{mpsc, watch};
+use v6cast_media::audio::opus::OpusDecoder;
 use v6cast_media::VideoDecoder;
 use v6cast_net::ReceiverTelemetry;
 use v6cast_net::{close_code, Client, ClientConfig, NetError, Session, TransportSettings};
 use v6cast_protocol::{
-    AudioConfig, ControlMessage, Frame, FrameRate, KeyframeRequest, MediaKind, Preset,
+    AudioConfig, ControlMessage, Frame, FrameRate, KeyframeRequest, MediaKind, OpusConfig, Preset,
     PresetRequest, Push, Reassembler, ReassemblyConfig, ReassemblyStats, StreamConfig,
 };
 
 use crate::config::ViewerConfig;
 use crate::error::RuntimeError;
 use crate::frame_gate::{FrameGate, GateStats};
+use crate::viewer_audio::{
+    playable, AudioOutput, AudioPlayStats, AudioQueue, OutputGuard, Playout, DEFAULT_AUDIO_DELAY,
+};
 use crate::viewer_video::{
     DecodeStats, DecodeThreadError, Pictures, ReceivedFrame, ViewerVideoThread,
 };
@@ -81,6 +92,10 @@ pub struct ViewerSettings {
     /// Capacity of the event queue (at least 1).
     pub event_queue: usize,
     pub reassembly: ReassemblyConfig,
+    /// Audio buffered before playing, against the network's jitter.
+    pub audio_delay: Duration,
+    /// Start with the audio muted.
+    pub start_muted: bool,
 }
 
 impl Default for ViewerSettings {
@@ -90,6 +105,8 @@ impl Default for ViewerSettings {
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             event_queue: DEFAULT_VIEWER_EVENT_QUEUE,
             reassembly: ReassemblyConfig::default(),
+            audio_delay: DEFAULT_AUDIO_DELAY,
+            start_muted: false,
         }
     }
 }
@@ -117,6 +134,11 @@ pub enum ViewerEvent {
     StreamStarted(StreamConfig),
     /// The host said what audio it sends, or why it sends none.
     AudioAnnounced(AudioConfig),
+    /// The host's audio plays through this output (`PipeWire`, `WASAPI`).
+    AudioStarted(String),
+    /// The host's audio cannot be played here, and why; the session goes
+    /// on without it.
+    AudioUnavailable(String),
     /// The session ended; nothing more comes. Not sent for a stop.
     Ended(EndReason),
 }
@@ -130,8 +152,12 @@ pub struct ViewerStats {
     pub bytes: u64,
     /// Video frames reassembled.
     pub frames: u64,
-    /// Audio frames received (not played before S7d).
+    /// Audio frames received.
     pub audio_frames: u64,
+    /// The audio's playback (zero without an output or before the host's
+    /// audio).
+    pub audio: AudioPlayStats,
+    pub audio_muted: bool,
     /// Frames passed by the gate that the decode queue had no room for.
     pub queue_drops: u64,
     pub configs: u64,
@@ -205,6 +231,11 @@ struct Shared {
     stats: Mutex<ViewerStats>,
     stream: Mutex<Option<StreamConfig>>,
     audio: Mutex<Option<AudioConfig>>,
+    /// The playing audio's buffer; audio frames go there.
+    audio_queue: Mutex<Option<Arc<AudioQueue>>>,
+    /// The running output; dropped on shutdown.
+    audio_output: Mutex<Option<OutputGuard>>,
+    muted: Arc<AtomicBool>,
     ended: Mutex<Option<EndReason>>,
     events: SyncSender<ViewerEvent>,
     control: mpsc::Sender<ControlMessage>,
@@ -212,6 +243,16 @@ struct Shared {
 }
 
 impl Shared {
+    /// The counters, with the audio's.
+    fn stats(&self) -> ViewerStats {
+        let mut stats = lock(&self.stats).clone();
+        if let Some(queue) = lock(&self.audio_queue).as_ref() {
+            stats.audio = queue.stats();
+        }
+        stats.audio_muted = self.muted.load(Ordering::Relaxed);
+        stats
+    }
+
     fn emit(&self, event: ViewerEvent) {
         if let Err(TrySendError::Full(_)) = self.events.try_send(event) {
             lock(&self.stats).dropped_events += 1;
@@ -269,6 +310,26 @@ impl ViewerSession {
         settings: ViewerSettings,
         decoder: Box<dyn VideoDecoder>,
     ) -> Result<Self, RuntimeError> {
+        Self::connect_inner(config, settings, decoder, None)
+    }
+
+    /// Like [`ViewerSession::connect`], playing the host's audio through
+    /// `audio` ([`crate::DeviceOutput`] for the default device).
+    pub fn connect_with_audio(
+        config: &ViewerConfig,
+        settings: ViewerSettings,
+        decoder: Box<dyn VideoDecoder>,
+        audio: Box<dyn AudioOutput>,
+    ) -> Result<Self, RuntimeError> {
+        Self::connect_inner(config, settings, decoder, Some(audio))
+    }
+
+    fn connect_inner(
+        config: &ViewerConfig,
+        settings: ViewerSettings,
+        decoder: Box<dyn VideoDecoder>,
+        audio: Option<Box<dyn AudioOutput>>,
+    ) -> Result<Self, RuntimeError> {
         if tokio::runtime::Handle::try_current().is_ok() {
             return Err(RuntimeError::AsyncContext);
         }
@@ -304,6 +365,7 @@ impl ViewerSession {
             &settings,
             config.telemetry_interval,
             decoder,
+            audio,
         )
     }
 
@@ -318,6 +380,7 @@ impl ViewerSession {
         settings: &ViewerSettings,
         telemetry_interval: Duration,
         decoder: Box<dyn VideoDecoder>,
+        audio_output: Option<Box<dyn AudioOutput>>,
     ) -> Result<Self, RuntimeError> {
         let (failure_tx, failures) = mpsc::channel(FAILURE_QUEUE);
         let (video, frames) = ViewerVideoThread::spawn(
@@ -335,6 +398,9 @@ impl ViewerSession {
             stats: Mutex::new(ViewerStats::default()),
             stream: Mutex::new(None),
             audio: Mutex::new(None),
+            audio_queue: Mutex::new(None),
+            audio_output: Mutex::new(None),
+            muted: Arc::new(AtomicBool::new(settings.start_muted)),
             ended: Mutex::new(None),
             events: event_tx,
             control,
@@ -350,6 +416,8 @@ impl ViewerSession {
             telemetry: ReceiverTelemetry::new(),
             gate: FrameGate::new(Instant::now()),
             telemetry_interval,
+            audio_output,
+            audio_delay: settings.audio_delay,
         };
         let task = runtime.spawn(async move {
             // The client's endpoint lives as long as the task.
@@ -412,11 +480,21 @@ impl ViewerSession {
     }
 
     pub fn stats(&self) -> ViewerStats {
-        let mut stats = lock(&self.shared.stats).clone();
+        let mut stats = self.shared.stats();
         if let Some(video) = &self.video {
             stats.decode = video.stats();
         }
         stats
+    }
+
+    /// Mutes or unmutes the audio. Muted audio keeps its place: unmuting
+    /// plays what is due then.
+    pub fn set_audio_muted(&self, muted: bool) {
+        self.shared.muted.store(muted, Ordering::Relaxed);
+    }
+
+    pub fn audio_muted(&self) -> bool {
+        self.shared.muted.load(Ordering::Relaxed)
     }
 
     /// Stops within [`VIEWER_STOP_TIMEOUT`]. See [`ViewerSession::stop_within`].
@@ -448,12 +526,14 @@ impl ViewerSession {
                 runtime.shutdown_timeout(deadline.saturating_duration_since(Instant::now()));
             }
         }
+        // The runtime is gone, so no output is started any more.
+        drop(lock(&self.shared.audio_output).take());
         // The task is gone, the frame sender with it: the thread ends.
         let decode = match self.video.take() {
             Some(video) => video.join_within(deadline.saturating_duration_since(Instant::now())),
             None => Ok(DecodeStats::default()),
         };
-        let mut stats = lock(&self.shared.stats).clone();
+        let mut stats = self.shared.stats();
         stats.decode = decode?;
         Ok(ViewerReport {
             stats,
@@ -510,6 +590,9 @@ struct Receiving<L> {
     telemetry: ReceiverTelemetry,
     gate: FrameGate,
     telemetry_interval: Duration,
+    /// Taken when the host announces Opus audio.
+    audio_output: Option<Box<dyn AudioOutput>>,
+    audio_delay: Duration,
 }
 
 impl<L: Link> Receiving<L> {
@@ -583,12 +666,53 @@ impl<L: Link> Receiving<L> {
                 tracing::info!("audio: {config:?}");
                 *lock(&self.shared.audio) = Some(config);
                 self.shared.emit(ViewerEvent::AudioAnnounced(config));
+                if let AudioConfig::Opus(opus) = config {
+                    self.start_audio(&opus);
+                }
             }
             other => {
                 tracing::debug!("ignored control message {other:?}");
                 lock(&self.shared.stats).ignored_messages += 1;
             }
         }
+    }
+
+    /// Starts playing the host's audio, once, if there is an output: the
+    /// buffer at once, the output (which may take a while to open) off the
+    /// network task.
+    fn start_audio(&mut self, opus: &OpusConfig) {
+        let Some(mut output) = self.audio_output.take() else {
+            return;
+        };
+        let decoder = playable(opus).and_then(|()| {
+            OpusDecoder::new().map_err(|e| format!("the audio decoder did not open: {e}"))
+        });
+        let decoder = match decoder {
+            Ok(decoder) => decoder,
+            Err(e) => {
+                tracing::warn!("audio not played: {e}");
+                self.shared.emit(ViewerEvent::AudioUnavailable(e));
+                return;
+            }
+        };
+        let queue = AudioQueue::new(self.audio_delay, Arc::clone(&self.shared.muted));
+        *lock(&self.shared.audio_queue) = Some(Arc::clone(&queue));
+        let shared = Arc::clone(&self.shared);
+        tokio::task::spawn_blocking(move || {
+            match output.start(Box::new(Playout::new(queue, decoder))) {
+                Ok(guard) => {
+                    tracing::info!("audio plays through {}", guard.backend);
+                    let backend = guard.backend.clone();
+                    *lock(&shared.audio_output) = Some(guard);
+                    shared.emit(ViewerEvent::AudioStarted(backend));
+                }
+                Err(e) => {
+                    tracing::warn!("audio not played: {e}");
+                    *lock(&shared.audio_queue) = None;
+                    shared.emit(ViewerEvent::AudioUnavailable(e));
+                }
+            }
+        });
     }
 
     fn on_datagram(&mut self, datagram: &[u8], rtt: Duration) -> Result<(), EndReason> {
@@ -611,6 +735,9 @@ impl<L: Link> Receiving<L> {
     fn on_frame(&mut self, frame: Frame, now: Instant, rtt: Duration) -> Result<(), EndReason> {
         if frame.kind == MediaKind::Audio {
             lock(&self.shared.stats).audio_frames += 1;
+            if let Some(queue) = lock(&self.shared.audio_queue).as_ref() {
+                queue.push(frame.timestamp_us, frame.data);
+            }
             return Ok(());
         }
         lock(&self.shared.stats).frames += 1;
@@ -771,6 +898,7 @@ mod tests {
     fn start_with(
         telemetry_interval: Duration,
         decoder: Box<dyn VideoDecoder>,
+        audio: Option<Box<dyn AudioOutput>>,
     ) -> (ViewerSession, Host) {
         let (datagrams, datagram_rx) = unbounded_channel();
         let (control, control_rx) = unbounded_channel();
@@ -789,6 +917,7 @@ mod tests {
             &ViewerSettings::default(),
             telemetry_interval,
             decoder,
+            audio,
         )
         .unwrap();
         let host = Host {
@@ -803,7 +932,7 @@ mod tests {
     }
 
     fn start() -> (ViewerSession, Host) {
-        start_with(Duration::from_secs(60), Box::new(FakeDecoder))
+        start_with(Duration::from_secs(60), Box::new(FakeDecoder), None)
     }
 
     fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
@@ -933,7 +1062,7 @@ mod tests {
 
     #[test]
     fn telemetry_goes_to_the_host_periodically() {
-        let (viewer, mut host) = start_with(Duration::from_millis(20), Box::new(FakeDecoder));
+        let (viewer, mut host) = start_with(Duration::from_millis(20), Box::new(FakeDecoder), None);
         host.send_frame(true, 0);
         let reports = |host: &Host| {
             host.sent()
@@ -1022,6 +1151,94 @@ mod tests {
         assert_eq!((stats.audio_frames, stats.frames), (1, 1));
     }
 
+    const OPUS: v6cast_protocol::OpusConfig = v6cast_protocol::OpusConfig {
+        sample_rate: 48_000,
+        channels: 2,
+        frame_us: 10_000,
+        bitrate_bps: 128_000,
+    };
+
+    /// Opus packets of a loud tone, stamped from 0.
+    fn opus_packets(frames: usize) -> Vec<(u64, Vec<u8>)> {
+        let mut encoder = v6cast_media::audio::opus::OpusEncoder::new(128_000).unwrap();
+        let samples: Vec<f32> = (0..frames * 480)
+            .flat_map(|i| {
+                let v = 0.5 * (i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin();
+                [v, v]
+            })
+            .collect();
+        encoder
+            .push(&samples, 0)
+            .unwrap()
+            .into_iter()
+            .map(|p| (p.timestamp_us, p.data))
+            .collect()
+    }
+
+    #[test]
+    fn opus_audio_plays_through_the_output() {
+        let output = crate::ManualOutput::new();
+        let (viewer, mut host) = start_with(
+            Duration::from_secs(60),
+            Box::new(FakeDecoder),
+            Some(Box::new(output.clone())),
+        );
+        assert!(!viewer.audio_muted());
+        host.control
+            .send(Ok(ControlMessage::AudioConfig(AudioConfig::Opus(OPUS))))
+            .unwrap();
+        assert_eq!(
+            event(&viewer),
+            ViewerEvent::AudioAnnounced(AudioConfig::Opus(OPUS))
+        );
+        assert_eq!(event(&viewer), ViewerEvent::AudioStarted("manual".into()));
+        assert!(output.started());
+        let packets = opus_packets(20);
+        for (ts, data) in &packets {
+            let datagrams = host
+                .audio
+                .fragment(data, MediaFlags::default(), *ts)
+                .unwrap();
+            host.send(&datagrams.into_iter().map(Bytes::from).collect::<Vec<_>>());
+        }
+        wait_until("the packets are buffered", || {
+            viewer.stats().audio.packets == 20
+        });
+        let out = output.pull(9600).unwrap();
+        let peak = out.iter().fold(0f32, |p, s| p.max(s.abs()));
+        assert!(peak > 0.3, "the tone plays: peak {peak}");
+        let stats = viewer.stats();
+        assert_eq!(stats.audio_frames, 20);
+        assert!(stats.audio.played >= 16, "{:?}", stats.audio);
+        viewer.set_audio_muted(true);
+        assert!(viewer.stats().audio_muted);
+        let report = viewer.stop().unwrap();
+        assert_eq!(report.stats.audio.packets, 20);
+    }
+
+    #[test]
+    fn audio_the_viewer_cannot_play_is_reported_not_fatal() {
+        let output = crate::ManualOutput::new();
+        let (viewer, mut host) = start_with(
+            Duration::from_secs(60),
+            Box::new(FakeDecoder),
+            Some(Box::new(output.clone())),
+        );
+        let odd = AudioConfig::Opus(v6cast_protocol::OpusConfig {
+            frame_us: 20_000,
+            ..OPUS
+        });
+        host.control
+            .send(Ok(ControlMessage::AudioConfig(odd)))
+            .unwrap();
+        assert_eq!(event(&viewer), ViewerEvent::AudioAnnounced(odd));
+        assert!(matches!(event(&viewer), ViewerEvent::AudioUnavailable(_)));
+        assert!(!output.started());
+        // The video goes on.
+        host.send_frame(true, 0);
+        assert_eq!(picture(&viewer).frame_id, 0);
+    }
+
     #[test]
     fn a_dead_decoder_ends_the_session() {
         struct Panics;
@@ -1033,7 +1250,7 @@ mod tests {
                 panic!("decoder bug");
             }
         }
-        let (viewer, mut host) = start_with(Duration::from_secs(60), Box::new(Panics));
+        let (viewer, mut host) = start_with(Duration::from_secs(60), Box::new(Panics), None);
         host.send_frame(true, 0);
         wait_until("the decode thread ends", || viewer.pictures().is_closed());
         host.send_frame(false, 1);
