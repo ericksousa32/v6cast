@@ -178,6 +178,16 @@ codec_check.exe --quick   (1080p60 only, about a minute)
   the system loopback opened and delivered 4.01 s of audio in 4.0 s in 10 ms chunks, timestamps
   always moving forward; Opus sent 129 kbit/s for the 128 asked, in 369 us per 10 ms frame
   (under 4 % of one core). Window audio is not available there (build 19045), as expected.
+- A second full `codec_check` in that virtual machine, with the GTX 1060 passed through as its
+  only GPU (quick mode, the build of the host-audio change): NVIDIA's encoder MFT passed every
+  check (1080p60 p95 8 to 9 ms, Main with CABAC and Baseline). DXVA decoding gave pictures
+  identical to openh264's in p95 about 12 ms at 1080p60, of which about 8.4 ms is the copy of
+  each picture from the GPU to system memory (the decode itself is about 1 ms; reading back
+  from a passed-through GPU is slow); the `view` program makes the same copy. openh264 alone
+  did not keep 1080p60 on that CPU (p95 17.9 ms), so the viewer relies on DXVA there. Capture
+  converted a frame in 12.0 ms (Desktop Duplication) and 8.5 ms (Windows Graphics Capture),
+  30 to 51 % of one core at 60 fps. Audio: 4.01 s in 4.0 s with sound playing, Opus 129 kbit/s
+  in 322 us per frame.
 - The `host` and `view` programs on one machine (RTX 3060): Desktop Duplication, NVIDIA's encoder
   MFT, DXVA decoding. Under the 60 fps limit the capture converted 60 of the 195 frames a second
   Windows delivered, in 4.2 ms each.

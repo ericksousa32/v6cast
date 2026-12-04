@@ -19,8 +19,18 @@
 //!
 //! Keys: `F11` or `F` full screen, `Esc` leaves full screen or quits, `1` to
 //! `4` ask the host for 720p, 1080p, 1440p or native, `R` asks for the other
-//! frame rate. Only the host changes the stream: it sees the request and
-//! decides.
+//! frame rate, `M` mutes or unmutes the audio. Only the host changes the
+//! stream: it sees the request and decides.
+//!
+//! The host's audio plays on the default output device, 40 ms behind to
+//! absorb the network's jitter (`--mute` starts muted, `--no-audio` does not
+//! open the device). A host on this machine would capture that sound again
+//! and send it back, an echo that grows: the viewer then starts muted.
+//! The audio line also gives how far the sound lags the pictures, measured
+//! on each new picture shown: the host stamps sound and pictures on one
+//! clock, and the sound device says how long its samples take to be heard.
+//! The display's own delay is not counted, so the real lag is about a
+//! refresh or two less.
 
 #[path = "common/mod.rs"]
 mod common;
@@ -32,10 +42,12 @@ use std::time::{Duration, Instant};
 
 use v6cast_media::codec::{open_decoder, probe, BackendPreference};
 use v6cast_media::{Backend, Renderer, Resolution, YuvFrame};
+use v6cast_net::discovery::system_snapshot;
 use v6cast_net::GroupToken;
 use v6cast_protocol::{FrameRate, Preset, StreamConfig};
 use v6cast_runtime::{
-    EndReason, Picture, ViewerConfig, ViewerEvent, ViewerSession, ViewerSettings, ViewerStats,
+    DeviceOutput, EndReason, Picture, ViewerConfig, ViewerEvent, ViewerSession, ViewerSettings,
+    ViewerStats,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
@@ -55,12 +67,18 @@ struct Args {
     token: Option<String>,
     name: String,
     decoder: BackendPreference,
+    /// `--mute`: start with the audio muted.
+    mute: bool,
+    /// `--no-audio`: do not play the host's audio.
+    no_audio: bool,
 }
 
-const USAGE: &str = "usage: view ADDRESS [--token T] [--name NAME] [--software]\n\
+const USAGE: &str =
+    "usage: view ADDRESS [--token T] [--name NAME] [--software] [--mute|--no-audio]\n\
     \x20      view --test-pattern\n\
     ADDRESS is '[2001:db8::1]:47600' or '2001:db8::1' (port 47600).\n\
-    The group token can also come from V6CAST_TOKEN.";
+    The group token can also come from V6CAST_TOKEN.\n\
+    --mute starts with the audio muted (M toggles it); --no-audio does not open the sound device.";
 
 fn parse_address(text: &str) -> Result<SocketAddrV6, String> {
     if let Ok(addr) = text.parse::<SocketAddrV6>() {
@@ -83,6 +101,8 @@ fn parse_args() -> Result<Args, String> {
         token: None,
         name: default_name,
         decoder: BackendPreference::Auto,
+        mute: false,
+        no_audio: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -92,6 +112,8 @@ fn parse_args() -> Result<Args, String> {
             "--name" => args.name = value()?,
             "--software" => args.decoder = BackendPreference::SoftwareOnly,
             "--test-pattern" => test_pattern = true,
+            "--mute" => args.mute = true,
+            "--no-audio" => args.no_audio = true,
             "-h" | "--help" => return Err(USAGE.into()),
             other if other.starts_with("--") => {
                 return Err(format!("unknown argument {other}\n{USAGE}"))
@@ -292,6 +314,46 @@ impl Pace {
     }
 }
 
+/// How far the sound lags the pictures shown, sampled at each new picture.
+#[derive(Default)]
+struct Lag {
+    count: u32,
+    sum_ms: f64,
+    sum_sq: f64,
+    min_ms: f64,
+    max_ms: f64,
+}
+
+impl Lag {
+    fn record(&mut self, lag_us: i64) {
+        let ms = lag_us as f64 / 1000.0;
+        if self.count == 0 {
+            (self.min_ms, self.max_ms) = (ms, ms);
+        }
+        self.count += 1;
+        self.sum_ms += ms;
+        self.sum_sq += ms * ms;
+        self.min_ms = self.min_ms.min(ms);
+        self.max_ms = self.max_ms.max(ms);
+    }
+
+    /// The lag since the last call (mean, spread, range), if measured.
+    fn take(&mut self) -> Option<String> {
+        if self.count == 0 {
+            return None;
+        }
+        let n = f64::from(self.count);
+        let mean = self.sum_ms / n;
+        let spread = (self.sum_sq / n - mean * mean).max(0.0).sqrt();
+        let text = format!(
+            "{mean:+.0} ms ±{spread:.0} ({:+.0} to {:+.0})",
+            self.min_ms, self.max_ms
+        );
+        *self = Self::default();
+        Some(text)
+    }
+}
+
 /// What the window shows about the stream.
 #[derive(Default)]
 struct Shown {
@@ -320,6 +382,10 @@ struct App {
     decodes: Decodes,
     /// A picture was uploaded and not shown yet.
     fresh: bool,
+    /// Host timestamp of the picture uploaded last.
+    uploaded_us: Option<u64>,
+    /// How far the sound lags the pictures shown.
+    lag: Lag,
     /// The display's refresh rate, when the system says.
     display_hz: Option<f64>,
     ended: Option<EndReason>,
@@ -350,6 +416,7 @@ impl App {
         self.arrived.record(picture.received_at);
         self.decodes.record(&picture);
         self.fresh = true;
+        self.uploaded_us = Some(picture.timestamp_us);
         if let Some(gpu) = &mut self.gpu {
             gpu.renderer.upload(&picture.frame);
         }
@@ -382,7 +449,21 @@ impl App {
                     self.stream = Some(c);
                 }
                 ViewerEvent::AudioAnnounced(c) => {
-                    println!("audio: {} (playback comes later)", common::audio_line(&c));
+                    println!("audio: {}", common::audio_line(&c));
+                }
+                ViewerEvent::AudioStarted(backend) => {
+                    let muted = self.viewer.as_ref().is_some_and(|v| v.audio_muted());
+                    println!(
+                        "audio plays through {backend}{}",
+                        if muted {
+                            ", muted (M unmutes)"
+                        } else {
+                            " (M mutes)"
+                        }
+                    );
+                }
+                ViewerEvent::AudioUnavailable(why) => {
+                    println!("audio not played: {why}");
                 }
                 ViewerEvent::Ended(reason) => {
                     println!("the session ended: {reason:?}");
@@ -421,6 +502,32 @@ impl App {
                 s.decode.errors,
                 viewer.pictures().replaced(),
             );
+            let a = s.audio;
+            if a.packets > 0 {
+                println!(
+                    "audio: {} played, {} concealed, {} skipped, {} late, {} rebuffers, \
+                     {} ms buffered, rate {:+} ppm{}",
+                    a.played,
+                    a.concealed,
+                    a.skipped,
+                    a.late,
+                    a.rebuffers,
+                    a.level_ms,
+                    a.rate_ppm,
+                    if s.audio_muted { ", muted" } else { "" }
+                );
+            }
+            if let Some(lag) = self.lag.take() {
+                println!("  sound after picture: {lag}, display delay not counted");
+            }
+        }
+    }
+
+    /// Compares the sound heard now with the picture just shown.
+    fn measure_lag(&mut self, shown_at: Instant) {
+        let heard = self.viewer.as_ref().and_then(ViewerSession::audio_heard);
+        if let (Some(heard), Some(picture_us)) = (heard, self.uploaded_us) {
+            self.lag.record(heard.lag_us(picture_us, shown_at));
         }
     }
 
@@ -489,6 +596,14 @@ impl App {
             }
             Key::Character(c) => match c.to_lowercase().as_str() {
                 "f" => toggle_fullscreen(&window),
+                "m" => match &self.viewer {
+                    Some(viewer) => {
+                        let muted = !viewer.audio_muted();
+                        viewer.set_audio_muted(muted);
+                        println!("{}", if muted { "audio muted" } else { "audio on" });
+                    }
+                    None => println!("(test pattern: no audio)"),
+                },
                 "1" => ask(Preset::P720, current_rate),
                 "2" => ask(Preset::P1080, current_rate),
                 "3" => ask(Preset::P1440, current_rate),
@@ -588,7 +703,9 @@ impl ApplicationHandler<Wake> for App {
             WindowEvent::RedrawRequested => {
                 let presented = self.gpu.as_mut().is_some_and(Gpu::draw);
                 if presented && std::mem::take(&mut self.fresh) {
-                    self.presented.record(Instant::now());
+                    let now = Instant::now();
+                    self.presented.record(now);
+                    self.measure_lag(now);
                 }
             }
             WindowEvent::KeyboardInput {
@@ -653,18 +770,44 @@ fn connect(host: SocketAddrV6, token: GroupToken, args: &Args) -> Result<ViewerS
         ExitCode::FAILURE
     })?;
     println!("{}", decoder_plan(args.decoder));
+    let mut settings = ViewerSettings {
+        start_muted: args.mute,
+        ..ViewerSettings::default()
+    };
+    if !args.no_audio && !args.mute && on_this_machine(*host.ip()) {
+        settings.start_muted = true;
+        println!(
+            "the host is on this machine: its audio capture would take this viewer's sound and \
+             send it back (an echo that grows), so the audio starts muted; M unmutes it \
+             (with headphones, or when the host shares a window's audio)"
+        );
+    }
     println!("connecting to {host} as {}...", args.name);
-    let viewer = ViewerSession::connect(&config, ViewerSettings::default(), Box::new(decoder))
-        .map_err(|e| {
-            eprintln!("cannot connect to {host}: {e}");
-            eprintln!(
-                "check the address, the token, and that the host's firewall and router let UDP {} in",
-                host.port()
-            );
-            ExitCode::FAILURE
-        })?;
+    let connected = if args.no_audio {
+        ViewerSession::connect(&config, settings, Box::new(decoder))
+    } else {
+        ViewerSession::connect_with_audio(
+            &config,
+            settings,
+            Box::new(decoder),
+            Box::new(DeviceOutput),
+        )
+    };
+    let viewer = connected.map_err(|e| {
+        eprintln!("cannot connect to {host}: {e}");
+        eprintln!(
+            "check the address, the token, and that the host's firewall and router let UDP {} in",
+            host.port()
+        );
+        ExitCode::FAILURE
+    })?;
     println!("connected to {}", viewer.host_name());
     Ok(viewer)
+}
+
+/// Whether `ip` is this machine: the loopback or one of its own addresses.
+fn on_this_machine(ip: Ipv6Addr) -> bool {
+    ip.is_loopback() || system_snapshot().candidates.iter().any(|c| c.addr == ip)
 }
 
 /// Sends a moving 1280x720 test pattern at 30 fps, for `--test-pattern`.
@@ -776,6 +919,8 @@ fn main() -> ExitCode {
         presented: Pace::default(),
         decodes: Decodes::default(),
         fresh: false,
+        uploaded_us: None,
+        lag: Lag::default(),
         display_hz: None,
         ended: None,
         error: None,

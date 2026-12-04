@@ -19,7 +19,7 @@ use v6cast_protocol::{AudioConfig, AudioOff, FrameRate, Preset};
 use v6cast_runtime::source::output_for;
 use v6cast_runtime::{
     AudioInput, AudioSetup, AutoEncoders, BitrateReason, EndReason, HostAudio, HostConfig,
-    HostEvent, HostSession, HostVideo, Picture, RuntimeError, ScriptedAudio, Segment,
+    HostEvent, HostSession, HostVideo, ManualOutput, Picture, RuntimeError, ScriptedAudio, Segment,
     SessionSettings, SharedClock, SinkWrapper, SyntheticSource, SystemClock, ViewerConfig,
     ViewerEvent, ViewerSession, ViewerSettings,
 };
@@ -202,7 +202,14 @@ fn the_viewer_is_told_about_the_audio_and_receives_it() {
     }));
     let opus = audio.config();
     let host = host_with_audio(SessionSettings::default(), AudioSetup::On(audio));
-    let viewer = connect(&host, "listener");
+    let output = ManualOutput::new();
+    let viewer = ViewerSession::connect_with_audio(
+        &viewer_config(&host, TOKEN, "listener"),
+        ViewerSettings::default(),
+        Box::new(open_decoder(BackendPreference::SoftwareOnly).unwrap()),
+        Box::new(output.clone()),
+    )
+    .expect("viewer connects");
     let ViewerEvent::AudioAnnounced(announced) =
         viewer_event(&viewer, |e| matches!(e, ViewerEvent::AudioAnnounced(_)))
     else {
@@ -210,6 +217,10 @@ fn the_viewer_is_told_about_the_audio_and_receives_it() {
     };
     assert_eq!(announced, AudioConfig::Opus(opus));
     assert_eq!(viewer.audio_config(), Some(announced));
+    assert_eq!(
+        viewer_event(&viewer, |e| matches!(e, ViewerEvent::AudioStarted(_))),
+        ViewerEvent::AudioStarted("manual".into())
+    );
     // The video is not held up by the audio next to it.
     let first = picture(&viewer);
     assert!(first.keyframe);
@@ -218,6 +229,21 @@ fn the_viewer_is_told_about_the_audio_and_receives_it() {
     while viewer.stats().audio_frames < 20 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
+    // Played as a device would: 10 ms every 10 ms, for half a second.
+    let mut played = Vec::new();
+    let start = Instant::now();
+    for i in 1..=50u32 {
+        played.extend(output.pull(480).expect("started"));
+        std::thread::sleep(
+            (start + Duration::from_millis(10) * i).saturating_duration_since(Instant::now()),
+        );
+    }
+    let peak = played.iter().fold(0f32, |p, s| p.max(s.abs()));
+    assert!(peak > 0.3, "the host's tone plays: peak {peak}");
+    // The sound heard and the pictures are stamped on the host's one clock.
+    let heard = viewer.audio_heard().expect("sound is heard");
+    let apart = heard.timestamp_us.abs_diff(first.timestamp_us);
+    assert!(apart < 5_000_000, "{apart} us between sound and picture");
     let report = viewer.stop().unwrap();
     assert!(
         report.stats.audio_frames >= 20,
@@ -225,6 +251,9 @@ fn the_viewer_is_told_about_the_audio_and_receives_it() {
         report.stats.audio_frames
     );
     assert_eq!(report.stats.decode.errors, 0);
+    let a = report.stats.audio;
+    assert!(a.played >= 40, "{a:?}");
+    assert_eq!(a.decode_errors, 0, "{a:?}");
     let host_report = host.stop().unwrap();
     assert_eq!(host_report.audio.queue_drops, 0);
 }

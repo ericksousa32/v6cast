@@ -59,13 +59,13 @@ const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 /// The stream's buffer, in 100 ns units: 50 ms, read about every 10 ms.
 const BUFFER_100NS: i64 = 500_000;
 /// Longest wait for data before checking the stop flag.
-const POLL: Duration = Duration::from_millis(10);
+pub(super) const POLL: Duration = Duration::from_millis(10);
 /// Wait before opening a stream again after it failed.
-const REOPEN: Duration = Duration::from_millis(500);
+pub(super) const REOPEN: Duration = Duration::from_millis(500);
 /// Longest wait for process loopback to activate.
 const ACTIVATE_TIMEOUT: Duration = Duration::from_secs(5);
 
-fn wasapi(what: &str, e: &windows::core::Error) -> AudioError {
+pub(super) fn wasapi(what: &str, e: &windows::core::Error) -> AudioError {
     AudioError::Wasapi(format!("{what}: {}", crate::mf::describe(e)))
 }
 
@@ -147,10 +147,10 @@ impl Drop for AudioSession {
 }
 
 /// COM (multithreaded apartment) for the audio thread, undone on drop.
-struct ComThread(bool);
+pub(super) struct ComThread(bool);
 
 impl ComThread {
-    fn init() -> Self {
+    pub(super) fn init() -> Self {
         // SAFETY: plain call; balanced by CoUninitialize on drop when it
         // succeeded.
         Self(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok())
@@ -167,10 +167,10 @@ impl Drop for ComThread {
 }
 
 /// An event handle, closed on drop.
-struct Event(HANDLE);
+pub(super) struct Event(pub(super) HANDLE);
 
 impl Event {
-    fn new() -> Result<Self, AudioError> {
+    pub(super) fn new() -> Result<Self, AudioError> {
         // SAFETY: an unnamed auto-reset event with default security.
         unsafe { CreateEventW(None, false, false, None) }
             .map(Self)
@@ -240,14 +240,14 @@ fn run(
 
 /// How the stream's samples are laid out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Layout {
+pub(super) struct Layout {
     /// Channels per frame in the buffer; the first two are kept (a single one
     /// is doubled).
-    channels: usize,
+    pub(super) channels: usize,
 }
 
 impl Layout {
-    const STEREO: Self = Self { channels: 2 };
+    pub(super) const STEREO: Self = Self { channels: 2 };
 
     fn describe(self) -> String {
         if self == Self::STEREO {
@@ -404,7 +404,7 @@ impl Drop for Stream {
 }
 
 /// 48 kHz stereo 32-bit float.
-fn wanted_format() -> WAVEFORMATEX {
+pub(super) fn wanted_format() -> WAVEFORMATEX {
     let block = CHANNELS as u16 * 4;
     WAVEFORMATEX {
         wFormatTag: WAVE_FORMAT_IEEE_FLOAT,
@@ -418,7 +418,7 @@ fn wanted_format() -> WAVEFORMATEX {
 }
 
 const LOOPBACK_FLAGS: u32 = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
-const CONVERT_FLAGS: u32 =
+pub(super) const CONVERT_FLAGS: u32 =
     AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
 
 fn open_system() -> Result<(IAudioClient, Layout), AudioError> {
@@ -473,7 +473,7 @@ fn open_system() -> Result<(IAudioClient, Layout), AudioError> {
 ///
 /// # Safety
 /// `client` must be an activated audio client.
-unsafe fn mix_layout(client: &IAudioClient) -> Option<Layout> {
+pub(super) unsafe fn mix_layout(client: &IAudioClient) -> Option<Layout> {
     // SAFETY: GetMixFormat returns a CoTaskMemAlloc'd format, freed below.
     let mix = unsafe { client.GetMixFormat() }.ok()?;
     // SAFETY: a valid WAVEFORMATEX (packed: read by value).

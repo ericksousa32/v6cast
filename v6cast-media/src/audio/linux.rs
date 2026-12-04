@@ -151,7 +151,7 @@ struct StreamState {
     chunks: SyncSender<AudioChunk>,
 }
 
-fn format_pod() -> Result<Vec<u8>, AudioError> {
+pub(super) fn format_pod() -> Result<Vec<u8>, AudioError> {
     let mut info = spa::param::audio::AudioInfoRaw::new();
     info.set_format(spa::param::audio::AudioFormat::F32LE);
     info.set_rate(SAMPLE_RATE);
