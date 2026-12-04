@@ -174,6 +174,10 @@ codec_check.exe --quick   (1080p60 only, about a minute)
   both methods start, deliver frames at the monitor's size and convert each in 4.4 ms (Desktop
   Duplication, GPU copy 0.5 ms) and 5.9 ms (Windows Graphics Capture, GPU copy 1.6 ms). Desktop
   Duplication delivered 218 frames a second while the mouse moved, hence the rate limit.
+- Audio with `codec_check` on Windows 10 22H2 (a 4-core Xeon virtual machine, sound playing):
+  the system loopback opened and delivered 4.01 s of audio in 4.0 s in 10 ms chunks, timestamps
+  always moving forward; Opus sent 129 kbit/s for the 128 asked, in 369 us per 10 ms frame
+  (under 4 % of one core). Window audio is not available there (build 19045), as expected.
 - The `host` and `view` programs on one machine (RTX 3060): Desktop Duplication, NVIDIA's encoder
   MFT, DXVA decoding. Under the 60 fps limit the capture converted 60 of the 195 frames a second
   Windows delivered, in 4.2 ms each.
