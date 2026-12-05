@@ -325,8 +325,8 @@ mod tests {
             ("2001:db8::1", AddressScope::Documentation),
             ("2001:0:4136:e378::1", AddressScope::Teredo),
             ("2002:c000:201::1", AddressScope::SixToFour),
-            ("2804:14c:65::1", AddressScope::Global),
-            ("2a02:8070::1", AddressScope::Global),
+            ("3fff:1:65::1", AddressScope::Global),
+            ("3fff:2::1", AddressScope::Global),
             ("3fff:ffff::1", AddressScope::Global),
             ("fec0::1", AddressScope::Other),
             ("4000::1", AddressScope::Other),
@@ -354,10 +354,10 @@ mod tests {
 
     #[test]
     fn stable_address_beats_temporary() {
-        let mut temp = cand("2804:14c::aaaa", 1);
+        let mut temp = cand("3fff:1::aaaa", 1);
         temp.temporary = true;
-        let s = snap(vec![temp.clone(), cand("2804:14c::ffff", 1)], Some(1));
-        assert_eq!(pick(&s), Some(ip("2804:14c::ffff")));
+        let s = snap(vec![temp.clone(), cand("3fff:1::ffff", 1)], Some(1));
+        assert_eq!(pick(&s), Some(ip("3fff:1::ffff")));
         // Without a stable address the temporary one is still better than nothing.
         let s = snap(vec![temp], Some(1));
         let chosen = select_gua(&s, None).unwrap();
@@ -366,55 +366,49 @@ mod tests {
 
     #[test]
     fn deprecated_addresses_come_last() {
-        let mut old = cand("2804:14c::1", 1);
+        let mut old = cand("3fff:1::1", 1);
         old.deprecated = true;
-        let mut temp = cand("2804:14c::2", 1);
+        let mut temp = cand("3fff:1::2", 1);
         temp.temporary = true;
         let s = snap(vec![old.clone(), temp], Some(1));
-        assert_eq!(pick(&s), Some(ip("2804:14c::2")));
-        assert_eq!(pick(&snap(vec![old], Some(1))), Some(ip("2804:14c::1")));
+        assert_eq!(pick(&s), Some(ip("3fff:1::2")));
+        assert_eq!(pick(&snap(vec![old], Some(1))), Some(ip("3fff:1::1")));
     }
 
     #[test]
     fn tentative_duplicated_and_down_are_skipped() {
-        let mut tentative = cand("2804:14c::1", 1);
+        let mut tentative = cand("3fff:1::1", 1);
         tentative.tentative = true;
-        let mut dup = cand("2804:14c::2", 1);
+        let mut dup = cand("3fff:1::2", 1);
         dup.duplicated = true;
-        let mut down = cand("2804:14c::3", 1);
+        let mut down = cand("3fff:1::3", 1);
         down.interface_up = false;
         assert_eq!(pick(&snap(vec![tentative, dup, down], Some(1))), None);
     }
 
     #[test]
     fn active_interface_wins_and_others_are_a_fallback() {
-        let s = snap(
-            vec![cand("2804:14c::1", 1), cand("2a02:8070::9", 2)],
-            Some(2),
-        );
-        assert_eq!(pick(&s), Some(ip("2a02:8070::9")));
+        let s = snap(vec![cand("3fff:1::1", 1), cand("3fff:2::9", 2)], Some(2));
+        assert_eq!(pick(&s), Some(ip("3fff:2::9")));
         // Active interface without a GUA (e.g. only link-local): use another one.
-        let s = snap(vec![cand("fe80::1", 3), cand("2804:14c::1", 1)], Some(3));
-        assert_eq!(pick(&s), Some(ip("2804:14c::1")));
+        let s = snap(vec![cand("fe80::1", 3), cand("3fff:1::1", 1)], Some(3));
+        assert_eq!(pick(&s), Some(ip("3fff:1::1")));
         // Unknown active interface: every interface counts.
-        let s = snap(vec![cand("2a02:8070::9", 2), cand("2804:14c::1", 1)], None);
-        assert_eq!(pick(&s), Some(ip("2804:14c::1")));
+        let s = snap(vec![cand("3fff:2::9", 2), cand("3fff:1::1", 1)], None);
+        assert_eq!(pick(&s), Some(ip("3fff:1::1")));
     }
 
     #[test]
     fn previous_endpoint_is_kept_while_still_best() {
-        let s = snap(
-            vec![cand("2804:14c::1", 1), cand("2804:14c::9", 1)],
-            Some(1),
-        );
-        assert_eq!(pick(&s), Some(ip("2804:14c::1")));
-        let kept = select_gua(&s, Some(ip("2804:14c::9"))).unwrap();
-        assert_eq!(kept.addr, ip("2804:14c::9"));
+        let s = snap(vec![cand("3fff:1::1", 1), cand("3fff:1::9", 1)], Some(1));
+        assert_eq!(pick(&s), Some(ip("3fff:1::1")));
+        let kept = select_gua(&s, Some(ip("3fff:1::9"))).unwrap();
+        assert_eq!(kept.addr, ip("3fff:1::9"));
         // A previous address that lost its rank is replaced.
         let mut s2 = s.clone();
         s2.candidates[1].temporary = true;
-        let chosen = select_gua(&s2, Some(ip("2804:14c::9"))).unwrap();
-        assert_eq!(chosen.addr, ip("2804:14c::1"));
+        let chosen = select_gua(&s2, Some(ip("3fff:1::9"))).unwrap();
+        assert_eq!(chosen.addr, ip("3fff:1::1"));
     }
 
     #[test]
@@ -428,7 +422,7 @@ mod tests {
 
     #[tokio::test]
     async fn monitor_publishes_prefix_changes_only() {
-        let state = Arc::new(Mutex::new(snap(vec![cand("2804:14c:1::1", 1)], Some(1))));
+        let state = Arc::new(Mutex::new(snap(vec![cand("3fff:1:1::1", 1)], Some(1))));
         let source_state = state.clone();
         let monitor = EndpointMonitor::spawn_with(
             4433,
@@ -448,7 +442,7 @@ mod tests {
         };
         let first = wait(&mut rx).await.unwrap();
         rx.mark_unchanged();
-        assert_eq!(first.addr, "[2804:14c:1::1]:4433".parse().unwrap());
+        assert_eq!(first.addr, "[3fff:1:1::1]:4433".parse().unwrap());
         assert_eq!(monitor.current(), Some(first.clone()));
 
         // Same addresses for a while: nothing new is published.
@@ -456,9 +450,9 @@ mod tests {
         assert!(!rx.has_changed().unwrap());
 
         // The ISP hands out a new prefix.
-        *state.lock().unwrap() = snap(vec![cand("2804:14c:2::1", 1)], Some(1));
+        *state.lock().unwrap() = snap(vec![cand("3fff:1:2::1", 1)], Some(1));
         let second = wait(&mut rx).await.unwrap();
-        assert_eq!(second.addr, "[2804:14c:2::1]:4433".parse().unwrap());
+        assert_eq!(second.addr, "[3fff:1:2::1]:4433".parse().unwrap());
 
         // Connectivity lost: the endpoint is withdrawn.
         *state.lock().unwrap() = snap(vec![cand("fe80::1", 1)], Some(1));
