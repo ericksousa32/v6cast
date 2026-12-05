@@ -2194,7 +2194,23 @@ fn storm_with_real_encoder(pref: v6cast_media::codec::BackendPreference) {
         frames.len(), stats.keyframes_asked, stats.covered_requests, stats.keyframe_requests
     );
     assert_eq!(adjacent, 0, "two IDRs in a row");
-    assert!(idrs <= 8 * 2 + 4, "{idrs} IDRs in 8 s");
+    // Requested and periodic IDRs come at most every 500 ms (the spacing),
+    // so twice per second of stream plus the first. Each new stream (the
+    // first config and every profile flip) starts with an IDR of its own,
+    // which the spacing does not hold back.
+    // The stream's length from the host's timestamps: a loaded runner
+    // delivers fewer frames than 30 per second, so the count says nothing.
+    let span_us = match (frames.first(), frames.last()) {
+        (Some(a), Some(b)) => b.timestamp_us.saturating_sub(a.timestamp_us),
+        _ => 0,
+    };
+    let seconds = usize::try_from(span_us.div_ceil(1_000_000)).unwrap_or(usize::MAX);
+    let most = seconds * 2 + 1 + cfg_times.len();
+    assert!(
+        idrs <= most,
+        "{idrs} IDRs in {seconds} s with {} streams (at most {most})",
+        cfg_times.len()
+    );
     // On a starved CPU (QA_LOADED) frames go missing between the starved
     // host and the starved reader (46 frames in 8 s on one CPU shared with
     // five busy loops); the IDR and decode checks still hold there.
