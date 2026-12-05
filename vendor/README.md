@@ -5,6 +5,8 @@ They are the published crates.io sources, wired in through `[patch.crates-io]`
 in the workspace `Cargo.toml`, with the small changes listed below. Every
 changed spot is marked with a `v6cast patch` comment. Both crates are
 BSD-3-Clause, Copyright The ChromiumOS Authors (see each `LICENSE`).
+The upstream packaging files that Cargo does not use (Android and ChromeOS
+build metadata, `Cargo.toml.orig`, a Python test script) are left out.
 
 Why vendored: cros-codecs is the maintained Rust VA-API stack with an H.264
 encoder that writes its own headers and a stateless decoder with a full parser
