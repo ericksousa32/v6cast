@@ -134,10 +134,10 @@ jobs:
             libpipewire-0.3-dev libspa-0.2-dev
 
       - name: Clippy (vaapi, pipewire)
-        run: cargo clippy -p v6cast-media -p v6cast-runtime --all-targets --features vaapi,pipewire -- -D warnings
+        run: cargo clippy -p v6cast-media -p v6cast-runtime -p v6cast-ui --all-targets --features vaapi,pipewire -- -D warnings
 
       - name: Test (vaapi, pipewire)
-        run: cargo test -p v6cast-media -p v6cast-runtime --features vaapi,pipewire
+        run: cargo test -p v6cast-media -p v6cast-runtime -p v6cast-ui --features vaapi,pipewire
 
       # The application and the host and view programs for Linux, so testing
       # does not need a Rust toolchain. Built on Ubuntu: they need glibc 2.39
@@ -146,7 +146,7 @@ jobs:
       - name: Build the Linux application and the host and view programs
         run: |
           cargo build --release -p v6cast-runtime --features vaapi,pipewire --example host --example view
-          cargo build --release -p v6cast-ui
+          cargo build --release -p v6cast-ui --features vaapi,pipewire
           # A tarball keeps the executable bits, which artifacts drop.
           tar -czf v6cast-linux.tar.gz -C target/release v6cast -C examples host view
 

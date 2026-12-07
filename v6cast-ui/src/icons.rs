@@ -8,6 +8,24 @@ pub enum Icon {
     Home,
     Share,
     Watch,
+    Speaker,
+    SpeakerMuted,
+    Stats,
+    Fullscreen,
+    ExitFullscreen,
+}
+
+impl Icon {
+    pub const ALL: [Icon; 8] = [
+        Icon::Home,
+        Icon::Share,
+        Icon::Watch,
+        Icon::Speaker,
+        Icon::SpeakerMuted,
+        Icon::Stats,
+        Icon::Fullscreen,
+        Icon::ExitFullscreen,
+    ];
 }
 
 /// Draws `icon` centred in `rect`, `size` points wide.
@@ -42,6 +60,46 @@ pub fn paint(painter: &Painter, rect: Rect, size: f32, icon: Icon, color: Color3
             painter.add(egui::Shape::closed_line(eye, stroke));
             painter.circle_stroke(p(12.0, 12.0), 3.0 * scale, stroke);
         }
+        Icon::Speaker | Icon::SpeakerMuted => {
+            let body = vec![
+                p(4.0, 9.0),
+                p(8.0, 9.0),
+                p(13.0, 5.0),
+                p(13.0, 19.0),
+                p(8.0, 15.0),
+                p(4.0, 15.0),
+            ];
+            painter.add(egui::Shape::closed_line(body, stroke));
+            if icon == Icon::SpeakerMuted {
+                line(&[p(17.0, 9.0), p(22.0, 15.0)]);
+                line(&[p(22.0, 9.0), p(17.0, 15.0)]);
+            } else {
+                let arc: Vec<Pos2> = (0..=12)
+                    .map(|i| {
+                        let a = (i as f32 / 12.0 - 0.5) * std::f32::consts::FRAC_PI_2 * 1.4;
+                        p(13.0 + 4.0 * a.cos() + 0.5, 12.0 + 4.0 * a.sin())
+                    })
+                    .collect();
+                line(&arc);
+            }
+        }
+        Icon::Stats => {
+            line(&[p(5.0, 20.0), p(5.0, 12.0)]);
+            line(&[p(12.0, 20.0), p(12.0, 5.0)]);
+            line(&[p(19.0, 20.0), p(19.0, 11.0)]);
+        }
+        Icon::Fullscreen => {
+            line(&[p(4.0, 9.0), p(4.0, 4.0), p(9.0, 4.0)]);
+            line(&[p(15.0, 4.0), p(20.0, 4.0), p(20.0, 9.0)]);
+            line(&[p(4.0, 15.0), p(4.0, 20.0), p(9.0, 20.0)]);
+            line(&[p(15.0, 20.0), p(20.0, 20.0), p(20.0, 15.0)]);
+        }
+        Icon::ExitFullscreen => {
+            line(&[p(9.0, 4.0), p(9.0, 9.0), p(4.0, 9.0)]);
+            line(&[p(15.0, 4.0), p(15.0, 9.0), p(20.0, 9.0)]);
+            line(&[p(9.0, 20.0), p(9.0, 15.0), p(4.0, 15.0)]);
+            line(&[p(15.0, 20.0), p(15.0, 15.0), p(20.0, 15.0)]);
+        }
     }
 }
 
@@ -62,7 +120,7 @@ mod tests {
 
     #[test]
     fn every_icon_draws_something() {
-        for icon in [Icon::Home, Icon::Share, Icon::Watch] {
+        for icon in Icon::ALL {
             let ctx = egui::Context::default();
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let rect = Rect::from_min_size(pos2(10.0, 10.0), egui::vec2(48.0, 48.0));

@@ -319,23 +319,52 @@ impl Renderer {
                 })],
                 ..Default::default()
             });
-            if let Some(planes) = &self.planes {
-                if let Some(v) = fit_viewport(planes.size, target_size) {
-                    pass.set_viewport(
-                        v.x as f32,
-                        v.y as f32,
-                        v.width as f32,
-                        v.height as f32,
-                        0.0,
-                        1.0,
-                    );
-                    pass.set_pipeline(&self.pipeline);
-                    pass.set_bind_group(0, &planes.bind_group, &[]);
-                    pass.draw(0..3, 0..1);
-                }
-            }
+            self.draw(
+                &mut pass,
+                Viewport {
+                    x: 0,
+                    y: 0,
+                    width: target_size.width,
+                    height: target_size.height,
+                },
+            );
         }
         self.queue.submit([encoder.finish()]);
+    }
+
+    /// Draws the last uploaded frame into a pass that is already open, inside
+    /// `area` (in target pixels), centered with its aspect ratio kept. The
+    /// rest of `area` is left as it is: clear it first for black bars. Draws
+    /// nothing before the first upload. For a frame drawn among other things,
+    /// such as under a user interface.
+    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, area: Viewport) {
+        let Some(planes) = &self.planes else {
+            return;
+        };
+        let Some(v) = fit_viewport(planes.size, Resolution::new(area.width, area.height)) else {
+            return;
+        };
+        pass.set_viewport(
+            (area.x + v.x) as f32,
+            (area.y + v.y) as f32,
+            v.width as f32,
+            v.height as f32,
+            0.0,
+            1.0,
+        );
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &planes.bind_group, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    /// Forgets the uploaded frame: until the next upload, nothing is drawn.
+    pub fn clear(&mut self) {
+        self.planes = None;
+    }
+
+    /// The size of the last uploaded frame.
+    pub fn frame_size(&self) -> Option<Resolution> {
+        self.planes.as_ref().map(|p| p.size)
     }
 
     /// Renders into a new offscreen RGBA texture of `size` and reads it back
@@ -453,6 +482,17 @@ mod tests {
     #[test]
     fn draws_black_before_the_first_frame() {
         let Some(renderer) = gpu() else { return };
+        let rgba = renderer.render_to_rgba(Resolution::new(8, 8)).unwrap();
+        assert!(rgba.chunks(4).all(|p| p == [0, 0, 0, 255]));
+    }
+
+    #[test]
+    fn a_cleared_renderer_draws_black_again() {
+        let Some(mut renderer) = gpu() else { return };
+        renderer.upload(&solid(Resolution::new(8, 8), 235, 128, 128));
+        assert_eq!(renderer.frame_size(), Some(Resolution::new(8, 8)));
+        renderer.clear();
+        assert_eq!(renderer.frame_size(), None);
         let rgba = renderer.render_to_rgba(Resolution::new(8, 8)).unwrap();
         assert!(rgba.chunks(4).all(|p| p == [0, 0, 0, 255]));
     }

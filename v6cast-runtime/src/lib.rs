@@ -103,7 +103,7 @@ pub use keyframe_cover::KeyframeCover;
 pub use pacer::{FramePacer, PacedFrame, PacerStats, Tick};
 pub use source::{Motion, Segment, SyntheticSource, VideoSource};
 pub use viewer_audio::{
-    AudioOutput, AudioPlayStats, DeviceOutput, HeardAudio, ManualOutput, OutputGuard,
+    AudioOutput, AudioPlayStats, DeviceOutput, HeardAudio, ManualOutput, OutputGuard, Volume,
     DEFAULT_AUDIO_DELAY,
 };
 pub use viewer_session::{

@@ -5,9 +5,12 @@
 //! The user's choices are saved as they make them ([`prefs`]); a host gives
 //! its viewers one [`invite`] line with its address and [`token`].
 //!
-//! The `v6cast` program ([`shell::run`]) opens the window. Sharing and
-//! watching from the window come in the next steps; until then the `host`
-//! and `view` programs of `v6cast-runtime` do it.
+//! The [`watch`] screen connects to a host and shows its picture through
+//! the [`video`] layer, under controls that hide when the mouse rests.
+//!
+//! The `v6cast` program ([`shell::run`]) opens the window. Sharing from the
+//! window comes in the next step; until then the `host` program of
+//! `v6cast-runtime` does it.
 
 pub mod app;
 pub mod i18n;
@@ -17,3 +20,5 @@ pub mod prefs;
 pub mod shell;
 pub mod theme;
 pub mod token;
+pub mod video;
+pub mod watch;

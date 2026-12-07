@@ -1,0 +1,801 @@
+//! Watching a host, without the drawing: what the form holds, the connection
+//! on its own thread, the session and what is measured of it.
+//!
+//! Connecting blocks for up to ten seconds, and stopping for up to three, so
+//! both run on threads of their own; the window never waits on the network.
+//! Pictures reach the window through [`Wake`] events, each tagged with its
+//! session's number so a picture of a session already left is dropped.
+
+use std::collections::VecDeque;
+use std::net::{Ipv6Addr, SocketAddrV6};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use v6cast_media::codec::{open_decoder, BackendPreference};
+use v6cast_media::{Backend, Resolution};
+use v6cast_net::{GroupToken, NetError};
+use v6cast_protocol::control::MAX_PEER_NAME_LEN;
+use v6cast_protocol::{AudioConfig, StreamConfig};
+use v6cast_runtime::viewer_session::VIEWER_STOP_TIMEOUT;
+use v6cast_runtime::{
+    DeviceOutput, EndReason, Picture, RuntimeError, ViewerConfig, ViewerEvent, ViewerSession,
+    ViewerSettings,
+};
+
+use crate::invite::{parse_address, Invite, InviteError};
+use crate::token::{Secret, TokenError};
+
+/// What the threads of a session send the window.
+pub enum Wake {
+    /// A new picture of session number `.0`.
+    Picture(u64, Picture),
+    /// Something changed: draw again.
+    Redraw,
+}
+
+/// Sends a [`Wake`] to the window.
+pub type Notify = Arc<dyn Fn(Wake) + Send + Sync>;
+
+/// Something to tell the user on the form: why the typed text cannot be
+/// used, why the connection failed, or why the session ended. Translated
+/// when drawn, so it follows a change of language.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Notice {
+    Invite(InviteError),
+    /// The address typed by hand.
+    Address(InviteError),
+    /// The token typed by hand.
+    Token(TokenError),
+    NameEmpty,
+    NameTooLong,
+    Rejected,
+    /// Nothing answered on this port.
+    NoAnswer(u16),
+    /// The host could not be reached; the detail is the network's error.
+    Unreachable(String),
+    NoDecoder(String),
+    Failed(String),
+    Ended(EndReason),
+}
+
+impl Notice {
+    /// An error, as opposed to news (a session that ended normally).
+    pub fn is_error(&self) -> bool {
+        !matches!(self, Notice::Ended(EndReason::HostClosed))
+    }
+}
+
+/// What the form holds. It keeps its text while the user watches, so
+/// connecting again needs no retyping.
+#[derive(Clone, Debug, Default)]
+pub struct Form {
+    pub invite: String,
+    /// The address and token typed apart, not as one invite.
+    pub manual: bool,
+    pub address: String,
+    pub token: String,
+    pub name: String,
+    pub notice: Option<Notice>,
+}
+
+/// Where to connect, and as whom.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Target {
+    pub addr: SocketAddrV6,
+    pub token: Secret,
+    pub name: String,
+}
+
+impl Form {
+    /// The host, token and name the form holds, or what is wrong with them.
+    pub fn target(&self) -> Result<Target, Notice> {
+        let (addr, token) = if self.manual {
+            let addr = parse_address(&self.address).map_err(Notice::Address)?;
+            let token = Secret::new(self.token.trim()).map_err(Notice::Token)?;
+            (addr, token)
+        } else {
+            let invite = Invite::parse(&self.invite).map_err(Notice::Invite)?;
+            (invite.addr, invite.token)
+        };
+        let name = self.name.trim();
+        if name.is_empty() {
+            return Err(Notice::NameEmpty);
+        }
+        if name.len() > MAX_PEER_NAME_LEN {
+            return Err(Notice::NameTooLong);
+        }
+        Ok(Target {
+            addr,
+            token,
+            name: name.to_owned(),
+        })
+    }
+}
+
+/// How loud the host's audio plays at the start.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Loudness {
+    pub muted: bool,
+    /// From 0 to 100, as the slider shows it.
+    pub volume: u8,
+}
+
+/// The gain for a slider position from 0 to 100: squared, so the slider's
+/// middle sounds about half as loud rather than barely quieter.
+pub fn gain(volume: u8) -> f32 {
+    let v = f32::from(volume.min(100)) / 100.0;
+    v * v
+}
+
+/// A connection being made on its own thread.
+pub struct Connecting {
+    pub addr: SocketAddrV6,
+    pub generation: u64,
+    result: Receiver<Result<Connected, Notice>>,
+}
+
+struct Connected {
+    session: ViewerSession,
+    local_host: bool,
+}
+
+impl Connecting {
+    /// Starts connecting to `target`. `generation` numbers the session's
+    /// pictures; `notify` wakes the window when the connection is made or
+    /// fails, and for each picture after that.
+    pub fn start(target: Target, loudness: Loudness, generation: u64, notify: Notify) -> Self {
+        let (tx, result) = mpsc::sync_channel(1);
+        let addr = target.addr;
+        std::thread::Builder::new()
+            .name("v6cast-connect".into())
+            .spawn(move || {
+                let connected = connect(target, loudness, generation, Arc::clone(&notify));
+                // Gone when the user cancelled: the session is dropped here,
+                // which stops it.
+                let _ = tx.send(connected);
+                notify(Wake::Redraw);
+            })
+            .expect("cannot start a thread");
+        Self {
+            addr,
+            generation,
+            result,
+        }
+    }
+
+    /// The outcome, once there is one.
+    fn poll(&self) -> Option<Result<Connected, Notice>> {
+        match self.result.try_recv() {
+            Ok(result) => Some(result),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                Some(Err(Notice::Failed("the connection thread stopped".into())))
+            }
+        }
+    }
+}
+
+fn connect(
+    target: Target,
+    loudness: Loudness,
+    generation: u64,
+    notify: Notify,
+) -> Result<Connected, Notice> {
+    let token =
+        GroupToken::new(target.token.expose()).map_err(|e| Notice::Failed(e.to_string()))?;
+    let decoder =
+        open_decoder(BackendPreference::Auto).map_err(|e| Notice::NoDecoder(e.to_string()))?;
+    // A host on this machine would capture this viewer's sound and send it
+    // back, an echo that grows: start muted.
+    let local_host = on_this_machine(*target.addr.ip());
+    let settings = ViewerSettings {
+        start_muted: loudness.muted || local_host,
+        start_gain: gain(loudness.volume),
+        ..ViewerSettings::default()
+    };
+    let config = ViewerConfig::new(target.addr, token, target.name);
+    let session = ViewerSession::connect_with_audio(
+        &config,
+        settings,
+        Box::new(decoder),
+        Box::new(DeviceOutput),
+    )
+    .map_err(|e| notice_for(&e, target.addr.port()))?;
+    forward_pictures(&session, generation, notify);
+    Ok(Connected {
+        session,
+        local_host,
+    })
+}
+
+/// What to tell the user about a failed connection.
+fn notice_for(error: &RuntimeError, port: u16) -> Notice {
+    match error {
+        RuntimeError::Net(NetError::AuthRejected) => Notice::Rejected,
+        RuntimeError::ConnectTimeout(_) | RuntimeError::Net(NetError::AuthTimeout) => {
+            Notice::NoAnswer(port)
+        }
+        RuntimeError::Net(
+            e @ (NetError::Io(_) | NetError::Connect(_) | NetError::Connection(_)),
+        ) => Notice::Unreachable(e.to_string()),
+        RuntimeError::Config(v6cast_runtime::ConfigError::EmptyPeerName) => Notice::NameEmpty,
+        RuntimeError::Config(v6cast_runtime::ConfigError::PeerNameTooLong { .. }) => {
+            Notice::NameTooLong
+        }
+        RuntimeError::Codec(e) => Notice::NoDecoder(e.to_string()),
+        e => Notice::Failed(e.to_string()),
+    }
+}
+
+fn on_this_machine(ip: Ipv6Addr) -> bool {
+    ip.is_loopback()
+        || v6cast_net::discovery::system_snapshot()
+            .candidates
+            .iter()
+            .any(|c| c.addr == ip)
+}
+
+/// Sends each new picture to the window; wakes it every quarter second
+/// without pictures too, so the statistics and the end of the session show.
+fn forward_pictures(session: &ViewerSession, generation: u64, notify: Notify) {
+    let pictures = Arc::clone(session.pictures());
+    std::thread::Builder::new()
+        .name("v6cast-pictures".into())
+        .spawn(move || loop {
+            match pictures.wait_timeout(Duration::from_millis(250)) {
+                Some(picture) => notify(Wake::Picture(generation, picture)),
+                None if pictures.is_closed() => {
+                    notify(Wake::Redraw);
+                    return;
+                }
+                None => notify(Wake::Redraw),
+            }
+        })
+        .expect("cannot start a thread");
+}
+
+/// Stops a session on a thread of its own: it can take a few seconds.
+fn stop_in_background(session: ViewerSession) {
+    let _ = std::thread::Builder::new()
+        .name("v6cast-stop".into())
+        .spawn(move || {
+            let _ = session.stop_within(VIEWER_STOP_TIMEOUT);
+        });
+}
+
+/// Pictures shown in the last second.
+#[derive(Debug, Default)]
+pub struct RateMeter {
+    times: VecDeque<Instant>,
+}
+
+impl RateMeter {
+    pub fn record(&mut self, at: Instant) {
+        self.times.push_back(at);
+        self.trim(at);
+    }
+
+    /// Pictures in the second before `now`.
+    pub fn per_second(&mut self, now: Instant) -> usize {
+        self.trim(now);
+        self.times.len()
+    }
+
+    fn trim(&mut self, now: Instant) {
+        while let Some(&first) = self.times.front() {
+            if now.saturating_duration_since(first) > Duration::from_secs(1) {
+                self.times.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+/// The bitrate received, from the byte counter, measured over a second.
+#[derive(Debug, Default)]
+pub struct Bitrate {
+    last: Option<(Instant, u64)>,
+    mbits: Option<f64>,
+}
+
+impl Bitrate {
+    pub fn update(&mut self, now: Instant, bytes: u64) -> Option<f64> {
+        match self.last {
+            None => self.last = Some((now, bytes)),
+            Some((at, before)) => {
+                let elapsed = now.saturating_duration_since(at).as_secs_f64();
+                if elapsed >= 1.0 {
+                    let bits = bytes.saturating_sub(before) as f64 * 8.0;
+                    self.mbits = Some(bits / elapsed / 1e6);
+                    self.last = Some((now, bytes));
+                }
+            }
+        }
+        self.mbits
+    }
+}
+
+/// The host's audio, as far as this viewer knows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AudioState {
+    /// Not announced yet.
+    Waiting,
+    /// The host sends none.
+    NotSent,
+    /// Plays through this output (`PipeWire`, `WASAPI`).
+    Playing(String),
+    /// Cannot play here.
+    Unavailable,
+}
+
+/// A session being watched.
+pub struct Watching {
+    session: Option<ViewerSession>,
+    pub addr: SocketAddrV6,
+    pub generation: u64,
+    /// The host is this computer: the audio started muted.
+    pub local_host: bool,
+    pub stream: Option<StreamConfig>,
+    /// The size of the last picture, and who decoded it.
+    pub picture: Option<(Resolution, Backend)>,
+    pub audio: AudioState,
+    shown: RateMeter,
+    bitrate: Bitrate,
+}
+
+/// Figures for the statistics panel.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Figures {
+    pub stream: Option<StreamConfig>,
+    pub picture: Option<(Resolution, Backend)>,
+    pub shown_fps: usize,
+    pub rtt: Duration,
+    pub mbits: Option<f64>,
+    pub audio: Option<AudioState>,
+    pub muted: bool,
+}
+
+impl Watching {
+    fn new(connected: Connected, addr: SocketAddrV6, generation: u64) -> Self {
+        Self {
+            session: Some(connected.session),
+            addr,
+            generation,
+            local_host: connected.local_host,
+            stream: None,
+            picture: None,
+            audio: AudioState::Waiting,
+            shown: RateMeter::default(),
+            bitrate: Bitrate::default(),
+        }
+    }
+
+    /// The name the host gave itself.
+    pub fn host_name(&self) -> &str {
+        self.session.as_ref().map_or("", |s| s.host_name())
+    }
+
+    /// Takes a picture of this session (`false` for one of an older session).
+    pub fn on_picture(&mut self, generation: u64, picture: &Picture) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        self.picture = Some((picture.frame.resolution(), picture.backend));
+        self.shown.record(Instant::now());
+        true
+    }
+
+    /// Reads the session's events; the reason it ended, if it did.
+    fn poll(&mut self) -> Option<EndReason> {
+        let session = self.session.as_ref()?;
+        for event in session.events().try_iter() {
+            match event {
+                ViewerEvent::StreamStarted(config) => self.stream = Some(config),
+                ViewerEvent::AudioAnnounced(config) => {
+                    if !sends_audio(&config) {
+                        self.audio = AudioState::NotSent;
+                    }
+                }
+                ViewerEvent::AudioStarted(backend) => self.audio = AudioState::Playing(backend),
+                ViewerEvent::AudioUnavailable(_) => self.audio = AudioState::Unavailable,
+                ViewerEvent::Ended(reason) => return Some(reason),
+            }
+        }
+        session.ended()
+    }
+
+    pub fn muted(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| s.audio_muted())
+    }
+
+    pub fn set_loudness(&self, loudness: Loudness) {
+        if let Some(session) = &self.session {
+            session.set_audio_muted(loudness.muted);
+            session.set_audio_gain(gain(loudness.volume));
+        }
+    }
+
+    pub fn figures(&mut self) -> Figures {
+        let now = Instant::now();
+        let stats = self.session.as_ref().map(|s| s.stats()).unwrap_or_default();
+        Figures {
+            stream: self.stream,
+            picture: self.picture,
+            shown_fps: self.shown.per_second(now),
+            rtt: stats.rtt,
+            mbits: self.bitrate.update(now, stats.bytes),
+            audio: Some(self.audio.clone()),
+            muted: stats.audio_muted,
+        }
+    }
+
+    /// Stops the session and waits for it (a few seconds at most).
+    fn stop_now(&mut self) {
+        if let Some(session) = self.session.take() {
+            let _ = session.stop_within(VIEWER_STOP_TIMEOUT);
+        }
+    }
+
+    /// Stops the session (in the background).
+    fn leave(&mut self) {
+        if let Some(session) = self.session.take() {
+            stop_in_background(session);
+        }
+    }
+}
+
+impl Drop for Watching {
+    fn drop(&mut self) {
+        self.leave();
+    }
+}
+
+fn sends_audio(config: &AudioConfig) -> bool {
+    matches!(config, AudioConfig::Opus(_))
+}
+
+/// The watch screen's state.
+pub enum Phase {
+    Form,
+    Connecting(Connecting),
+    Watching(Box<Watching>),
+}
+
+/// The watch screen: its form and what happens after Connect.
+pub struct Watch {
+    pub form: Form,
+    pub phase: Phase,
+    next_generation: u64,
+    notify: Notify,
+    /// The picture on the GPU belongs to a session that is over.
+    video_stale: bool,
+}
+
+impl Watch {
+    pub fn new(name: String, notify: Notify) -> Self {
+        Self {
+            form: Form {
+                name,
+                ..Form::default()
+            },
+            phase: Phase::Form,
+            next_generation: 1,
+            notify,
+            video_stale: false,
+        }
+    }
+
+    /// Connects to what the form holds; on bad input, says why on the form.
+    pub fn connect(&mut self, loudness: Loudness) {
+        if !matches!(self.phase, Phase::Form) {
+            return;
+        }
+        match self.form.target() {
+            Ok(target) => {
+                self.form.notice = None;
+                let generation = self.next_generation;
+                self.next_generation += 1;
+                self.phase = Phase::Connecting(Connecting::start(
+                    target,
+                    loudness,
+                    generation,
+                    Arc::clone(&self.notify),
+                ));
+            }
+            Err(notice) => self.form.notice = Some(notice),
+        }
+    }
+
+    /// Back to the form: cancels a connection or leaves a session.
+    pub fn leave(&mut self) {
+        if matches!(self.phase, Phase::Watching(_)) {
+            self.video_stale = true;
+        }
+        // Dropping a Watching stops its session in the background.
+        self.phase = Phase::Form;
+    }
+
+    /// Ends the session as the application closes: waits for it to stop,
+    /// so the host sees this viewer leave rather than time out.
+    pub fn shutdown(&mut self) {
+        if let Phase::Watching(watching) = &mut self.phase {
+            watching.stop_now();
+        }
+        self.phase = Phase::Form;
+    }
+
+    /// Moves on when the connection is made or fails, or the session ends.
+    pub fn poll(&mut self) {
+        match &mut self.phase {
+            Phase::Form => {}
+            Phase::Connecting(connecting) => match connecting.poll() {
+                None => {}
+                Some(Ok(connected)) => {
+                    let watching = Watching::new(connected, connecting.addr, connecting.generation);
+                    self.video_stale = true;
+                    self.phase = Phase::Watching(Box::new(watching));
+                }
+                Some(Err(notice)) => {
+                    self.form.notice = Some(notice);
+                    self.phase = Phase::Form;
+                }
+            },
+            Phase::Watching(watching) => {
+                if let Some(reason) = watching.poll() {
+                    self.form.notice =
+                        (reason != EndReason::Stopped).then_some(Notice::Ended(reason));
+                    self.leave();
+                }
+            }
+        }
+    }
+
+    /// Takes a picture for the screen: `true` when it is for the session
+    /// being watched and should be drawn.
+    pub fn on_picture(&mut self, generation: u64, picture: &Picture) -> bool {
+        match &mut self.phase {
+            Phase::Watching(w) => w.on_picture(generation, picture),
+            _ => false,
+        }
+    }
+
+    /// Whether the picture on the GPU must be forgotten (once).
+    pub fn take_video_reset(&mut self) -> bool {
+        std::mem::take(&mut self.video_stale)
+    }
+
+    pub fn watching(&self) -> Option<&Watching> {
+        match &self.phase {
+            Phase::Watching(w) => Some(w),
+            _ => None,
+        }
+    }
+
+    pub fn watching_mut(&mut self) -> Option<&mut Watching> {
+        match &mut self.phase {
+            Phase::Watching(w) => Some(w),
+            _ => None,
+        }
+    }
+}
+
+/// When the controls over the picture hide: some seconds after the pointer
+/// last moved, unless it rests on them.
+#[derive(Clone, Copy, Debug)]
+pub struct Controls {
+    last_activity: Instant,
+}
+
+/// How long the controls stay after the pointer stops.
+pub const CONTROLS_HIDE_AFTER: Duration = Duration::from_secs(3);
+
+impl Controls {
+    pub fn new(now: Instant) -> Self {
+        Self { last_activity: now }
+    }
+
+    /// The pointer moved, a key was pressed, or a control was used.
+    pub fn poke(&mut self, now: Instant) {
+        self.last_activity = now;
+    }
+
+    /// Whether they show at `now`; `held` when the pointer is on them.
+    pub fn visible(&self, now: Instant, held: bool) -> bool {
+        held || now.saturating_duration_since(self.last_activity) < CONTROLS_HIDE_AFTER
+    }
+
+    /// How long until they hide, if they show.
+    pub fn hide_in(&self, now: Instant) -> Option<Duration> {
+        CONTROLS_HIDE_AFTER.checked_sub(now.saturating_duration_since(self.last_activity))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const INVITE: &str = "v6cast://[2001:db8::1]:47600#Abcd-2345-Efgh-6789-Jkmn";
+
+    fn form() -> Form {
+        Form {
+            invite: INVITE.into(),
+            name: "Ana".into(),
+            ..Form::default()
+        }
+    }
+
+    #[test]
+    fn the_form_reads_an_invite() {
+        let target = form().target().unwrap();
+        assert_eq!(target.addr, "[2001:db8::1]:47600".parse().unwrap());
+        assert_eq!(target.token.expose(), "Abcd-2345-Efgh-6789-Jkmn");
+        assert_eq!(target.name, "Ana");
+    }
+
+    #[test]
+    fn the_form_reads_an_address_and_token_typed_apart() {
+        let form = Form {
+            manual: true,
+            address: "2001:db8::7".into(),
+            token: "  a long shared secret ".into(),
+            ..form()
+        };
+        let target = form.target().unwrap();
+        assert_eq!(target.addr, "[2001:db8::7]:47600".parse().unwrap());
+        assert_eq!(target.token.expose(), "a long shared secret");
+    }
+
+    #[test]
+    fn the_form_says_what_is_wrong() {
+        let cases = [
+            (
+                Form {
+                    invite: "hello".into(),
+                    ..form()
+                },
+                Notice::Invite(InviteError::NotAnInvite),
+            ),
+            (
+                Form {
+                    manual: true,
+                    address: "example.com".into(),
+                    token: "a long shared secret".into(),
+                    ..form()
+                },
+                Notice::Address(InviteError::BadAddress),
+            ),
+            (
+                Form {
+                    manual: true,
+                    address: "2001:db8::1".into(),
+                    token: "short".into(),
+                    ..form()
+                },
+                Notice::Token(TokenError::TooShort),
+            ),
+            (
+                Form {
+                    name: "  ".into(),
+                    ..form()
+                },
+                Notice::NameEmpty,
+            ),
+            (
+                Form {
+                    name: "n".repeat(65),
+                    ..form()
+                },
+                Notice::NameTooLong,
+            ),
+        ];
+        for (form, notice) in cases {
+            assert_eq!(form.target(), Err(notice));
+        }
+    }
+
+    #[test]
+    fn network_errors_read_as_what_to_do() {
+        assert_eq!(
+            notice_for(&RuntimeError::Net(NetError::AuthRejected), 47600),
+            Notice::Rejected
+        );
+        assert_eq!(
+            notice_for(&RuntimeError::ConnectTimeout(Duration::from_secs(10)), 5000),
+            Notice::NoAnswer(5000)
+        );
+        assert_eq!(
+            notice_for(&RuntimeError::Net(NetError::AuthTimeout), 47600),
+            Notice::NoAnswer(47600)
+        );
+        assert!(matches!(
+            notice_for(
+                &RuntimeError::Net(NetError::Io(std::io::ErrorKind::NetworkUnreachable.into())),
+                47600
+            ),
+            Notice::Unreachable(_)
+        ));
+        assert!(!Notice::Ended(EndReason::HostClosed).is_error());
+        assert!(Notice::Ended(EndReason::Disconnected).is_error());
+    }
+
+    #[test]
+    fn the_slider_is_squared_into_a_gain() {
+        assert_eq!(gain(0), 0.0);
+        assert_eq!(gain(100), 1.0);
+        assert_eq!(gain(50), 0.25);
+        assert_eq!(gain(250), 1.0);
+    }
+
+    #[test]
+    fn the_shown_rate_counts_the_last_second() {
+        let start = Instant::now();
+        let mut meter = RateMeter::default();
+        for i in 0..90 {
+            meter.record(start + Duration::from_millis(i * 1000 / 60));
+        }
+        let end = start + Duration::from_millis(89 * 1000 / 60);
+        assert!((59..=61).contains(&meter.per_second(end)));
+        assert_eq!(meter.per_second(end + Duration::from_secs(2)), 0);
+    }
+
+    #[test]
+    fn the_bitrate_is_measured_over_a_second() {
+        let start = Instant::now();
+        let mut rate = Bitrate::default();
+        assert_eq!(rate.update(start, 0), None);
+        assert_eq!(
+            rate.update(start + Duration::from_millis(500), 400_000),
+            None
+        );
+        let mbits = rate
+            .update(start + Duration::from_secs(1), 1_000_000)
+            .unwrap();
+        assert!((mbits - 8.0).abs() < 1e-9, "{mbits}");
+        assert_eq!(
+            rate.update(start + Duration::from_millis(1500), 9_000_000),
+            Some(mbits),
+            "kept until the next whole second"
+        );
+    }
+
+    #[test]
+    fn the_controls_hide_after_three_quiet_seconds() {
+        let start = Instant::now();
+        let mut controls = Controls::new(start);
+        assert!(controls.visible(start + Duration::from_millis(2900), false));
+        assert!(!controls.visible(start + Duration::from_secs(3), false));
+        assert!(
+            controls.visible(start + Duration::from_secs(10), true),
+            "held"
+        );
+        assert_eq!(
+            controls.hide_in(start + Duration::from_secs(1)),
+            Some(Duration::from_secs(2))
+        );
+        controls.poke(start + Duration::from_secs(5));
+        assert!(controls.visible(start + Duration::from_secs(7), false));
+        assert_eq!(controls.hide_in(start + Duration::from_secs(9)), None);
+    }
+
+    fn quiet() -> Notify {
+        Arc::new(|_| {})
+    }
+
+    #[test]
+    fn bad_input_stays_on_the_form() {
+        let mut watch = Watch::new("Ana".into(), quiet());
+        watch.form.invite = "not an invite".into();
+        watch.connect(Loudness {
+            muted: false,
+            volume: 80,
+        });
+        assert!(matches!(watch.phase, Phase::Form));
+        assert_eq!(
+            watch.form.notice,
+            Some(Notice::Invite(InviteError::NotAnInvite))
+        );
+        assert!(!watch.take_video_reset());
+    }
+}

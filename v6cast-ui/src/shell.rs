@@ -2,7 +2,11 @@
 //!
 //! The surface uses a non-sRGB format, as the video renderer of
 //! `v6cast-media` writes gamma-encoded colour; egui draws correctly on it.
-//! Later the video is drawn first and egui on top, on the same device.
+//! The video renderer shares egui's device and draws through a paint
+//! callback ([`crate::video`]), so the controls are drawn over the picture.
+//!
+//! The threads of a session wake the event loop with [`Wake`] events: a new
+//! picture is uploaded to the GPU at once and drawn on the next frame.
 //!
 //! Everything that talks to the display server is dropped in
 //! [`ApplicationHandler::exiting`], while the event loop still holds the
@@ -12,7 +16,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use egui::ViewportId;
+use egui::{ViewportId, ViewportInfo};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::event::WindowEvent;
@@ -23,13 +27,25 @@ use crate::app::App;
 use crate::i18n::Lang;
 use crate::prefs::{self, Store};
 use crate::theme;
+use crate::video;
+use crate::watch::{Notify, Wake};
 
 /// Opens the window and runs until it is closed.
 pub fn run() -> Result<(), String> {
-    let event_loop = EventLoop::new().map_err(|e| format!("cannot open a window: {e}"))?;
+    let event_loop = EventLoop::<Wake>::with_user_event()
+        .build()
+        .map_err(|e| format!("cannot open a window: {e}"))?;
     event_loop.set_control_flow(ControlFlow::Wait);
+    let proxy = std::sync::Mutex::new(event_loop.create_proxy());
+    let notify: Notify = Arc::new(move |wake| {
+        // Fails only once the event loop is gone.
+        let _ = proxy
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .send_event(wake);
+    });
     let prefs = Store::open(prefs::default_path());
-    let mut shell = Shell::new(App::new(prefs, Lang::system(), default_name()));
+    let mut shell = Shell::new(App::new(prefs, Lang::system(), default_name(), notify));
     event_loop
         .run_app(&mut shell)
         .map_err(|e| format!("the window stopped: {e}"))?;
@@ -49,6 +65,8 @@ struct Shell {
     window: Option<Arc<Window>>,
     gpu: Option<Gpu>,
     egui: Option<egui_winit::State>,
+    /// The window's state as egui sees it (full screen, focus, size).
+    viewport: ViewportInfo,
     /// When egui asked to be drawn again, if not at once.
     repaint_at: Option<Instant>,
     error: Option<String>,
@@ -64,6 +82,7 @@ impl Shell {
             window: None,
             gpu: None,
             egui: None,
+            viewport: ViewportInfo::default(),
             repaint_at: None,
             error: None,
         }
@@ -108,11 +127,28 @@ impl Shell {
         else {
             return;
         };
+        egui_winit::update_viewport_info(&mut self.viewport, &self.ctx, window, false);
+        egui.egui_input_mut()
+            .viewports
+            .insert(ViewportId::ROOT, self.viewport.clone());
         let input = egui.take_egui_input(window);
         let app = &mut self.app;
         let mut output = self.ctx.run_ui(input, |ui| app.ui(ui));
         egui.handle_platform_output(window, output.platform_output);
+        if let Some(viewport) = output.viewport_output.get_mut(&ViewportId::ROOT) {
+            let mut actions = Vec::new();
+            egui_winit::process_viewport_commands(
+                &self.ctx,
+                &mut self.viewport,
+                std::mem::take(&mut viewport.commands),
+                window,
+                &mut actions,
+            );
+        }
         self.app.save_prefs();
+        if self.app.take_video_reset() {
+            video::clear(&mut gpu.renderer.callback_resources);
+        }
         let primitives = self.ctx.tessellate(output.shapes, output.pixels_per_point);
         gpu.paint(
             window,
@@ -133,7 +169,7 @@ impl Shell {
     }
 }
 
-impl ApplicationHandler for Shell {
+impl ApplicationHandler<Wake> for Shell {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
@@ -152,6 +188,7 @@ impl ApplicationHandler for Shell {
         match event {
             WindowEvent::CloseRequested => {
                 self.close();
+                self.app.shutdown();
                 event_loop.exit();
                 return;
             }
@@ -171,8 +208,23 @@ impl ApplicationHandler for Shell {
         }
     }
 
+    fn user_event(&mut self, _: &ActiveEventLoop, wake: Wake) {
+        if let Wake::Picture(generation, picture) = wake {
+            if !self.app.on_picture(generation, &picture) {
+                return;
+            }
+            if let Some(gpu) = &mut self.gpu {
+                video::upload(&mut gpu.renderer.callback_resources, &picture.frame);
+            }
+        }
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+
     fn exiting(&mut self, _: &ActiveEventLoop) {
         self.close();
+        self.app.shutdown();
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
@@ -232,8 +284,9 @@ impl Gpu {
         config.present_mode = wgpu::PresentMode::AutoVsync;
         config.desired_maximum_frame_latency = 1;
         surface.configure(&device, &config);
-        let renderer =
+        let mut renderer =
             egui_wgpu::Renderer::new(&device, format, egui_wgpu::RendererOptions::default());
+        video::install(&mut renderer, &device, &queue, format);
         let max_texture_side = device.limits().max_texture_dimension_2d as usize;
         Ok(Self {
             surface,
