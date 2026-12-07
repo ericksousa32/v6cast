@@ -165,8 +165,8 @@ impl App {
                         ui.add_space(12.0);
                         reload = refresh_button(ui, t, !locked);
                     }
-                    Some(Sources::Failed(detail)) => {
-                        message_box(ui, t.sources_failed, Some(detail), true);
+                    Some(Sources::Failed) => {
+                        message_box(ui, t.sources_failed, true);
                         ui.add_space(8.0);
                         reload = refresh_button(ui, t, !locked);
                     }
@@ -232,8 +232,7 @@ impl App {
                     self.setup_invite(ui, t, enabled);
                     if let Some(notice) = &self.share.notice {
                         ui.add_space(14.0);
-                        let (text, detail) = share_notice_text(t, notice);
-                        message_box(ui, &text, detail.as_deref(), true);
+                        message_box(ui, &share_notice_text(t, notice), true);
                     }
                     ui.add_space(20.0);
                     self.start_row(ui, t);
@@ -1264,18 +1263,16 @@ pub(super) fn activity_text(t: &Strings, what: &Happened) -> String {
     }
 }
 
-/// A share notice in the interface's language, with the error's own
-/// (English) text under it where it helps.
-pub(super) fn share_notice_text(t: &Strings, notice: &ShareNotice) -> (String, Option<String>) {
+/// A share notice in the interface's language (the system's own text of
+/// an error goes to the standard error).
+pub(super) fn share_notice_text(t: &Strings, notice: &ShareNotice) -> String {
     match notice {
-        ShareNotice::NeedsPipeWire => (t.err_needs_pipewire.into(), None),
-        ShareNotice::SourceGone => (t.err_source_gone.into(), None),
-        ShareNotice::CaptureFailed(detail) => (t.err_capture.into(), Some(detail.clone())),
-        ShareNotice::PortInUse(port) => {
-            (t.err_port_in_use.replace("{port}", &port.to_string()), None)
-        }
-        ShareNotice::Failed(detail) => (t.err_share_failed.into(), Some(detail.clone())),
-        ShareNotice::CaptureEnded(detail) => (t.capture_ended.into(), detail.clone()),
+        ShareNotice::NeedsPipeWire => t.err_needs_pipewire.into(),
+        ShareNotice::SourceGone => t.err_source_gone.into(),
+        ShareNotice::CaptureFailed => t.err_capture.into(),
+        ShareNotice::PortInUse(port) => t.err_port_in_use.replace("{port}", &port.to_string()),
+        ShareNotice::Failed => t.err_share_failed.into(),
+        ShareNotice::CaptureEnded => t.capture_ended.into(),
     }
 }
 
@@ -1340,11 +1337,8 @@ mod tests {
     #[test]
     fn notices_fill_in_the_port() {
         let t = Lang::Pt.strings();
-        let (text, detail) = share_notice_text(t, &ShareNotice::PortInUse(47600));
+        let text = share_notice_text(t, &ShareNotice::PortInUse(47600));
         assert!(text.contains("47600"), "{text}");
-        assert_eq!(detail, None);
-        let (_, detail) = share_notice_text(t, &ShareNotice::Failed("boom".into()));
-        assert_eq!(detail.as_deref(), Some("boom"));
     }
 
     #[test]

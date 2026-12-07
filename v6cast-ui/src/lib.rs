@@ -25,3 +25,10 @@ pub mod theme;
 pub mod token;
 pub mod video;
 pub mod watch;
+
+/// Writes the system's own text of an error to the standard error: the
+/// screen says what happened in the user's language, and this keeps the
+/// detail for a bug report. Never pass a window title or a name here.
+pub fn log_error(what: &str, error: &dyn std::fmt::Display) {
+    eprintln!("v6cast: {what}: {error}");
+}

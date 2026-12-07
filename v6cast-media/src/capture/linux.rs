@@ -1,8 +1,8 @@
 //! XDG Desktop Portal (ScreenCast) and PipeWire capture on Linux.
 //!
-//! One thread per session owns everything: a one-worker Tokio runtime for the
-//! portal's D-Bus calls (it keeps the session alive while streaming) and the
-//! PipeWire main loop. Frames leave through a bounded channel; when the
+//! One thread per session owns the portal session (kept alive while
+//! streaming) and the PipeWire main loop. The portal's D-Bus calls run on
+//! one Tokio runtime kept for the whole process ([`portal_runtime`]). Frames leave through a bounded channel; when the
 //! consumer is slow, new frames are dropped and counted rather than queued.
 //!
 //! Only shared-memory buffers in 4-byte RGB formats are negotiated, which every
@@ -10,7 +10,7 @@
 
 use std::os::fd::OwnedFd;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -107,6 +107,32 @@ impl Drop for Session {
     }
 }
 
+/// The runtime for the portal's D-Bus calls, made once and kept for the
+/// whole process.
+///
+/// ashpd opens one D-Bus connection for the process and keeps it, and that
+/// connection's tasks run on the runtime that opened it. With a runtime per
+/// capture, the first capture's runtime died with it and every later portal
+/// call waited forever on a dead connection: the desktop's dialog did not
+/// open again until the program restarted.
+fn portal_runtime() -> Result<&'static tokio::runtime::Runtime, CaptureError> {
+    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    if let Some(runtime) = RUNTIME.get() {
+        return Ok(runtime);
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .thread_name("v6cast-portal")
+        .enable_all()
+        .build()
+        .map_err(|e| CaptureError::Portal(e.to_string()))?;
+    // Another thread may have set it meanwhile: the first one is kept.
+    let _ = RUNTIME.set(runtime);
+    RUNTIME
+        .get()
+        .ok_or_else(|| CaptureError::Portal("no portal runtime".into()))
+}
+
 fn portal_error(e: ashpd::Error) -> CaptureError {
     match e {
         ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled) => CaptureError::Cancelled,
@@ -121,14 +147,10 @@ fn capture_thread(
     frames: SyncSender<Result<CapturedFrame, CaptureError>>,
     counters: Arc<CaptureCounters>,
 ) {
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
-        .build()
-    {
+    let runtime = match portal_runtime() {
         Ok(rt) => rt,
         Err(e) => {
-            let _ = ready.send(Err(CaptureError::Portal(e.to_string())));
+            let _ = ready.send(Err(e));
             return;
         }
     };
@@ -450,6 +472,15 @@ fn enum_format_pod() -> Result<Vec<u8>, CaptureError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_capture_shares_one_portal_runtime() {
+        // A runtime per capture left the second portal call waiting on the
+        // first runtime's dead D-Bus connection.
+        let first: *const tokio::runtime::Runtime = portal_runtime().unwrap();
+        let second: *const tokio::runtime::Runtime = portal_runtime().unwrap();
+        assert_eq!(first, second);
+    }
 
     #[test]
     fn supported_formats_map_to_layouts() {

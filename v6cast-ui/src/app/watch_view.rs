@@ -479,13 +479,11 @@ pub(super) fn text_field(
 }
 
 fn notice_box(ui: &mut Ui, t: &Strings, notice: &Notice) {
-    let (text, detail) = notice_text(t, notice);
-    message_box(ui, &text, detail.as_deref(), notice.is_error());
+    message_box(ui, &notice_text(t, notice), notice.is_error());
 }
 
-/// A boxed message: red for an error, plain for news; `detail` (the
-/// error's own text) under it, smaller.
-pub(super) fn message_box(ui: &mut Ui, text: &str, detail: Option<&str>, error: bool) {
+/// A boxed message: red for an error, plain for news.
+pub(super) fn message_box(ui: &mut Ui, text: &str, error: bool) {
     let (fill, border, color) = if error {
         (ERROR_FILL, ERROR_BORDER, ERROR_TEXT)
     } else {
@@ -498,16 +496,14 @@ pub(super) fn message_box(ui: &mut Ui, text: &str, detail: Option<&str>, error: 
         .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new(text).size(13.0).color(color));
-            if let Some(detail) = detail {
-                ui.label(RichText::new(detail).size(12.0).color(theme::MUTED));
-            }
+            ui.add(egui::Label::new(RichText::new(text).size(13.0).color(color)).wrap());
         });
 }
 
-/// The notice in the interface's language, with the error's own (English)
-/// text under it where it helps.
-pub(super) fn notice_text(t: &Strings, notice: &Notice) -> (String, Option<String>) {
+/// The notice in the interface's language. The system's own text of an
+/// error is not shown: it is in English and says nothing a viewer can act
+/// on (it goes to the standard error, see [`crate::log_error`]).
+pub(super) fn notice_text(t: &Strings, notice: &Notice) -> String {
     let text = match notice {
         Notice::Invite(e) | Notice::Address(e) => match e {
             InviteError::NotAnInvite => t.err_not_invite,
@@ -523,15 +519,11 @@ pub(super) fn notice_text(t: &Strings, notice: &Notice) -> (String, Option<Strin
         Notice::NameEmpty => t.err_name_empty,
         Notice::NameTooLong => t.err_name_long,
         Notice::Rejected => t.err_rejected,
-        Notice::NoAnswer(port) => {
-            return (t.err_no_answer.replace("{port}", &port.to_string()), None);
-        }
+        Notice::NoAnswer => t.err_no_answer,
         Notice::NoRoute => t.err_no_route,
-        Notice::Unreachable(detail) => {
-            return (t.err_unreachable.into(), Some(technical(t, detail)))
-        }
-        Notice::NoDecoder(detail) => return (t.err_no_decoder.into(), Some(technical(t, detail))),
-        Notice::Failed(detail) => return (t.err_failed.into(), Some(technical(t, detail))),
+        Notice::Unreachable => t.err_unreachable,
+        Notice::NoDecoder => t.err_no_decoder,
+        Notice::Failed => t.err_failed,
         Notice::Ended(reason) => match reason {
             EndReason::HostClosed | EndReason::Stopped => t.ended_host,
             EndReason::Disconnected => t.ended_lost,
@@ -539,12 +531,7 @@ pub(super) fn notice_text(t: &Strings, notice: &Notice) -> (String, Option<Strin
             EndReason::DecoderFailed => t.ended_decoder,
         },
     };
-    (text.into(), None)
-}
-
-/// The system's own (English) text of an error, labelled as such.
-pub(super) fn technical(t: &Strings, detail: &str) -> String {
-    t.technical_detail.replace("{detail}", detail)
+    text.to_owned()
 }
 
 /// A square button with an icon and a tooltip; `on` keeps it lit.
