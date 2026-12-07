@@ -50,6 +50,9 @@ for a `pt` locale, English otherwise); the `EN`/`PT` button at the bottom of the
 switches it. Sharing and watching from the window come in the next versions; until then use
 `host` and `view`.
 
+Its choices are saved in `~/.config/v6cast/config.toml` (Linux) or `%APPDATA%\v6cast\config.toml`
+(Windows); see the README's Application section for the invite format.
+
 ## `host`
 
 ```text

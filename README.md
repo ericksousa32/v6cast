@@ -344,6 +344,23 @@ text is in English or Portuguese: it starts in the system's language and the `EN
 the bottom of the rail switches it. Sharing and watching from the window come in the next
 steps; until then the `host` and `view` programs below do it.
 
+There is no settings screen: the application remembers what the user picks (language, name,
+quality, frame rate, audio, the fixed token if one is set, the viewer's volume) in
+`~/.config/v6cast/config.toml` on Linux (`$XDG_CONFIG_HOME` when set) and
+`%APPDATA%\v6cast\config.toml` on Windows. A fixed token is stored there in plain text; on Linux
+the file is readable by its owner only. A file that cannot be read is kept as
+`config.toml.bad` and the defaults are used.
+
+A host gives its viewers one **invite** line with its address, port and token:
+
+```
+v6cast://[2001:db8::1]:47600#Abcd-2345-Efgh-6789-Jkmn
+```
+
+Without a fixed token the host makes a new random token for each session (five groups of four
+letters and digits, about 116 bits). Anyone with the invite can join, so it is sent only to the
+people who will watch.
+
 ```bash
 cargo run --release -p v6cast-ui
 ```

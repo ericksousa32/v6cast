@@ -8,6 +8,7 @@ use egui::{
 
 use crate::i18n::{Lang, Strings};
 use crate::icons::{self, Icon};
+use crate::prefs::Store;
 use crate::theme;
 
 /// The screen shown in the main area.
@@ -18,19 +19,23 @@ pub enum Screen {
     Watch,
 }
 
-/// The application: what is shown and in which language.
+/// The application: what is shown, and the user's saved choices.
 pub struct App {
     screen: Screen,
-    lang: Lang,
-    user_name: String,
+    prefs: Store,
+    /// The language when the user has not picked one.
+    system_lang: Lang,
+    /// The name when the user has not set one.
+    login_name: String,
 }
 
 impl App {
-    pub fn new(lang: Lang, user_name: String) -> Self {
+    pub fn new(prefs: Store, system_lang: Lang, login_name: String) -> Self {
         Self {
             screen: Screen::Home,
-            lang,
-            user_name,
+            prefs,
+            system_lang,
+            login_name,
         }
     }
 
@@ -39,20 +44,35 @@ impl App {
     }
 
     pub fn lang(&self) -> Lang {
-        self.lang
+        self.prefs.get().lang.unwrap_or(self.system_lang)
+    }
+
+    /// The name viewers see: the one set in the app, else the login name.
+    pub fn user_name(&self) -> &str {
+        self.prefs.get().name.as_deref().unwrap_or(&self.login_name)
     }
 
     pub fn show(&mut self, screen: Screen) {
         self.screen = screen;
     }
 
+    /// Switches to the other language and remembers the choice.
     pub fn switch_lang(&mut self) {
-        self.lang = self.lang.other();
+        self.prefs.get_mut().lang = Some(self.lang().other());
+    }
+
+    pub fn prefs(&self) -> &Store {
+        &self.prefs
+    }
+
+    /// Writes the preferences file if a choice changed.
+    pub fn save_prefs(&mut self) {
+        self.prefs.save();
     }
 
     /// Draws the whole interface for one frame.
     pub fn ui(&mut self, ui: &mut Ui) {
-        let t = self.lang.strings();
+        let t = self.lang().strings();
         Panel::left("rail")
             .exact_size(theme::RAIL_WIDTH)
             .resizable(false)
@@ -105,7 +125,7 @@ impl App {
             ui.painter().text(
                 rect.center(),
                 Align2::CENTER_CENTER,
-                self.lang.short(),
+                self.lang().short(),
                 FontId::proportional(12.0),
                 theme::TEXT,
             );
@@ -145,12 +165,13 @@ impl App {
             )
             .show(ui, |ui| {
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    avatar(ui, &self.user_name);
+                    let name = self.user_name().to_owned();
+                    avatar(ui, &name);
                     ui.add_space(10.0);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         ui.add_space(10.0);
-                        ui.label(RichText::new(&self.user_name).font(theme::semibold(13.0)));
+                        ui.label(RichText::new(&name).font(theme::semibold(13.0)));
                         ui.label(RichText::new(t.idle).size(12.0).color(theme::MUTED));
                     });
                 });
@@ -325,6 +346,26 @@ fn avatar(ui: &mut Ui, name: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::prefs::Prefs;
+
+    fn app(lang: Option<Lang>, login: &str) -> App {
+        let prefs = Prefs {
+            lang,
+            ..Prefs::default()
+        };
+        App::new(Store::in_memory(prefs), Lang::En, login.into())
+    }
+
+    #[test]
+    fn a_saved_name_wins_over_the_login_name() {
+        let prefs = Prefs {
+            name: Some("Ana".into()),
+            ..Prefs::default()
+        };
+        let app = App::new(Store::in_memory(prefs), Lang::En, "alex".into());
+        assert_eq!(app.user_name(), "Ana");
+        assert_eq!(super::tests::app(None, "alex").user_name(), "alex");
+    }
 
     /// Runs `frames` frames of the interface on a 1100 x 700 window.
     fn run(app: &mut App, frames: usize) -> egui::FullOutput {
@@ -351,7 +392,7 @@ mod tests {
     fn every_screen_draws_in_both_languages() {
         for lang in [Lang::En, Lang::Pt] {
             for screen in [Screen::Home, Screen::Share, Screen::Watch] {
-                let mut app = App::new(lang, "alex".into());
+                let mut app = app(Some(lang), "alex");
                 app.show(screen);
                 let out = run(&mut app, 2);
                 assert!(!out.shapes.is_empty(), "{lang:?} {screen:?} drew nothing");
@@ -362,16 +403,18 @@ mod tests {
 
     #[test]
     fn the_language_button_switches_the_language() {
-        let mut app = App::new(Lang::En, "alex".into());
+        let mut app = app(None, "alex");
+        assert_eq!(app.lang(), Lang::En, "the system's language");
         app.switch_lang();
         assert_eq!(app.lang(), Lang::Pt);
+        assert_eq!(app.prefs().get().lang, Some(Lang::Pt), "remembered");
         app.switch_lang();
         assert_eq!(app.lang(), Lang::En);
     }
 
     #[test]
     fn an_empty_name_still_draws() {
-        let mut app = App::new(Lang::En, String::new());
+        let mut app = app(None, "");
         let out = run(&mut app, 1);
         assert!(!out.shapes.is_empty());
     }
