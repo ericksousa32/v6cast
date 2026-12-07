@@ -1218,7 +1218,13 @@ mod tests {
         assert!(peak > 0.3, "the tone plays: peak {peak}");
         let stats = viewer.stats();
         assert_eq!(stats.audio_frames, 20);
-        assert!(stats.audio.played >= 16, "{:?}", stats.audio);
+        // All 20 came before the first pull: the newest 40 ms play.
+        assert_eq!(
+            (stats.audio.played, stats.audio.stale),
+            (4, 16),
+            "{:?}",
+            stats.audio
+        );
         viewer.set_audio_muted(true);
         assert!(viewer.stats().audio_muted);
         let report = viewer.stop().unwrap();
