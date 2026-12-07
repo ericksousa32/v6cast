@@ -8,15 +8,18 @@
 //! The [`watch`] screen connects to a host and shows its picture through
 //! the [`video`] layer, under controls that hide when the mouse rests.
 //!
-//! The `v6cast` program ([`shell::run`]) opens the window. Sharing from the
-//! window comes in the next step; until then the `host` program of
-//! `v6cast-runtime` does it.
+//! The [`share`] screen shares a monitor or a window: it starts the capture
+//! and the host session, shows a preview of what is sent, the invite and
+//! the viewers.
+//!
+//! The `v6cast` program ([`shell::run`]) opens the window.
 
 pub mod app;
 pub mod i18n;
 pub mod icons;
 pub mod invite;
 pub mod prefs;
+pub mod share;
 pub mod shell;
 pub mod theme;
 pub mod token;

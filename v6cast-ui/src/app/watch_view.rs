@@ -22,11 +22,11 @@ use crate::watch::{AudioState, Figures, Loudness, Notice, Phase, Watching};
 
 /// The overlays on the picture: dark and slightly see-through.
 const OVERLAY: Color32 = Color32::from_rgba_premultiplied(16, 17, 19, 230);
-const LEAVE: Color32 = Color32::from_rgb(0xc4, 0x32, 0x3b);
-const ERROR_FILL: Color32 = Color32::from_rgb(0x3d, 0x22, 0x26);
-const ERROR_BORDER: Color32 = Color32::from_rgb(0x7a, 0x33, 0x3b);
-const ERROR_TEXT: Color32 = Color32::from_rgb(0xf5, 0xc9, 0xcd);
-const LINK: Color32 = Color32::from_rgb(0x8f, 0xb0, 0xff);
+pub(super) const LEAVE: Color32 = Color32::from_rgb(0xc4, 0x32, 0x3b);
+pub(super) const ERROR_FILL: Color32 = Color32::from_rgb(0x3d, 0x22, 0x26);
+pub(super) const ERROR_BORDER: Color32 = Color32::from_rgb(0x7a, 0x33, 0x3b);
+pub(super) const ERROR_TEXT: Color32 = Color32::from_rgb(0xf5, 0xc9, 0xcd);
+pub(super) const LINK: Color32 = Color32::from_rgb(0x8f, 0xb0, 0xff);
 /// The example address shown in the empty address field.
 const ADDRESS_HINT: &str = "[2001:db8::1]:47600";
 
@@ -156,7 +156,7 @@ impl App {
             return;
         };
         if watching.picture.is_some() {
-            ui.painter().add(video::shape(rect));
+            ui.painter().add(video::shape(rect, video::Layer::Watch));
         } else {
             ui.painter().text(
                 rect.center(),
@@ -429,7 +429,7 @@ fn stats_panel(ui: &Ui, t: &Strings, rect: Rect, figures: &Figures) {
         });
 }
 
-fn field_label(ui: &mut Ui, text: &str) {
+pub(super) fn field_label(ui: &mut Ui, text: &str) {
     ui.label(
         RichText::new(text.to_uppercase())
             .font(theme::semibold(12.0))
@@ -438,7 +438,13 @@ fn field_label(ui: &mut Ui, text: &str) {
 }
 
 /// A single-line field; `true` when Enter was pressed in it.
-fn text_field(ui: &mut Ui, text: &mut String, hint: &str, mono: bool, password: bool) -> bool {
+pub(super) fn text_field(
+    ui: &mut Ui,
+    text: &mut String,
+    hint: &str,
+    mono: bool,
+    password: bool,
+) -> bool {
     let font = if mono {
         FontId::monospace(13.0)
     } else {
@@ -457,7 +463,14 @@ fn text_field(ui: &mut Ui, text: &mut String, hint: &str, mono: bool, password: 
 }
 
 fn notice_box(ui: &mut Ui, t: &Strings, notice: &Notice) {
-    let (fill, border, color) = if notice.is_error() {
+    let (text, detail) = notice_text(t, notice);
+    message_box(ui, &text, detail.as_deref(), notice.is_error());
+}
+
+/// A boxed message: red for an error, plain for news; `detail` (the
+/// error's own text) under it, smaller.
+pub(super) fn message_box(ui: &mut Ui, text: &str, detail: Option<&str>, error: bool) {
+    let (fill, border, color) = if error {
         (ERROR_FILL, ERROR_BORDER, ERROR_TEXT)
     } else {
         (theme::SIDEBAR, theme::BORDER, theme::TEXT)
@@ -469,7 +482,6 @@ fn notice_box(ui: &mut Ui, t: &Strings, notice: &Notice) {
         .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            let (text, detail) = notice_text(t, notice);
             ui.label(RichText::new(text).size(13.0).color(color));
             if let Some(detail) = detail {
                 ui.label(RichText::new(detail).size(12.0).color(theme::MUTED));
@@ -512,7 +524,7 @@ pub(super) fn notice_text(t: &Strings, notice: &Notice) -> (String, Option<Strin
 }
 
 /// A square button with an icon and a tooltip; `on` keeps it lit.
-fn icon_button(ui: &mut Ui, icon: Icon, tip: &str, on: bool) -> egui::Response {
+pub(super) fn icon_button(ui: &mut Ui, icon: Icon, tip: &str, on: bool) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(vec2(40.0, 36.0), Sense::click());
     let fill = if response.hovered() {
         theme::HOVER
@@ -527,7 +539,7 @@ fn icon_button(ui: &mut Ui, icon: Icon, tip: &str, on: bool) -> egui::Response {
     response.on_hover_text(tip)
 }
 
-fn primary_button(ui: &mut Ui, text: &str, fill: Color32) -> egui::Response {
+pub(super) fn primary_button(ui: &mut Ui, text: &str, fill: Color32) -> egui::Response {
     ui.add(
         egui::Button::new(
             RichText::new(text)
@@ -540,7 +552,7 @@ fn primary_button(ui: &mut Ui, text: &str, fill: Color32) -> egui::Response {
     )
 }
 
-fn secondary_button(ui: &mut Ui, text: &str) -> egui::Response {
+pub(super) fn secondary_button(ui: &mut Ui, text: &str) -> egui::Response {
     ui.add(
         egui::Button::new(RichText::new(text).size(14.0))
             .fill(theme::BORDER)

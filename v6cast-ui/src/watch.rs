@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use v6cast_media::codec::{open_decoder, BackendPreference};
-use v6cast_media::{Backend, Resolution};
+use v6cast_media::{Backend, Resolution, YuvFrame};
 use v6cast_net::{GroupToken, NetError};
 use v6cast_protocol::control::MAX_PEER_NAME_LEN;
 use v6cast_protocol::{AudioConfig, StreamConfig};
@@ -30,6 +30,8 @@ use crate::token::{Secret, TokenError};
 pub enum Wake {
     /// A new picture of session number `.0`.
     Picture(u64, Picture),
+    /// A copy of what shared session number `.0` sends, for its preview.
+    Preview(u64, YuvFrame),
     /// Something changed: draw again.
     Redraw,
 }

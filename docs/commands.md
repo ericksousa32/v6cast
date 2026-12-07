@@ -5,7 +5,7 @@ README explains what each one prints and how to read it; this page is the quick 
 
 | Program | What it does | Linux | Windows |
 |---|---|---|---|
-| `v6cast` | The graphical application: watches a host (sharing comes next) | Yes | Yes |
+| `v6cast` | The graphical application: watches a host, shares a monitor or a window | Yes | Yes |
 | `host` | Shares a monitor or a window with viewers | Yes (Wayland, `pipewire` feature) | Yes |
 | `view` | Shows a host's stream in a window | Yes | Yes |
 | `codec_check` | Measures the H.264 encoders, decoders, screen capture and audio capture of the machine; writes a log | openh264 only | Everything (Media Foundation, DXVA, capture, audio) |
@@ -48,7 +48,10 @@ v6cast
 The graphical application. It has no options. It starts in the system's language (Portuguese
 for a `pt` locale, English otherwise); the `EN`/`PT` button at the bottom of the left rail
 switches it. It watches a host from the Watch screen: paste the invite, or type the address
-and token. Sharing from the window comes in the next version; until then use `host`.
+and token. It shares from the Share screen: pick a monitor or a window in the sidebar (on
+Linux the desktop's dialog asks which one), the quality, frame rate, audio and token, then
+Start sharing, and send the invite it shows. Its port is always 47600 (`host --port` takes
+another).
 
 Keys while watching:
 

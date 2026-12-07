@@ -6,7 +6,8 @@
 //! callback ([`crate::video`]), so the controls are drawn over the picture.
 //!
 //! The threads of a session wake the event loop with [`Wake`] events: a new
-//! picture is uploaded to the GPU at once and drawn on the next frame.
+//! picture of the host being watched, or of this computer's own share, is
+//! uploaded to the GPU at once and drawn on the next frame.
 //!
 //! Everything that talks to the display server is dropped in
 //! [`ApplicationHandler::exiting`], while the event loop still holds the
@@ -27,7 +28,7 @@ use crate::app::App;
 use crate::i18n::Lang;
 use crate::prefs::{self, Store};
 use crate::theme;
-use crate::video;
+use crate::video::{self, Layer};
 use crate::watch::{Notify, Wake};
 
 /// Opens the window and runs until it is closed.
@@ -146,8 +147,12 @@ impl Shell {
             );
         }
         self.app.save_prefs();
-        if self.app.take_video_reset() {
-            video::clear(&mut gpu.renderer.callback_resources);
+        let (watch, preview) = self.app.take_video_reset();
+        if watch {
+            video::clear(&mut gpu.renderer.callback_resources, Layer::Watch);
+        }
+        if preview {
+            video::clear(&mut gpu.renderer.callback_resources, Layer::Preview);
         }
         let primitives = self.ctx.tessellate(output.shapes, output.pixels_per_point);
         gpu.paint(
@@ -209,13 +214,23 @@ impl ApplicationHandler<Wake> for Shell {
     }
 
     fn user_event(&mut self, _: &ActiveEventLoop, wake: Wake) {
-        if let Wake::Picture(generation, picture) = wake {
-            if !self.app.on_picture(generation, &picture) {
-                return;
+        let (layer, frame) = match &wake {
+            Wake::Picture(generation, picture) => {
+                if !self.app.on_picture(*generation, picture) {
+                    return;
+                }
+                (Layer::Watch, Some(&picture.frame))
             }
-            if let Some(gpu) = &mut self.gpu {
-                video::upload(&mut gpu.renderer.callback_resources, &picture.frame);
+            Wake::Preview(generation, frame) => {
+                if !self.app.on_preview(*generation) {
+                    return;
+                }
+                (Layer::Preview, Some(frame))
             }
+            Wake::Redraw => (Layer::Watch, None),
+        };
+        if let (Some(gpu), Some(frame)) = (&mut self.gpu, frame) {
+            video::upload(&mut gpu.renderer.callback_resources, layer, frame);
         }
         if let Some(window) = &self.window {
             window.request_redraw();
