@@ -429,6 +429,29 @@ pub struct ViewerRow {
     pub joining: bool,
 }
 
+/// How well a viewer's path carries the stream, from its round trip and
+/// loss: three bars, two, or one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Signal {
+    Good,
+    Fair,
+    Poor,
+}
+
+impl ViewerRow {
+    pub fn signal(&self) -> Signal {
+        let rtt = self.rtt.as_millis();
+        let loss = self.loss.unwrap_or(0.0);
+        if rtt < 100 && loss < 1.0 {
+            Signal::Good
+        } else if rtt < 250 && loss < 5.0 {
+            Signal::Fair
+        } else {
+            Signal::Poor
+        }
+    }
+}
+
 /// What the session's events tell: the quality sent, and the activity
 /// list.
 #[derive(Debug)]
@@ -474,6 +497,11 @@ impl Feed {
             .get(&viewer)
             .cloned()
             .unwrap_or_else(|| viewer.to_string())
+    }
+
+    /// How long the session has run at `now`.
+    pub fn running_for(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.started_at)
     }
 
     /// The user picked another quality.
@@ -711,6 +739,9 @@ pub struct Share {
     pub address: Address,
     /// The token is shown in full on the invite card.
     pub reveal: bool,
+    /// The token of the next session when a new one is made for each: made
+    /// before the start, so the invite can be sent before it.
+    pub next_token: Secret,
     next_generation: u64,
     notify: Notify,
     /// The preview on the GPU belongs to a session that is over.
@@ -726,6 +757,7 @@ impl Share {
             notice: None,
             address: Address::default(),
             reveal: false,
+            next_token: Secret::generate(),
             next_generation: 1,
             notify,
             preview_stale: false,
@@ -755,6 +787,8 @@ impl Share {
     pub fn stop(&mut self) {
         if matches!(self.phase, Phase::Sharing(_)) {
             self.preview_stale = true;
+            // Its invites were sent: the next session gets a new token.
+            self.next_token = Secret::generate();
         }
         // Dropping a Sharing stops its session in the background.
         self.phase = Phase::Setup;
@@ -1049,6 +1083,53 @@ mod tests {
             Some(None),
             "the capture ended"
         );
+    }
+
+    #[test]
+    fn the_signal_follows_the_round_trip_and_the_loss() {
+        let row = |ms, loss| ViewerRow {
+            name: "Ana".into(),
+            rtt: Duration::from_millis(ms),
+            loss,
+            joining: false,
+        };
+        assert_eq!(row(38, Some(0.1)).signal(), Signal::Good);
+        assert_eq!(row(38, None).signal(), Signal::Good, "no report yet");
+        assert_eq!(row(112, Some(1.8)).signal(), Signal::Fair);
+        assert_eq!(row(38, Some(2.0)).signal(), Signal::Fair);
+        assert_eq!(row(300, Some(0.0)).signal(), Signal::Poor);
+        assert_eq!(row(50, Some(8.0)).signal(), Signal::Poor);
+    }
+
+    #[test]
+    fn the_next_session_gets_a_new_token_once_one_ran() {
+        let mut share = Share::new(quiet());
+        let first = share.next_token.clone();
+        share.stop();
+        assert_eq!(
+            share.next_token, first,
+            "nothing ran: the invite still holds"
+        );
+        let plan = Plan {
+            choice: Choice::default(),
+            preset: Preset::P1080,
+            frame_rate: FrameRate::Fps60,
+            audio: AudioChoice::Off,
+            token: first.clone(),
+            name: "Ana".into(),
+            port: 47600,
+        };
+        let shared = Shared {
+            kind: CaptureSource::Monitor,
+            name: None,
+            size: None,
+            border: false,
+        };
+        let sharing = Sharing::without_host(plan, shared, None, 1);
+        share.phase = Phase::Sharing(Box::new(sharing));
+        share.stop();
+        assert_ne!(share.next_token, first, "a new one after a session");
+        assert!(share.take_preview_reset());
     }
 
     #[test]

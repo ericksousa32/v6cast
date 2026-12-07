@@ -39,6 +39,8 @@ pub struct App {
     share: Share,
     /// When the invite was last copied, to say so for a moment.
     copied_at: Option<Instant>,
+    /// The fixed token as typed, kept while it is not long enough.
+    token_draft: Option<String>,
     /// When the controls over the picture hide.
     controls: Controls,
     /// The volume slider shows next to the mute button.
@@ -63,6 +65,7 @@ impl App {
             watch: Watch::new(name, notify.clone()),
             share: Share::new(notify),
             copied_at: None,
+            token_draft: None,
             controls: Controls::new(Instant::now()),
             volume_open: false,
             bar_held: false,

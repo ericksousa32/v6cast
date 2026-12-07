@@ -1,32 +1,38 @@
-//! The share screen's drawing: what to share in the sidebar, the settings
-//! and the invite before the start, and the preview, the invite, the
-//! figures, the viewers and the activity while sharing.
+//! The share screen's drawing, as in the interface prototype.
+//!
+//! * The sidebar lists what can be shared.
+//! * Before the start: the preview's frame next to the quality and the
+//!   audio, the invite card (ready to send before the start), and Start
+//!   with the port to open.
+//! * While sharing: a header with the time on air, Copy invite and Stop;
+//!   the preview, four figures and the quality on the left; the viewers and
+//!   the activity in a panel on the right.
 
+use std::net::{Ipv6Addr, SocketAddrV6};
 use std::time::{Duration, Instant};
 
 use egui::{
-    vec2, Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Margin, RichText,
-    ScrollArea, Sense, Stroke, Ui,
+    pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Margin, Painter, Rect,
+    RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, UiBuilder,
 };
 use v6cast_media::audio::{AudioPlan, SilentReason};
 use v6cast_media::capture::{CaptureSource, SourceEntry};
-use v6cast_media::{Backend, Resolution};
+use v6cast_media::Resolution;
 use v6cast_protocol::{FrameRate, Preset};
 use v6cast_runtime::LeaveReason;
 
-use super::watch_view::{field_label, message_box, primary_button, secondary_button, LEAVE, LINK};
-use super::{header, App, Screen};
+use super::watch_view::{field_label, message_box, primary_button, secondary_button, LEAVE};
+use super::{App, Screen};
 use crate::i18n::Strings;
-use crate::icons::{self, Icon};
-use crate::invite::DEFAULT_PORT;
+use crate::invite::{Invite, DEFAULT_PORT};
 use crate::prefs::{AudioChoice, TokenMode};
-use crate::share::{Choice, Happened, Phase, Plan, ShareFigures, ShareNotice, Sharing, Sources};
+use crate::share::{
+    Choice, Happened, Phase, Plan, ShareFigures, ShareNotice, Sharing, Signal, Sources, ViewerRow,
+};
 use crate::theme;
-use crate::token::Secret;
+use crate::token::{Secret, TokenError};
 use crate::video::{self, Layer};
 
-/// The widest the share screen's column gets.
-const COLUMN: f32 = 680.0;
 /// How long "Copied" shows after a copy.
 const COPIED_FOR: Duration = Duration::from_secs(2);
 /// How often the figures are drawn again while sharing.
@@ -35,6 +41,43 @@ pub(super) const FIGURES_EVERY: Duration = Duration::from_millis(500);
 /// sent: on Linux a window is not tied to its application, so only the
 /// whole system's audio is offered.
 const APP_AUDIO: bool = !cfg!(target_os = "linux");
+/// The widest the screen before the start gets.
+const SETUP_WIDTH: f32 = 900.0;
+/// The preview's frame before the start.
+const SETUP_PREVIEW: egui::Vec2 = vec2(400.0, 225.0);
+/// The tallest the preview gets while sharing.
+const LIVE_PREVIEW_HEIGHT: f32 = 300.0;
+/// The viewers and activity panel while sharing.
+const PANEL_WIDTH: f32 = 240.0;
+/// The width the preset and frame rate pickers need side by side.
+const SIDE_BY_SIDE: f32 = 360.0;
+/// A sidebar thumbnail.
+const THUMB: egui::Vec2 = vec2(56.0, 34.0);
+
+const WARN_FILL: Color32 = Color32::from_rgb(0x3a, 0x30, 0x20);
+const WARN_BORDER: Color32 = Color32::from_rgb(0x6b, 0x54, 0x26);
+const WARN_TEXT: Color32 = Color32::from_rgb(0xf3, 0xe3, 0xc3);
+const WARN_ICON: Color32 = Color32::from_rgb(0xf0, 0xb7, 0x5a);
+const LIVE_FILL: Color32 = Color32::from_rgb(0x1f, 0x3b, 0x2c);
+const LIVE_TEXT: Color32 = Color32::from_rgb(0x7e, 0xe2, 0xa8);
+const BAR_OFF: Color32 = Color32::from_rgb(0x4a, 0x4d, 0x55);
+const BAR_POOR: Color32 = Color32::from_rgb(0xe0, 0x5a, 0x5a);
+/// Colours of the viewers' avatars, picked by name.
+const AVATARS: [Color32; 6] = [
+    Color32::from_rgb(0x7c, 0x4d, 0xdb),
+    Color32::from_rgb(0x1f, 0x7a, 0x8c),
+    Color32::from_rgb(0xa2, 0x3d, 0x6b),
+    Color32::from_rgb(0x8a, 0x6d, 0x1f),
+    Color32::from_rgb(0x2f, 0x6f, 0xb5),
+    Color32::from_rgb(0x1f, 0x7a, 0x4d),
+];
+/// The screen drawn in the thumbnails and the preview's frame.
+const DESK: Color32 = Color32::from_rgb(0x0d, 0x15, 0x22);
+const DESK_WINDOW: Color32 = Color32::from_rgb(0x1c, 0x26, 0x35);
+const DESK_TITLE: Color32 = Color32::from_rgb(0x26, 0x34, 0x4a);
+const DESK_OTHER: Color32 = Color32::from_rgb(0x1a, 0x22, 0x30);
+const DESK_BAR: Color32 = Color32::from_rgb(0x11, 0x1a, 0x28);
+const DESK_TEXT: Color32 = Color32::from_rgb(0x3a, 0x4a, 0x63);
 
 /// The audio choice as offered here: a saved "window's app" is the whole
 /// system's where that is not offered.
@@ -45,23 +88,20 @@ fn offered_audio(choice: AudioChoice) -> AudioChoice {
     }
 }
 
-/// The tallest the preview gets, so the invite shows without scrolling.
-const PREVIEW_HEIGHT: f32 = 300.0;
-/// Width of the labels left of the settings.
-const LABEL_WIDTH: f32 = 150.0;
-const WARN_FILL: Color32 = Color32::from_rgb(0x3a, 0x32, 0x1d);
-const WARN_BORDER: Color32 = Color32::from_rgb(0x7a, 0x63, 0x2a);
-
 impl App {
     /// The share screen in the main area.
     pub(super) fn share_screen(&mut self, ui: &mut Ui, t: &Strings) {
         self.share.address.refresh(Instant::now());
         if self.share.sharing().is_some() {
-            self.sharing_view(ui, t);
+            self.live_view(ui, t);
         } else {
-            header(ui, t.share);
-            column(ui, |ui| self.share_setup(ui, t));
+            self.setup_view(ui, t);
         }
+    }
+
+    /// Whether the share screen is on view, for the preview.
+    pub(super) fn share_on_view(&self, fullscreen: bool) -> bool {
+        self.screen == Screen::Share && !fullscreen
     }
 
     /// The sources in the sidebar.
@@ -79,17 +119,18 @@ impl App {
                 match self.share.sources.as_ref() {
                     None => {}
                     Some(Sources::Dialog) => {
-                        for (kind, icon, label) in [
-                            (CaptureSource::Monitor, Icon::Monitor, t.monitor),
-                            (CaptureSource::Window, Icon::Window, t.window),
+                        for (kind, label, title) in [
+                            (CaptureSource::Monitor, t.monitor, t.monitors),
+                            (CaptureSource::Window, t.window, t.windows),
                         ] {
+                            section(ui, title);
                             let selected = self.share.choice.kind == kind;
-                            if source_row(ui, icon, label, None, selected, !locked).clicked() {
+                            if source_row(ui, kind, label, None, selected, !locked).clicked() {
                                 picked = Some(Choice { kind, id: None });
                             }
                         }
-                        ui.add_space(10.0);
-                        ui.label(RichText::new(t.dialog_note).size(12.0).color(theme::MUTED));
+                        ui.add_space(12.0);
+                        note(ui, t.dialog_note);
                     }
                     Some(Sources::Listed(list)) => {
                         let choice = self.share.choice;
@@ -102,13 +143,12 @@ impl App {
                             if entries.is_empty() {
                                 continue;
                             }
-                            ui.add_space(6.0);
-                            field_label(ui, title);
+                            section(ui, title);
                             for entry in entries {
-                                let (icon, sub) = entry_text(t, entry);
+                                let sub = entry_detail(t, entry);
                                 let response = source_row(
                                     ui,
-                                    icon,
+                                    entry.kind,
                                     &entry.name,
                                     sub.as_deref(),
                                     choice.is(entry),
@@ -122,7 +162,7 @@ impl App {
                                 }
                             }
                         }
-                        ui.add_space(10.0);
+                        ui.add_space(12.0);
                         reload = refresh_button(ui, t, !locked);
                     }
                     Some(Sources::Failed(detail)) => {
@@ -141,177 +181,298 @@ impl App {
         }
     }
 
-    fn share_setup(&mut self, ui: &mut Ui, t: &Strings) {
-        let starting = self.share.starting();
-        ui.add_space(20.0);
-        card(ui, |ui| self.quality_rows(ui, t, !starting));
-        ui.add_space(12.0);
-        card(ui, |ui| self.token_rows(ui, t, !starting));
-        if let Some(notice) = &self.share.notice {
-            ui.add_space(12.0);
-            let (text, detail) = share_notice_text(t, notice);
-            message_box(ui, &text, detail.as_deref(), true);
+    /// What is picked, as the header and the preview's frame name it.
+    fn chosen_name(&self, t: &Strings) -> String {
+        let choice = self.share.choice;
+        if let Some(Sources::Listed(list)) = &self.share.sources {
+            if let Some(entry) = list.iter().find(|e| choice.is(e)) {
+                return entry.name.clone();
+            }
         }
-        ui.add_space(16.0);
-        let dialog = matches!(self.share.sources, Some(Sources::Dialog));
-        if starting {
+        match choice.kind {
+            CaptureSource::Monitor => t.monitor.to_owned(),
+            CaptureSource::Window => t.window.to_owned(),
+        }
+    }
+
+    // Before the start.
+
+    fn setup_view(&mut self, ui: &mut Ui, t: &Strings) {
+        let name = self.chosen_name(t);
+        title_bar(ui, |ui| {
+            ui.label(RichText::new(t.share).font(theme::semibold(15.0)));
+            ui.label(RichText::new("·").color(theme::MUTED));
+            ui.add(egui::Label::new(RichText::new(&name).color(theme::MUTED)).truncate());
+        });
+        let enabled = !self.share.starting();
+        ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                Frame::NONE.inner_margin(Margin::same(24)).show(ui, |ui| {
+                    let width = ui.available_width().min(SETUP_WIDTH - 48.0);
+                    ui.set_width(width);
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    let kind = self.share.choice.kind;
+                    if width >= SETUP_PREVIEW.x + 24.0 + 280.0 {
+                        ui.horizontal_top(|ui| {
+                            setup_preview(ui, t, kind, &name, SETUP_PREVIEW.x);
+                            ui.add_space(24.0);
+                            let rest = ui.available_width();
+                            ui.vertical(|ui| {
+                                ui.set_width(rest);
+                                self.setup_choices(ui, t, enabled);
+                            });
+                        });
+                    } else {
+                        setup_preview(ui, t, kind, &name, width);
+                        ui.add_space(14.0);
+                        self.setup_choices(ui, t, enabled);
+                    }
+                    ui.add_space(20.0);
+                    self.setup_invite(ui, t, enabled);
+                    if let Some(notice) = &self.share.notice {
+                        ui.add_space(14.0);
+                        let (text, detail) = share_notice_text(t, notice);
+                        message_box(ui, &text, detail.as_deref(), true);
+                    }
+                    ui.add_space(20.0);
+                    self.start_row(ui, t);
+                });
+            });
+    }
+
+    /// Quality, frame rate and audio, as saved choices.
+    fn setup_choices(&mut self, ui: &mut Ui, t: &Strings, enabled: bool) {
+        let (preset, frame_rate, audio) = {
+            let p = self.prefs.get();
+            (shown_preset(p.preset), p.frame_rate, offered_audio(p.audio))
+        };
+        field_label(ui, t.quality);
+        let (p, r) = profile_choice(ui, (preset, frame_rate), enabled);
+        if let Some(p) = p {
+            self.prefs.get_mut().preset = p;
+        }
+        if let Some(r) = r {
+            self.prefs.get_mut().frame_rate = r;
+        }
+        ui.add_space(14.0);
+        field_label(ui, t.stat_audio);
+        let mut options = vec![(AudioChoice::System, t.audio_system)];
+        if APP_AUDIO {
+            options.push((AudioChoice::App, t.audio_app));
+        }
+        options.push((AudioChoice::Off, t.audio_off));
+        ui.horizontal(|ui| {
+            if let Some(choice) = segmented(ui, audio, &options, enabled) {
+                self.prefs.get_mut().audio = choice;
+            }
+        });
+        if audio == AudioChoice::App {
+            note(ui, t.audio_app_note);
+        }
+    }
+
+    /// The token of the next session and the invite that carries it, or
+    /// why the fixed token cannot be used.
+    fn setup_token(&mut self) -> Result<Secret, TokenError> {
+        match self.prefs.get().token_mode {
+            TokenMode::Auto => Ok(self.share.next_token.clone()),
+            TokenMode::Fixed => match &self.token_draft {
+                Some(draft) => Secret::new(draft.clone()),
+                None => Ok(self
+                    .prefs
+                    .get_mut()
+                    .fixed_token
+                    .get_or_insert_with(Secret::generate)
+                    .clone()),
+            },
+        }
+    }
+
+    fn setup_invite(&mut self, ui: &mut Ui, t: &Strings, enabled: bool) {
+        let mode = self.prefs.get().token_mode;
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(t.invite).font(theme::semibold(15.0)));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let options = [
+                        (TokenMode::Auto, t.token_auto),
+                        (TokenMode::Fixed, t.token_fixed),
+                    ];
+                    if let Some(mode) = segmented(ui, mode, &options, enabled) {
+                        let prefs = self.prefs.get_mut();
+                        prefs.token_mode = mode;
+                        if mode == TokenMode::Fixed && prefs.fixed_token.is_none() {
+                            prefs.fixed_token = Some(Secret::generate());
+                        }
+                        self.token_draft = None;
+                    }
+                });
+            });
+            if self.prefs.get().token_mode == TokenMode::Fixed {
+                ui.add_space(4.0);
+                self.fixed_token_field(ui, t, enabled);
+            }
+            ui.add_space(4.0);
+            let invite = self.setup_token().ok().map(|token| {
+                Invite::new(
+                    SocketAddrV6::new(self.viewers_ip(), DEFAULT_PORT, 0, 0),
+                    token,
+                )
+            });
+            self.invite_row(ui, t, invite.as_ref());
+            note(ui, t.invite_send_hint);
+            if self.share.address.addr.is_none() {
+                ui.add_space(4.0);
+                warning(ui, t.no_address, None);
+            }
+        });
+    }
+
+    /// The fixed token, typed or kept; saved once it is long enough.
+    fn fixed_token_field(&mut self, ui: &mut Ui, t: &Strings, enabled: bool) {
+        let draft = self.token_draft.get_or_insert_with(|| {
+            self.prefs
+                .get()
+                .fixed_token
+                .as_ref()
+                .map_or(String::new(), |s| s.expose().to_owned())
+        });
+        ui.label(RichText::new(t.fixed_label).size(13.0).color(theme::MUTED));
+        let response = ui.add_enabled(
+            enabled,
+            TextEdit::singleline(draft)
+                .password(!self.share.reveal)
+                .font(FontId::monospace(13.0))
+                .background_color(theme::SIDEBAR)
+                .margin(Margin::symmetric(12, 9))
+                .desired_width(f32::INFINITY),
+        );
+        match Secret::new(draft.trim()) {
+            Ok(secret) => {
+                if response.changed() {
+                    self.prefs.get_mut().fixed_token = Some(secret);
+                }
+            }
+            Err(e) => {
+                let text = match e {
+                    TokenError::TooShort => t.err_token_short,
+                    TokenError::TooLong => t.err_token_long,
+                };
+                ui.label(RichText::new(text).size(12.0).color(WARN_ICON));
+            }
+        }
+    }
+
+    /// The invite, masked unless shown, with Show and Copy. `None`: there
+    /// is none to give (the fixed token is not valid).
+    fn invite_row(&mut self, ui: &mut Ui, t: &Strings, invite: Option<&Invite>) {
+        let reveal = self.share.reveal;
+        let copied = self.copied_at.is_some_and(|at| at.elapsed() < COPIED_FOR);
+        let mut toggle = false;
+        let mut copy = false;
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let label = if copied { t.copied } else { t.copy_short };
+            copy = ui
+                .add_enabled_ui(invite.is_some(), |ui| {
+                    primary_button(ui, label, theme::ACCENT)
+                })
+                .inner
+                .clicked();
+            let label = if reveal { t.hide } else { t.show };
+            toggle = secondary_button(ui, label).clicked();
+            let text = invite.map_or(String::new(), |i| {
+                if reveal {
+                    i.to_text()
+                } else {
+                    i.to_masked_text()
+                }
+            });
+            Frame::NONE
+                .fill(theme::SIDEBAR)
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        let text = RichText::new(text)
+                            .font(FontId::monospace(13.0))
+                            .color(theme::TEXT);
+                        ui.add(egui::Label::new(text).truncate());
+                    });
+                });
+        });
+        if toggle {
+            self.share.reveal = !reveal;
+        }
+        if let (true, Some(invite)) = (copy, invite) {
+            ui.ctx().copy_text(invite.to_text());
+            self.copied_at = Some(Instant::now());
+        }
+        if copied {
+            ui.ctx().request_repaint_after(COPIED_FOR);
+        }
+    }
+
+    /// Where viewers connect: the global address, else this computer.
+    fn viewers_ip(&self) -> Ipv6Addr {
+        self.share.address.addr.unwrap_or(Ipv6Addr::LOCALHOST)
+    }
+
+    fn start_row(&mut self, ui: &mut Ui, t: &Strings) {
+        if self.share.starting() {
+            let dialog = matches!(self.share.sources, Some(Sources::Dialog));
             ui.horizontal(|ui| {
                 ui.add(egui::Spinner::new().size(18.0).color(theme::MUTED));
                 ui.add_space(6.0);
-                let text = if dialog {
+                ui.label(if dialog {
                     t.starting_dialog
                 } else {
                     t.starting
-                };
-                ui.label(text);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if secondary_button(ui, t.cancel).clicked() {
-                        self.share.stop();
-                    }
                 });
-            });
-        } else {
-            ui.horizontal(|ui| {
-                if dialog {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(t.dialog_hint).size(13.0).color(theme::MUTED),
-                        )
-                        .truncate(),
-                    );
+                ui.add_space(12.0);
+                if secondary_button(ui, t.cancel).clicked() {
+                    self.share.stop();
                 }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if primary_button(ui, t.start, theme::ACCENT).clicked() {
-                        self.start_sharing();
-                    }
-                });
             });
-        }
-        ui.add_space(24.0);
-    }
-
-    /// Quality, frame rate and audio. Before the start they are saved
-    /// choices; while sharing the quality and frame rate change the stream.
-    fn quality_rows(&mut self, ui: &mut Ui, t: &Strings, enabled: bool) {
-        let (preset, frame_rate, audio) = {
-            let p = self.prefs.get();
-            (p.preset, p.frame_rate, p.audio)
-        };
-        if let Some(preset) = setting(ui, t.quality, preset, &presets(), enabled) {
-            self.prefs.get_mut().preset = preset;
-        }
-        ui.add_space(8.0);
-        if let Some(rate) = setting(ui, t.frame_rate, frame_rate, &rates(), enabled) {
-            self.prefs.get_mut().frame_rate = rate;
-        }
-        ui.add_space(8.0);
-        let mut audio_options = vec![(AudioChoice::System, t.audio_system)];
-        if APP_AUDIO {
-            audio_options.push((AudioChoice::App, t.audio_app));
-        }
-        audio_options.push((AudioChoice::Off, t.audio_off));
-        let audio = offered_audio(audio);
-        if let Some(choice) = setting(ui, t.stat_audio, audio, &audio_options, enabled) {
-            self.prefs.get_mut().audio = choice;
-        }
-        if audio == AudioChoice::App {
-            under_setting(ui, |ui| {
-                let note = RichText::new(t.audio_app_note)
-                    .size(12.0)
-                    .color(theme::MUTED);
-                ui.add(egui::Label::new(note).wrap());
-            });
-        }
-    }
-
-    /// The token mode, the fixed token, and where viewers connect.
-    fn token_rows(&mut self, ui: &mut Ui, t: &Strings, enabled: bool) {
-        let mode = self.prefs.get().token_mode;
-        let options = [
-            (TokenMode::Auto, t.token_auto),
-            (TokenMode::Fixed, t.token_fixed),
-        ];
-        if let Some(mode) = setting(ui, t.invite, mode, &options, enabled) {
-            let prefs = self.prefs.get_mut();
-            prefs.token_mode = mode;
-            if mode == TokenMode::Fixed && prefs.fixed_token.is_none() {
-                prefs.fixed_token = Some(Secret::generate());
-            }
-        }
-        under_setting(ui, |ui| {
-            let note = match mode {
-                TokenMode::Auto => t.token_auto_note,
-                TokenMode::Fixed => t.token_fixed_note,
-            };
-            ui.add(egui::Label::new(RichText::new(note).size(12.0).color(theme::MUTED)).wrap());
-            if mode == TokenMode::Fixed {
-                ui.add_space(6.0);
-                self.fixed_token_row(ui, t, enabled);
-            }
-        });
-        ui.add_space(12.0);
-        self.address_rows(ui, t, DEFAULT_PORT);
-    }
-
-    fn fixed_token_row(&mut self, ui: &mut Ui, t: &Strings, enabled: bool) {
-        let Some(token) = self.prefs.get().fixed_token.clone() else {
             return;
-        };
-        ui.horizontal(|ui| {
-            let text = if self.share.reveal {
-                token.expose().to_owned()
-            } else {
-                token.masked()
-            };
-            ui.label(RichText::new(text).font(FontId::monospace(13.0)));
-            ui.add_space(6.0);
-            let toggle = if self.share.reveal { t.hide } else { t.show };
-            if link(ui, toggle).clicked() {
-                self.share.reveal = !self.share.reveal;
-            }
-            if enabled && link(ui, t.new_token).clicked() {
-                self.prefs.get_mut().fixed_token = Some(Secret::generate());
-            }
-        });
-    }
-
-    /// The address viewers connect to (or why there is none) and the port
-    /// to open.
-    fn address_rows(&self, ui: &mut Ui, t: &Strings, port: u16) {
-        match self.share.address.addr {
-            Some(addr) => {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(t.connect_to).size(13.0).color(theme::MUTED));
-                    ui.label(
-                        RichText::new(format!("[{addr}]:{port}")).font(FontId::monospace(13.0)),
-                    );
-                });
-            }
-            None => warning(ui, t.no_address),
         }
-        ui.add_space(4.0);
-        ui.add(
-            egui::Label::new(
-                RichText::new(t.port_note.replace("{port}", &port.to_string()))
-                    .size(12.0)
-                    .color(theme::MUTED),
+        let mut start = false;
+        ui.horizontal(|ui| {
+            let button = egui::Button::new(
+                RichText::new(t.start)
+                    .font(theme::semibold(15.0))
+                    .color(Color32::WHITE),
             )
-            .wrap(),
-        );
+            .fill(theme::GREEN)
+            .corner_radius(CornerRadius::same(10))
+            .min_size(vec2(0.0, 46.0));
+            start = ui.add(button).clicked();
+            ui.add_space(10.0);
+            let width = ui.available_width().min(380.0);
+            ui.vertical(|ui| {
+                ui.set_width(width);
+                note(
+                    ui,
+                    &t.port_note.replace("{port}", &DEFAULT_PORT.to_string()),
+                );
+            });
+        });
+        if start {
+            self.start_sharing();
+        }
     }
 
     fn start_sharing(&mut self) {
-        let prefs = self.prefs.get_mut();
-        let token = match prefs.token_mode {
-            TokenMode::Auto => Secret::generate(),
-            TokenMode::Fixed => prefs
-                .fixed_token
-                .get_or_insert_with(Secret::generate)
-                .clone(),
+        let token = match self.setup_token() {
+            Ok(token) => token,
+            // The field says why.
+            Err(_) => return,
         };
+        let prefs = self.prefs.get();
         let plan = Plan {
             choice: self.share.choice,
-            preset: prefs.preset,
+            preset: shown_preset(prefs.preset),
             frame_rate: prefs.frame_rate,
             audio: offered_audio(prefs.audio),
             token,
@@ -321,114 +482,66 @@ impl App {
         self.share.start(plan);
     }
 
-    fn sharing_view(&mut self, ui: &mut Ui, t: &Strings) {
-        self.sharing_header(ui, t);
-        column(ui, |ui| {
-            ui.add_space(16.0);
-            let Some(sharing) = self.share.sharing_mut() else {
-                return;
-            };
-            source_line(ui, t, sharing);
-            ui.add_space(10.0);
-            preview(ui, t, sharing.previewing);
-            ui.add_space(12.0);
-            let figures = sharing.figures();
-            let viewers = sharing.viewers();
-            self.invite_card(ui, t);
-            ui.add_space(12.0);
-            figure_tiles(ui, t, &figures, viewers.len(), self.share.sharing());
-            ui.add_space(12.0);
-            card(ui, |ui| self.live_quality(ui, t));
-            ui.add_space(12.0);
-            ui.columns(2, |cols| {
-                card(&mut cols[0], |ui| viewers_list(ui, t, &viewers));
-                if let Some(sharing) = self.share.sharing() {
-                    card(&mut cols[1], |ui| activity_list(ui, t, sharing));
-                }
-            });
-            ui.add_space(24.0);
+    // While sharing.
+
+    fn live_view(&mut self, ui: &mut Ui, t: &Strings) {
+        self.live_header(ui, t);
+        let area = ui.available_rect_before_wrap();
+        let panel = Rect::from_min_max(pos2(area.right() - PANEL_WIDTH, area.top()), area.max);
+        let main = Rect::from_min_max(area.min, pos2(panel.left(), area.bottom()));
+        ui.painter().rect_filled(panel, 0.0, theme::PANEL);
+        let Some(sharing) = self.share.sharing_mut() else {
+            return;
+        };
+        let figures = sharing.figures();
+        let viewers = sharing.viewers();
+        ui.scope_builder(UiBuilder::new().max_rect(panel), |ui| {
+            side_panel(ui, t, &viewers, sharing);
         });
+        ui.scope_builder(UiBuilder::new().max_rect(main), |ui| {
+            ScrollArea::vertical()
+                .id_salt("share_live")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    Frame::NONE
+                        .inner_margin(Margin::symmetric(24, 20))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            self.live_main(ui, t, &figures);
+                        });
+                });
+        });
+        ui.allocate_rect(area, Sense::hover());
     }
 
-    fn sharing_header(&mut self, ui: &mut Ui, t: &Strings) {
-        let (rect, _) = ui.allocate_exact_size(
-            vec2(ui.available_width(), theme::HEADER_HEIGHT),
-            Sense::hover(),
-        );
-        let painter = ui.painter();
-        let title = painter.text(
-            rect.left_center() + vec2(24.0, 0.0),
-            Align2::LEFT_CENTER,
-            t.share,
-            theme::semibold(15.0),
-            theme::TEXT,
-        );
-        live_pill(ui, title.right_center() + vec2(12.0, 0.0), t.live);
-        ui.painter().hline(
-            rect.x_range(),
-            rect.bottom() - 0.5,
-            Stroke::new(1.0, theme::SIDEBAR),
-        );
-        let button = egui::Rect::from_min_max(
-            rect.right_top() + vec2(-200.0, 10.0),
-            rect.right_bottom() - vec2(24.0, 10.0),
-        );
-        let mut stop = false;
-        ui.scope_builder(egui::UiBuilder::new().max_rect(button), |ui| {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                stop = primary_button(ui, t.stop, LEAVE).clicked();
-            });
-        });
-        if stop {
-            self.share.stop();
-        }
-    }
-
-    fn invite_card(&mut self, ui: &mut Ui, t: &Strings) {
+    fn live_header(&mut self, ui: &mut Ui, t: &Strings) {
         let Some(sharing) = self.share.sharing() else {
             return;
         };
-        let addr = self
-            .share
-            .address
-            .addr
-            .unwrap_or(std::net::Ipv6Addr::LOCALHOST);
-        let invite = sharing.invite(addr);
-        let port = sharing.port();
-        let reveal = self.share.reveal;
+        let on_air = sharing.feed.running_for(Instant::now());
+        let name = match (&sharing.shared.name, sharing.shared.kind) {
+            (Some(name), _) => name.clone(),
+            (None, CaptureSource::Monitor) => t.monitor.to_owned(),
+            (None, CaptureSource::Window) => t.window.to_owned(),
+        };
+        let invite = sharing.invite(self.viewers_ip());
         let copied = self.copied_at.is_some_and(|at| at.elapsed() < COPIED_FOR);
-        let mut toggle = false;
         let mut copy = false;
-        card(ui, |ui| {
-            field_label(ui, t.invite);
+        let mut stop = false;
+        title_bar(ui, |ui| {
+            live_pill(ui, &format!("{} · {}", t.live, clock_text(on_air)));
+            ui.add_space(4.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                stop = primary_button(ui, t.stop, LEAVE).clicked();
                 let label = if copied { t.copied } else { t.copy };
-                copy = primary_button(ui, label, theme::ACCENT).clicked();
-                let label = if reveal { t.hide } else { t.show };
-                toggle = secondary_button(ui, label).clicked();
-                let text = if reveal {
-                    invite.to_text()
-                } else {
-                    invite.to_masked_text()
-                };
-                Frame::NONE
-                    .fill(theme::SIDEBAR)
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::symmetric(12, 9))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            let text = RichText::new(text).font(FontId::monospace(13.0));
-                            ui.add(egui::Label::new(text).truncate());
-                        });
-                    });
+                copy = secondary_button(ui, label).clicked();
+                ui.add_space(8.0);
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    let text = RichText::new(name).font(theme::semibold(14.0));
+                    ui.add(egui::Label::new(text).truncate());
+                });
             });
-            ui.add_space(8.0);
-            self.address_rows(ui, t, port);
         });
-        if toggle {
-            self.share.reveal = !reveal;
-        }
         if copy {
             ui.ctx().copy_text(invite.to_text());
             self.copied_at = Some(Instant::now());
@@ -436,37 +549,47 @@ impl App {
         if copied {
             ui.ctx().request_repaint_after(COPIED_FOR);
         }
+        if stop {
+            self.share.stop();
+        }
     }
 
-    /// The quality being sent, changed at once; the encoder's own lowering.
-    fn live_quality(&mut self, ui: &mut Ui, t: &Strings) {
+    /// The preview, the figures and the quality.
+    fn live_main(&mut self, ui: &mut Ui, t: &Strings, figures: &ShareFigures) {
+        let no_address = self.share.address.addr.is_none();
         let Some(sharing) = self.share.sharing() else {
             return;
         };
+        ui.spacing_mut().item_spacing.y = 6.0;
+        live_preview(ui, t, sharing.previewing);
+        if sharing.shared.border {
+            note(ui, t.border_note);
+        }
+        if no_address {
+            warning(ui, t.no_address, None);
+        }
+        ui.add_space(10.0);
+        figure_tiles(ui, t, figures, sharing);
+        ui.add_space(12.0);
         let (preset, rate) = sharing.feed.profile;
         let lowered_from = sharing.feed.lowered_from;
         let no_encoder = sharing.feed.no_encoder;
-        let mut profile = None;
-        if let Some(p) = setting(ui, t.quality, shown_preset(preset), &presets(), true) {
-            profile = Some((p, rate));
-        }
-        ui.add_space(8.0);
-        if let Some(r) = setting(ui, t.frame_rate, rate, &rates(), true) {
-            profile = Some((preset, r));
-        }
+        let mut profile = match profile_choice(ui, (shown_preset(preset), rate), true) {
+            (Some(p), _) => Some((p, rate)),
+            (_, Some(r)) => Some((preset, r)),
+            _ => None,
+        };
         if let Some(from) = lowered_from {
-            ui.add_space(10.0);
+            ui.add_space(8.0);
             let text = t.lowered.replace("{to}", &profile_text((preset, rate)));
-            warning(ui, &text);
-            ui.add_space(4.0);
             let back = t.go_back.replace("{from}", &profile_text(from));
-            if secondary_button(ui, &back).clicked() {
+            if warning(ui, &text, Some(&back)) {
                 profile = Some(from);
             }
         }
         if let Some(size) = no_encoder {
-            ui.add_space(10.0);
-            warning(ui, &t.no_encoder.replace("{size}", &size_text(size)));
+            ui.add_space(8.0);
+            warning(ui, &t.no_encoder.replace("{size}", &size_text(size)), None);
         }
         if let Some((p, r)) = profile {
             if let Some(sharing) = self.share.sharing_mut() {
@@ -478,29 +601,29 @@ impl App {
             prefs.frame_rate = r;
         }
     }
-
-    /// Whether the share screen is on view, for the preview.
-    pub(super) fn share_on_view(&self, fullscreen: bool) -> bool {
-        self.screen == Screen::Share && !fullscreen
-    }
 }
 
-/// A centred column at most [`COLUMN`] wide, scrolling when it is taller
-/// than the area.
-fn column(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
-    ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            let width = (ui.available_width() - 48.0).clamp(200.0, COLUMN);
-            let left = ((ui.available_width() - width) / 2.0).max(0.0);
-            ui.horizontal(|ui| {
-                ui.add_space(left);
-                ui.vertical(|ui| {
-                    ui.set_width(width);
-                    add(ui);
-                });
-            });
-        });
+/// The bar at the top of the main area, with what `add` puts in it.
+fn title_bar(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    let (rect, _) = ui.allocate_exact_size(
+        vec2(ui.available_width(), theme::HEADER_HEIGHT),
+        Sense::hover(),
+    );
+    ui.painter().hline(
+        rect.x_range(),
+        rect.bottom() - 0.5,
+        Stroke::new(1.0, theme::SIDEBAR),
+    );
+    let inner = Rect::from_min_max(rect.min + vec2(24.0, 0.0), rect.max - vec2(16.0, 0.0));
+    ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(inner)
+            .layout(Layout::left_to_right(Align::Center)),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            add(ui);
+        },
+    );
 }
 
 fn card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
@@ -511,43 +634,22 @@ fn card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
         .inner_margin(Margin::same(18))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.spacing_mut().item_spacing.y = 8.0;
             add(ui);
         });
 }
 
-/// Lines under a setting's choices, aligned with them and wrapped.
-fn under_setting(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
-    let free = ui.available_rect_before_wrap();
-    let rect = egui::Rect::from_min_max(free.min + vec2(LABEL_WIDTH, 0.0), free.max);
-    ui.scope_builder(
-        egui::UiBuilder::new()
-            .max_rect(rect)
-            .layout(Layout::top_down(Align::Min)),
-        add,
-    );
+/// A small heading of the sidebar or the side panel.
+fn section(ui: &mut Ui, text: &str) {
+    ui.add_space(8.0);
+    Frame::NONE
+        .inner_margin(Margin::symmetric(8, 2))
+        .show(ui, |ui| field_label(ui, text));
 }
 
-/// A label and its choices on one row; the choice made, if any.
-fn setting<T: Copy + PartialEq>(
-    ui: &mut Ui,
-    label: &str,
-    current: T,
-    options: &[(T, &str)],
-    enabled: bool,
-) -> Option<T> {
-    ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(vec2(LABEL_WIDTH, 34.0), Sense::hover());
-        ui.painter().text(
-            rect.left_center(),
-            Align2::LEFT_CENTER,
-            label,
-            theme::semibold(13.0),
-            theme::TEXT,
-        );
-        segmented(ui, current, options, enabled)
-    })
-    .inner
+/// Muted text that wraps.
+fn note(ui: &mut Ui, text: &str) {
+    ui.add(egui::Label::new(RichText::new(text).size(12.5).color(theme::MUTED)).wrap());
 }
 
 /// Buttons side by side, the current one lit; the one clicked, if another.
@@ -561,11 +663,18 @@ fn segmented<T: Copy + PartialEq>(
     Frame::NONE
         .fill(theme::SIDEBAR)
         .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::same(3))
+        .inner_margin(Margin::same(4))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
-                for &(value, label) in options {
+                // In a right-to-left row the first button is placed last.
+                let rtl = ui.layout().prefer_right_to_left();
+                let order: Vec<&(T, &str)> = if rtl {
+                    options.iter().rev().collect()
+                } else {
+                    options.iter().collect()
+                };
+                for &(value, label) in order {
                     let selected = value == current;
                     let color = if selected {
                         Color32::WHITE
@@ -577,11 +686,11 @@ fn segmented<T: Copy + PartialEq>(
                     } else {
                         Color32::TRANSPARENT
                     };
-                    let button = egui::Button::new(RichText::new(label).size(13.0).color(color))
+                    let button = egui::Button::new(RichText::new(label).size(13.5).color(color))
                         .fill(fill)
                         .stroke(Stroke::NONE)
                         .corner_radius(CornerRadius::same(6))
-                        .min_size(vec2(64.0, 28.0));
+                        .min_size(vec2(56.0, 30.0));
                     let response = ui.add_enabled(enabled, button);
                     if response.clicked() && !selected {
                         picked = Some(value);
@@ -589,6 +698,29 @@ fn segmented<T: Copy + PartialEq>(
                 }
             });
         });
+    picked
+}
+
+/// The preset and the frame rate pickers, side by side where they fit;
+/// what was clicked in each.
+fn profile_choice(
+    ui: &mut Ui,
+    (preset, rate): (Preset, FrameRate),
+    enabled: bool,
+) -> (Option<Preset>, Option<FrameRate>) {
+    let mut picked = (None, None);
+    let mut both = |ui: &mut Ui| {
+        picked.0 = segmented(ui, preset, &presets(), enabled);
+        picked.1 = segmented(ui, rate, &rates(), enabled);
+    };
+    if ui.available_width() >= SIDE_BY_SIDE {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            both(ui);
+        });
+    } else {
+        both(ui);
+    }
     picked
 }
 
@@ -627,22 +759,54 @@ fn size_text(size: Resolution) -> String {
     format!("{}×{}", size.width, size.height)
 }
 
-/// A link-coloured clickable text.
-fn link(ui: &mut Ui, text: &str) -> egui::Response {
-    ui.add(egui::Label::new(RichText::new(text).size(13.0).color(LINK)).sense(Sense::click()))
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-fn warning(ui: &mut Ui, text: &str) {
+/// A warning with its icon, and a button at its end when `action` names
+/// one; `true` when the button was clicked.
+fn warning(ui: &mut Ui, text: &str, action: Option<&str>) -> bool {
+    let mut clicked = false;
     Frame::NONE
         .fill(WARN_FILL)
         .stroke(Stroke::new(1.0, WARN_BORDER))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(12, 8))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(14, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new(text).size(13.0));
+            ui.horizontal(|ui| {
+                let (icon, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+                warning_icon(ui.painter(), icon);
+                ui.add_space(4.0);
+                let button_width = if action.is_some() { 130.0 } else { 0.0 };
+                let width = (ui.available_width() - button_width).max(80.0);
+                ui.vertical(|ui| {
+                    ui.set_width(width);
+                    let text = RichText::new(text).size(13.0).color(WARN_TEXT);
+                    ui.add(egui::Label::new(text).wrap());
+                });
+                if let Some(action) = action {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let button = egui::Button::new(
+                            RichText::new(action)
+                                .font(theme::semibold(13.0))
+                                .color(Color32::WHITE),
+                        )
+                        .fill(WARN_BORDER)
+                        .corner_radius(CornerRadius::same(6));
+                        clicked = ui.add(button).clicked();
+                    });
+                }
+            });
         });
+    clicked
+}
+
+fn warning_icon(painter: &Painter, rect: Rect) {
+    let p = |x: f32, y: f32| rect.min + vec2(x, y) * (rect.width() / 24.0);
+    let stroke = Stroke::new(2.0 * rect.width() / 24.0, WARN_ICON);
+    painter.add(egui::Shape::closed_line(
+        vec![p(12.0, 3.0), p(2.0, 20.0), p(22.0, 20.0)],
+        stroke,
+    ));
+    painter.line_segment([p(12.0, 10.0), p(12.0, 14.0)], stroke);
+    painter.circle_filled(p(12.0, 17.0), 1.2 * rect.width() / 24.0, WARN_ICON);
 }
 
 fn refresh_button(ui: &mut Ui, t: &Strings, enabled: bool) -> bool {
@@ -656,8 +820,8 @@ fn refresh_button(ui: &mut Ui, t: &Strings, enabled: bool) -> bool {
     .clicked()
 }
 
-/// The icon and the line under a listed monitor or window.
-fn entry_text(t: &Strings, entry: &SourceEntry) -> (Icon, Option<String>) {
+/// The line under a listed monitor or window.
+fn entry_detail(t: &Strings, entry: &SourceEntry) -> Option<String> {
     let mut parts = Vec::new();
     if let Some(size) = entry.size {
         parts.push(size_text(size));
@@ -668,23 +832,53 @@ fn entry_text(t: &Strings, entry: &SourceEntry) -> (Icon, Option<String>) {
     if entry.minimized {
         parts.push(t.minimized.to_owned());
     }
-    let icon = match entry.kind {
-        CaptureSource::Monitor => Icon::Monitor,
-        CaptureSource::Window => Icon::Window,
-    };
-    (icon, (!parts.is_empty()).then(|| parts.join(" · ")))
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
-/// A row of the sidebar's source list.
+/// A small drawing of a desktop (`Monitor`) or of a window, in `rect`.
+fn screen_drawing(painter: &Painter, rect: Rect, kind: CaptureSource) {
+    let at = |x0: f32, y0: f32, x1: f32, y1: f32| {
+        Rect::from_min_max(
+            rect.min + vec2(x0 * rect.width(), y0 * rect.height()),
+            rect.min + vec2(x1 * rect.width(), y1 * rect.height()),
+        )
+    };
+    let r = (rect.height() * 0.03).max(2.0);
+    match kind {
+        CaptureSource::Monitor => {
+            painter.rect_filled(rect, r * 2.0, DESK);
+            painter.rect_filled(at(0.06, 0.10, 0.61, 0.80), r, DESK_WINDOW);
+            painter.rect_filled(at(0.06, 0.10, 0.61, 0.18), r, DESK_TITLE);
+            painter.rect_filled(at(0.66, 0.22, 0.94, 0.72), r, DESK_OTHER);
+            painter.rect_filled(at(0.0, 0.91, 1.0, 1.0), 0.0, DESK_BAR);
+        }
+        CaptureSource::Window => {
+            painter.rect_filled(rect, r * 2.0, DESK_WINDOW);
+            painter.rect_filled(at(0.0, 0.0, 1.0, 0.18), 0.0, DESK_TITLE);
+            for (y, w) in [(0.32, 0.55), (0.52, 0.72), (0.72, 0.40)] {
+                painter.rect_filled(at(0.10, y, 0.10 + w, y + 0.09), r * 0.5, DESK_TEXT);
+            }
+        }
+    }
+    painter.rect_stroke(
+        rect,
+        r * 2.0,
+        Stroke::new(1.0, theme::BORDER),
+        egui::StrokeKind::Inside,
+    );
+}
+
+/// A row of the sidebar's source list: a thumbnail, the name and a line
+/// under it.
 fn source_row(
     ui: &mut Ui,
-    icon: Icon,
+    kind: CaptureSource,
     title: &str,
     sub: Option<&str>,
     selected: bool,
     enabled: bool,
 ) -> egui::Response {
-    let height = if sub.is_some() { 46.0 } else { 38.0 };
+    let height = THUMB.y + 16.0;
     let sense = if enabled {
         Sense::click()
     } else {
@@ -692,41 +886,40 @@ fn source_row(
     };
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), height), sense);
     let fill = if selected {
-        theme::BORDER
-    } else if enabled && response.hovered() {
         theme::HOVER
+    } else if enabled && response.hovered() {
+        theme::CARD
     } else {
         Color32::TRANSPARENT
     };
-    ui.painter().rect_filled(rect, 8.0, fill);
+    ui.painter().rect_filled(rect, 6.0, fill);
+    let thumb = Rect::from_min_size(rect.min + vec2(8.0, 8.0), THUMB);
+    screen_drawing(ui.painter(), thumb, kind);
     let color = if selected || enabled {
         theme::TEXT
     } else {
         theme::MUTED
     };
-    let icon_rect =
-        egui::Rect::from_center_size(rect.left_center() + vec2(20.0, 0.0), vec2(22.0, 22.0));
-    icons::paint(ui.painter(), icon_rect, 18.0, icon, color);
     let painter = ui.painter_at(rect.shrink2(vec2(6.0, 0.0)));
-    let text_x = rect.left() + 40.0;
+    let x = thumb.right() + 10.0;
     let title_y = if sub.is_some() {
-        rect.top() + 15.0
+        rect.center().y - 8.0
     } else {
         rect.center().y
     };
     painter.text(
-        egui::pos2(text_x, title_y),
+        pos2(x, title_y),
         Align2::LEFT_CENTER,
         title,
-        theme::semibold(13.0),
+        FontId::proportional(14.0),
         color,
     );
     if let Some(sub) = sub {
         painter.text(
-            egui::pos2(text_x, rect.top() + 32.0),
+            pos2(x, rect.center().y + 9.0),
             Align2::LEFT_CENTER,
             sub,
-            FontId::proportional(11.5),
+            FontId::proportional(12.0),
             theme::MUTED,
         );
     }
@@ -740,48 +933,52 @@ fn source_row(
     }
 }
 
-/// A small green `LIVE` label starting at `left`.
-fn live_pill(ui: &Ui, left: egui::Pos2, text: &str) {
-    let galley =
-        ui.painter()
-            .layout_no_wrap(text.to_owned(), theme::semibold(11.0), Color32::WHITE);
-    let size = galley.size() + vec2(14.0, 6.0);
-    let rect = egui::Rect::from_min_size(left - vec2(0.0, size.y / 2.0), size);
-    ui.painter().rect_filled(rect, 6.0, theme::GREEN);
-    ui.painter()
-        .galley(rect.center() - galley.size() / 2.0, galley, Color32::WHITE);
-}
-
-/// What is shared: its kind, name and size.
-fn source_line(ui: &mut Ui, t: &Strings, sharing: &Sharing) {
-    let shared = &sharing.shared;
-    let (icon, kind) = match shared.kind {
-        CaptureSource::Monitor => (Icon::Monitor, t.monitor),
-        CaptureSource::Window => (Icon::Window, t.window),
-    };
-    ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
-        icons::paint(ui.painter(), rect, 18.0, icon, theme::TEXT);
-        let mut text = kind.to_owned();
-        if let Some(name) = &shared.name {
-            text.push_str(" · ");
-            text.push_str(name);
-        }
-        if let Some(size) = shared.size {
-            text.push_str(" · ");
-            text.push_str(&size_text(size));
-        }
-        ui.add(egui::Label::new(RichText::new(text).size(13.0)).truncate());
+/// The preview's frame before the start: a drawing of the source, its name,
+/// and a note under it. `width` wide, 16:9.
+fn setup_preview(ui: &mut Ui, t: &Strings, kind: CaptureSource, name: &str, width: f32) {
+    ui.vertical(|ui| {
+        ui.set_width(width);
+        let size = vec2(width, width * 9.0 / 16.0);
+        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+        screen_drawing(ui.painter(), rect, kind);
+        badge(ui, rect.min + vec2(10.0, 10.0), name, rect.width() - 20.0);
+        note(ui, t.preview_note);
     });
-    if shared.border {
-        ui.label(RichText::new(t.border_note).size(12.0).color(theme::MUTED));
-    }
 }
 
-/// The picture being sent, 16:9, as large as the column.
-fn preview(ui: &mut Ui, t: &Strings, previewing: bool) {
+/// A dark label over a picture, at `at`, at most `max` wide.
+fn badge(ui: &Ui, at: egui::Pos2, text: &str, max: f32) {
+    let galley = ui.painter().layout(
+        text.to_owned(),
+        FontId::proportional(12.0),
+        theme::TEXT,
+        max - 16.0,
+    );
+    let rect = Rect::from_min_size(at, galley.size() + vec2(16.0, 8.0));
+    ui.painter()
+        .rect_filled(rect, 6.0, Color32::from_black_alpha(150));
+    ui.painter()
+        .galley(rect.min + vec2(8.0, 4.0), galley, theme::TEXT);
+}
+
+/// The green `Live · 1:23` label of the header.
+fn live_pill(ui: &mut Ui, text: &str) {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_uppercase(), theme::semibold(12.0), LIVE_TEXT);
+    let size = galley.size() + vec2(34.0, 8.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter().rect_filled(rect, 12.0, LIVE_FILL);
+    ui.painter()
+        .circle_filled(rect.left_center() + vec2(14.0, 0.0), 4.0, theme::LIVE);
+    ui.painter()
+        .galley(rect.min + vec2(24.0, 4.0), galley, LIVE_TEXT);
+}
+
+/// What is sent, as large as the column allows, 16:9.
+fn live_preview(ui: &mut Ui, t: &Strings, previewing: bool) {
     let width = ui.available_width();
-    let height = (width * 9.0 / 16.0).min(PREVIEW_HEIGHT);
+    let height = (width * 9.0 / 16.0).min(LIVE_PREVIEW_HEIGHT);
     let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     ui.painter().rect_filled(rect, 10.0, Color32::BLACK);
     if previewing {
@@ -796,63 +993,184 @@ fn preview(ui: &mut Ui, t: &Strings, previewing: bool) {
             theme::MUTED,
         );
     }
+    ui.painter().rect_stroke(
+        rect,
+        10.0,
+        Stroke::new(1.0, theme::BORDER),
+        egui::StrokeKind::Inside,
+    );
+    badge(
+        ui,
+        rect.min + vec2(12.0, 12.0),
+        t.preview_badge,
+        rect.width() - 24.0,
+    );
 }
 
-/// The figures as tiles: viewers, frames sent, bitrate, encoder, audio.
-fn figure_tiles(
-    ui: &mut Ui,
-    t: &Strings,
-    figures: &ShareFigures,
-    viewers: usize,
-    sharing: Option<&Sharing>,
-) {
-    let target_fps = sharing.map(|s| s.feed.profile.1.fps());
-    let sent = match (figures.sent_fps, target_fps) {
-        (Some(fps), Some(target)) => format!("{fps:.0} / {target} fps"),
-        (None, Some(target)) => format!("– / {target} fps"),
-        _ => "–".into(),
-    };
-    let bitrate = figures
-        .mbits
-        .map_or("–".to_owned(), |m| format!("{m:.1} Mbit/s"));
-    let target = format!("{} {:.1}", t.stat_target, figures.target_mbits);
-    let encoder = figures.encoder.map_or("–".to_owned(), backend_name);
-    let (audio, reason) = audio_text(t, sharing.and_then(|s| s.audio.as_ref()));
-    let tiles: [(&str, String, Option<String>); 5] = [
-        (t.stat_viewers, viewers.to_string(), None),
-        (t.stat_sent, sent, None),
+/// Profile, bitrate, encoder and audio.
+fn figure_tiles(ui: &mut Ui, t: &Strings, figures: &ShareFigures, sharing: &Sharing) {
+    let profile = sharing.feed.profile;
+    let sent = figures
+        .sent_fps
+        .map(|fps| t.sent_fps.replace("{fps}", &format!("{fps:.0}")));
+    let bitrate = figures.mbits.map_or(format!("– · {}", t.auto), |m| {
+        format!("{m:.1} Mbit/s · {}", t.auto)
+    });
+    let target = format!("{} {:.1} Mbit/s", t.stat_target, figures.target_mbits);
+    let encoder = figures.encoder.map_or("–".to_owned(), |b| b.to_string());
+    let (audio, why) = audio_text(t, sharing.audio.as_ref());
+    let tiles: [(&str, String, Option<String>); 4] = [
+        (t.profile, profile_text(profile), sent),
         (t.stat_bitrate, bitrate, Some(target)),
         (t.stat_encoder, encoder, None),
-        (t.stat_audio, audio, reason),
+        (t.stat_audio, audio, why),
     ];
     ui.columns(tiles.len(), |cols| {
         for (col, (label, value, sub)) in cols.iter_mut().zip(tiles) {
             Frame::NONE
                 .fill(theme::CARD)
-                .stroke(Stroke::new(1.0, theme::BORDER))
-                .corner_radius(CornerRadius::same(10))
+                .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::symmetric(12, 10))
                 .show(col, |ui| {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.label(RichText::new(label).size(11.5).color(theme::MUTED));
-                    ui.add(
-                        egui::Label::new(RichText::new(value).font(theme::semibold(15.0)))
-                            .truncate(),
-                    );
+                    ui.label(RichText::new(label).size(12.0).color(theme::MUTED));
+                    let value = RichText::new(value).font(theme::semibold(14.0));
+                    ui.add(egui::Label::new(value).truncate());
                     if let Some(sub) = sub {
-                        ui.add(
-                            egui::Label::new(RichText::new(sub).size(11.0).color(theme::MUTED))
-                                .truncate(),
-                        );
+                        let sub = RichText::new(sub).size(11.5).color(theme::MUTED);
+                        ui.add(egui::Label::new(sub).truncate());
                     }
                 });
         }
     });
 }
 
-fn backend_name(backend: Backend) -> String {
-    backend.to_string()
+/// The panel on the right while sharing: the viewers, then the activity.
+fn side_panel(ui: &mut Ui, t: &Strings, viewers: &[ViewerRow], sharing: &Sharing) {
+    ScrollArea::vertical()
+        .id_salt("share_panel")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            Frame::NONE
+                .inner_margin(Margin::symmetric(8, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    section(ui, &format!("{} — {}", t.stat_viewers, viewers.len()));
+                    if viewers.is_empty() {
+                        Frame::NONE
+                            .inner_margin(Margin::symmetric(8, 4))
+                            .show(ui, |ui| note(ui, t.viewers_none));
+                    }
+                    for viewer in viewers {
+                        viewer_row(ui, t, viewer);
+                    }
+                    ui.add_space(14.0);
+                    section(ui, t.activity);
+                    if sharing.feed.activity.is_empty() {
+                        Frame::NONE
+                            .inner_margin(Margin::symmetric(8, 4))
+                            .show(ui, |ui| note(ui, t.nothing_yet));
+                    }
+                    // Newest first.
+                    for line in sharing.feed.activity.iter().rev() {
+                        Frame::NONE
+                            .inner_margin(Margin::symmetric(8, 3))
+                            .show(ui, |ui| {
+                                let mut job = egui::text::LayoutJob::default();
+                                let format = |color| egui::TextFormat {
+                                    font_id: FontId::proportional(12.0),
+                                    color,
+                                    ..Default::default()
+                                };
+                                job.append(&clock_text(line.at), 0.0, format(theme::TEXT));
+                                job.append(
+                                    &activity_text(t, &line.what),
+                                    6.0,
+                                    format(theme::MUTED),
+                                );
+                                ui.add(egui::Label::new(job).wrap());
+                            });
+                    }
+                });
+        });
+}
+
+/// A viewer: avatar, name, round trip and loss, and signal bars.
+fn viewer_row(ui: &mut Ui, t: &Strings, viewer: &ViewerRow) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::hover());
+    let painter = ui.painter_at(rect);
+    let center = rect.left_center() + vec2(24.0, 0.0);
+    painter.circle_filled(center, 16.0, avatar_color(&viewer.name));
+    let initial: String = viewer
+        .name
+        .chars()
+        .next()
+        .map_or("?".into(), |c| c.to_uppercase().collect());
+    painter.text(
+        center,
+        Align2::CENTER_CENTER,
+        initial,
+        theme::semibold(14.0),
+        Color32::WHITE,
+    );
+    let x = rect.left() + 50.0;
+    let text_clip = painter.with_clip_rect(Rect::from_min_max(
+        pos2(x, rect.top()),
+        pos2(rect.right() - 26.0, rect.bottom()),
+    ));
+    text_clip.text(
+        pos2(x, rect.center().y - 8.0),
+        Align2::LEFT_CENTER,
+        &viewer.name,
+        FontId::proportional(14.0),
+        theme::TEXT,
+    );
+    let figures = if viewer.joining {
+        t.joining.to_owned()
+    } else {
+        let loss = viewer.loss.map_or("–".to_owned(), |l| format!("{l:.1}%"));
+        format!("{:.0} ms · {loss}", viewer.rtt.as_secs_f64() * 1000.0)
+    };
+    text_clip.text(
+        pos2(x, rect.center().y + 9.0),
+        Align2::LEFT_CENTER,
+        figures,
+        FontId::proportional(12.0),
+        theme::MUTED,
+    );
+    if !viewer.joining {
+        signal_bars(
+            &painter,
+            rect.right_center() - vec2(18.0, 0.0),
+            viewer.signal(),
+        );
+    }
+}
+
+/// Three bars, lit by how good the path is, ending left of `right`.
+fn signal_bars(painter: &Painter, right: egui::Pos2, signal: Signal) {
+    let (lit, color) = match signal {
+        Signal::Good => (3, theme::LIVE),
+        Signal::Fair => (2, WARN_ICON),
+        Signal::Poor => (1, BAR_POOR),
+    };
+    let bottom = right.y + 7.0;
+    for (i, height) in [5.0, 9.0, 14.0].into_iter().enumerate() {
+        let x = right.x - 12.0 + i as f32 * 5.0;
+        let bar = Rect::from_min_max(pos2(x, bottom - height), pos2(x + 3.0, bottom));
+        let fill = if i < lit { color } else { BAR_OFF };
+        painter.rect_filled(bar, 1.0, fill);
+    }
+}
+
+/// The same colour for the same name, from a few.
+fn avatar_color(name: &str) -> Color32 {
+    let sum = name.bytes().fold(0usize, |s, b| {
+        s.wrapping_mul(31).wrapping_add(usize::from(b))
+    });
+    AVATARS[sum % AVATARS.len()]
 }
 
 /// The audio sent, and why there is none.
@@ -874,54 +1192,6 @@ pub(super) fn audio_text(t: &Strings, plan: Option<&AudioPlan>) -> (String, Opti
             };
             (t.plan_none.to_owned(), Some(why.to_owned()))
         }
-    }
-}
-
-fn viewers_list(ui: &mut Ui, t: &Strings, viewers: &[crate::share::ViewerRow]) {
-    field_label(ui, t.stat_viewers);
-    if viewers.is_empty() {
-        ui.label(RichText::new(t.viewers_none).size(13.0).color(theme::MUTED));
-        return;
-    }
-    for viewer in viewers {
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::Label::new(RichText::new(&viewer.name).font(theme::semibold(13.0)))
-                    .truncate(),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let figures = if viewer.joining {
-                    t.joining.to_owned()
-                } else {
-                    let loss = viewer.loss.map_or("–".to_owned(), |l| format!("{l:.1}%"));
-                    format!(
-                        "{:.0} ms · {} {loss}",
-                        viewer.rtt.as_secs_f64() * 1000.0,
-                        t.stat_loss.to_lowercase(),
-                    )
-                };
-                ui.label(RichText::new(figures).size(12.0).color(theme::MUTED));
-            });
-        });
-    }
-}
-
-fn activity_list(ui: &mut Ui, t: &Strings, sharing: &Sharing) {
-    field_label(ui, t.activity);
-    if sharing.feed.activity.is_empty() {
-        ui.label(RichText::new(t.nothing_yet).size(13.0).color(theme::MUTED));
-        return;
-    }
-    // Newest first, the last few.
-    for line in sharing.feed.activity.iter().rev().take(8) {
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(clock_text(line.at))
-                    .font(FontId::monospace(11.5))
-                    .color(theme::MUTED),
-            );
-            ui.add(egui::Label::new(RichText::new(activity_text(t, &line.what)).size(12.5)).wrap());
-        });
     }
 }
 
