@@ -28,14 +28,20 @@
 //! [`CHANNELS`]); PipeWire and Windows convert whatever the source produces.
 //!
 //! [`opus`] encodes them for the network, in 10 ms frames, and decodes them
-//! on the viewer.
+//! on the viewer; [`playback`] plays them on the viewer's output device.
 
 #[cfg(all(target_os = "linux", feature = "pipewire"))]
 mod linux;
+#[cfg(all(target_os = "linux", feature = "pipewire"))]
+mod linux_play;
 pub mod opus;
+pub mod playback;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod win;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod win_play;
 
 use std::time::Duration;
 
@@ -262,7 +268,7 @@ pub fn list_audio_applications() -> Result<Vec<AudioNode>, AudioError> {
 
 #[derive(Debug, Error)]
 pub enum AudioError {
-    #[error("audio capture is not available in this build or on this platform")]
+    #[error("audio is not available in this build or on this platform")]
     Unsupported,
     #[error("PipeWire error: {0}")]
     PipeWire(String),
