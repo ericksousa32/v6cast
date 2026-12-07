@@ -5,7 +5,7 @@
 //! still checks the TLS 1.3 handshake signature against the presented key, so the
 //! channel is encrypted with the key of whoever answered. Without certificate
 //! pinning an active man-in-the-middle could relay the connection and learn the
-//! token; pinning is planned for a later cycle.
+//! token. Pinning is not planned: v6cast is meant for networks the users trust.
 
 use std::sync::Arc;
 

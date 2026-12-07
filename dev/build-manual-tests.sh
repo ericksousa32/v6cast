@@ -19,8 +19,8 @@ mkdir -p "$ROOT/target/manual"
 
 "$HERE/run.sh" bash -c '
     set -euo pipefail
-    cargo build --release -p v6cast-media --features pipewire --examples
-    cargo build --release -p v6cast-runtime --features pipewire --examples
+    cargo build --release -p v6cast-media --features vaapi,pipewire --examples
+    cargo build --release -p v6cast-runtime --features vaapi,pipewire --examples
     for example in capture_portal host_pipeline host view; do
         cp "$CARGO_TARGET_DIR/release/examples/$example" /work/target/manual/
         echo "built target/manual/$example"

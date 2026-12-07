@@ -37,7 +37,7 @@ The code is a Cargo workspace with five crates:
 |-------|------|-------|
 | `v6cast-protocol` | Binary wire format: media datagram header, control messages, frame fragmentation and reassembly. No I/O, no async. | Implemented |
 | `v6cast-net` | Network engine: QUIC (`quinn`) server and client over IPv6-only sockets, multi-viewer fan-out, IPv6 discovery, telemetry | Implemented |
-| `v6cast-media` | Screen/window capture, scaling, H.264 codec, local rendering | Linux implemented (Stage 2A) |
+| `v6cast-media` | Screen/window capture, scaling, H.264 codec, local rendering | Implemented on Linux (Stage 2A) and Windows (Stage 2B) |
 | `v6cast-runtime` | Ties the network and media crates together, session management | Host video and audio pipelines, host session, bitrate control; viewer session (receive, keyframe recovery, decode, audio playback) |
 | `v6cast-ui` | Graphical interface | Skeleton (Stage 4) |
 
@@ -96,13 +96,15 @@ Once a second the host looks at each viewer's last report and QUIC round trip:
 - **A clean path** (under 0.5% loss): the bitrate rises by a tenth every 5 seconds (every
   10 seconds with openh264, which needs an IDR per change), up to the preset's maximum.
 
-The frame rate is never lowered: it has priority over quality. Ranges per preset (Mbit/s,
+This control never lowers the frame rate: it has priority over quality (only an encoder that
+cannot keep up lowers it, see the `host` program). Ranges per preset (Mbit/s,
 minimum / start / maximum): 720p30 1/3/5, 720p60 2/4/8, 1080p30 2/5/10, 1080p60 3/8/15,
 1440p and Native 4/10/18 at 30 fps and 6/14/25 at 60 fps. A fixed bitrate set by the host turns
 the adaptation off until the host lets it adapt again or changes the preset.
 
-With VA-API the stream is H.264 Main with CABAC, which codes the same picture in about 10%
-fewer bits than Constrained Baseline; openh264 only codes Constrained Baseline.
+With a hardware encoder (VA-API or Media Foundation) the stream is H.264 Main with CABAC, which
+codes the same picture in about 10% fewer bits than Constrained Baseline; openh264 only codes
+Constrained Baseline.
 
 ## Build and test
 
@@ -151,33 +153,36 @@ and executes, in order:
 2. `cargo clippy --workspace --all-targets -- -D warnings`
 3. `cargo test --workspace`
 
-On Windows it then builds the `view` program in release mode and publishes it as the
-`v6cast-view-windows` artifact of the run, builds `codec_check` (the Windows encoder and decoder
-check, see [Windows hardware acceleration](docs/windows-hardware-acceleration.md#4-codec_check))
-as `v6cast-codec-check-windows`, and smoke-runs it on the runner's software transforms, keeping
-its log as `codec-check-ci-log` (that run cannot fail the build). The `hardware-features` job does the same for the
-Linux `host` and `view` programs (with VA-API and PipeWire), as `v6cast-linux`, a tarball that
-keeps the executable bits. Artifacts are kept 14 days.
+On Windows it then builds the `view` and `host` programs in release mode and publishes them as
+the `v6cast-view-windows` and `v6cast-host-windows` artifacts of the run, builds `codec_check`
+(the Windows encoder and decoder check, see
+[Windows hardware acceleration](docs/windows-hardware-acceleration.md#4-codec_check)) as `v6cast-codec-check-windows`, and smoke-runs it on the runner's software transforms, keeping
+its log as `codec-check-ci-log` (that run cannot fail the build). Artifacts are kept 14 days.
 
 A second job, `hardware-features`, runs only on `ubuntu-latest`. It installs the VA-API,
 GBM, DRM, PipeWire and clang development packages and runs clippy and the tests of
 `v6cast-media` with the `vaapi` and `pipewire` features. Tests that need `/dev/dri` skip
-themselves on runners without it.
+themselves on runners without it. It also builds the Linux `host` and `view` programs with
+VA-API and PipeWire and publishes them as `v6cast-linux`, a tarball that keeps the executable
+bits.
 
 ## Media pipeline
 
-The `v6cast-media` crate (Linux, Stage 2A) contains these modules:
+The `v6cast-media` crate (Linux and Windows) contains these modules:
 
 - **Presets and scaler** (`scale`): 720p, 1080p, 1440p and Native (capped at 2.5K). The
   source is scaled into the preset's box with its aspect ratio kept, never up and never
   cropped. The maths uses integers only.
 - **H.264 abstraction** (`codec`): one encoder and decoder interface with automatic
-  backend choice. Hardware (VA-API) is tried first; if it is missing or fails while
-  running, the code switches to **openh264** (software, Constrained Baseline). Settings are
-  low-latency: no B-frames, one reference frame, IDR every 2 s or on request.
-- **VA-API** (`vaapi`, feature `vaapi`): hardware H.264 encode and decode on AMD and Intel,
-  built on the vendored `cros-codecs` and `cros-libva` crates (see
-  [`vendor/README.md`](vendor/README.md) for the patches and the reasons).
+  backend choice. Hardware (VA-API on Linux, Media Foundation on Windows) is tried first; if
+  it is missing or fails while running, the code switches to **openh264** (software,
+  Constrained Baseline). Settings are low-latency: no B-frames, one reference frame, IDR every 2 s or on request.
+- **VA-API** (`vaapi`, feature `vaapi`): hardware H.264 encode and decode on Linux (AMD
+  tested; Intel through its own driver, not tested), built on the vendored `cros-codecs` and
+  `cros-libva` crates (see [`vendor/README.md`](vendor/README.md) for the patches and the
+  reasons).
+- **Media Foundation** (`mf`, Windows): hardware H.264 encode on the main GPU and DXVA decode,
+  see [Windows hardware acceleration](docs/windows-hardware-acceleration.md).
 - **Renderer** (`render`): a wgpu renderer that draws I420 frames centred, aspect ratio
   kept, on black.
 - **Capture** (`capture`): on Linux (feature `pipewire`), a monitor or a window through the
@@ -210,7 +215,7 @@ pkg-config libpipewire-0.3-dev libspa-0.2-dev`. On Fedora, `libva-devel`, `mesa-
 
 Stock Fedora Mesa does not provide H.264 VA-API, so without it the host falls back to
 openh264, which cannot keep 1080p at 60 fps (the `host` program says so). To use the hardware
-encoder on an AMD or Intel GPU, enable RPM Fusion (free) and **install**
+encoder on an AMD GPU, enable RPM Fusion (free) and **install**
 `mesa-va-drivers-freeworld`. Do not `dnf swap` it for `mesa-va-drivers`: on Fedora 45 that
 package no longer exists on its own (the VA-API driver is part of `mesa-dri-drivers`), and the
 swap fails with a `mesa-libGL` / `mesa-dri-drivers` conflict. The freeworld driver installs in
@@ -225,6 +230,15 @@ vainfo | grep -i h264   # should list VAEntrypointEncSlice
 The freeworld package must match the Fedora Mesa version; right after a Mesa update RPM Fusion
 can lag a few days. The build container already includes it.
 
+An Intel GPU does not use Mesa for VA-API: it needs Intel's `intel-media-driver` (iHD), which is
+in RPM Fusion **nonfree**. v6cast has not been tested on Intel. An NVIDIA GPU has no VA-API
+encoder, so the host uses openh264 there.
+
+```bash
+sudo dnf install https://mirrors.rpmfusion.org/nonfree/fedora/rpmfusion-nonfree-release-$(rpm -E %fedora).noarch.rpm
+sudo dnf install intel-media-driver
+```
+
 ### Manual capture test
 
 Automated tests cannot pick a screen, so there is a manual program,
@@ -234,7 +248,8 @@ Automated tests cannot pick a screen, so there is a manual program,
 dev/build-manual-tests.sh
 ```
 
-This writes `target/manual/capture_portal` and `target/manual/host_pipeline`. Run the first on the host, in your Wayland session
+This writes `target/manual/capture_portal`, `host_pipeline`, `host` and `view`, built with VA-API
+and PipeWire. Run the first on the host, in your Wayland session
 (it needs only `libpipewire-0.3`, `libstdc++` and glibc, which a normal desktop has):
 
 ```bash
@@ -275,8 +290,7 @@ Known limits:
 
 - On a still screen the preset change only takes effect when the screen next changes,
   because compositors send no frames until then.
-- Live capture and a live change of the capture size on PipeWire have not been validated on a
-  real session yet.
+- A live change of the capture size on PipeWire has not been validated on a real session yet.
 
 ### Status
 
@@ -353,8 +367,8 @@ The portal asks what to share. The program then prints the address to give the v
 `[2001:db8::1]:47600` for example, every viewer that joins or leaves, every bitrate change
 of the adaptive control, and every 5 seconds:
 
-- the frames sent per second against the target, the encoder (`vaapi` or `software
-  (openh264)`), the bitrate sent and its target (`auto` or `fixed`);
+- the frames sent per second against the target, the encoder (`VA-API`, `Media
+  Foundation` or `software (openh264)`), the bitrate sent and its target (`auto` or `fixed`);
 - the capture pace: frames captured per second, those replaced before a tick could send
   them, frames sent twice (a still screen) and late ticks (the encoder did not keep up);
 - what the capture delivers (`portal + PipeWire` on Linux, `Desktop Duplication` or `Windows
@@ -374,8 +388,8 @@ preset and frame rate for everyone; `bitrate 15` fixes the bitrate at 15 Mbit/s 
 `bitrate auto` lets it adapt again; `k` sends a keyframe; `q` (or Ctrl+C) stops.
 
 Options: `--bitrate MBIT` starts with a fixed bitrate, `--baseline` codes Constrained Baseline
-instead of Main on VA-API (if a viewer cannot decode Main), `--keyframe-interval SECONDS` sets
-the periodic IDR (2 s by default, 1 to 10 s), `--software` uses openh264 only.
+instead of Main on a hardware encoder (if a viewer cannot decode Main), `--keyframe-interval
+SECONDS` sets the periodic IDR (2 s by default, 1 to 10 s), `--software` uses openh264 only.
 
 **A slow encoder lowers the profile.** When the encoder takes longer than a frame period on
 average over 5 seconds (openh264 at 1080p60 and above), the host lowers the preset one step,
@@ -573,10 +587,9 @@ the connection.
 
 ## Known limits
 
-- **No certificate pinning yet.** The client accepts any server certificate and checks
+- **No certificate pinning.** The client accepts any server certificate and checks
   only the handshake signature, so an active man-in-the-middle could relay the connection
-  and learn the group token. Pinning is planned for a later stage. Use v6cast only on
-  networks you trust until then.
+  and learn the group token. Pinning is not planned. Use v6cast only on networks you trust.
 - **Discovery polls every 5 seconds.** A change of address is published up to 5 seconds
   late.
 - **No overlay fallback.** If IPv6 is not reachable end to end, v6cast does not connect.
@@ -608,8 +621,9 @@ the connection.
 
 ## Development
 
-The workspace uses Conventional Commits. Work happens on `feat/*` branches, with pull
-requests into `dev`.
+The workspace uses Conventional Commits. Work happens on `feat/*` branches (and `fix/*`,
+`docs/*`, `chore/*`), with pull requests into `dev`. CI runs on pushes to `feat/**` and on every
+pull request.
 
 ## Licence
 

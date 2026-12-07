@@ -49,8 +49,9 @@ NVIDIA GeForce RTX 3060.
 - **Windows capture** in the host: Desktop Duplication for a monitor, Windows Graphics Capture
   for a window, limited to the stream's frame rate; `codec_check` captures the primary monitor
   with both.
-- **Linux with VA-API** (AMD and Intel), behind the opt-in `vaapi` feature of `v6cast-media`.
-  Tested in a container on an AMD GPU; see the [media pipeline](../README.md#media-pipeline).
+- **Linux with VA-API**, behind the opt-in `vaapi` feature of `v6cast-media`. Tested on an AMD
+  GPU, in the container and live on Fedora (1080p60 to a viewer over the internet); Intel's
+  driver is not tested. See the [media pipeline](../README.md#media-pipeline).
 - **Software H.264 with openh264** on all platforms, including Windows. It is built from the
   bundled source and is the automatic fallback whenever a hardware backend is missing or fails.
 - The Windows build compiles and runs the unit tests in CI (`windows-latest`).
@@ -141,7 +142,8 @@ codec_check.exe --quick   (1080p60 only, about a minute)
   VA-API encoder rejects streams below 320x192 and keyframe periods shorter than 16 frames, and
   it needed fixes for the first decoder size and for repeated IDR frames. Those were found by
   measuring on real hardware. The Media Foundation backend was written without a GPU to run it
-  on, so it is treated as unverified until `codec_check` logs say otherwise.
+  on, so it was treated as unverified until `codec_check` logs from real machines checked it
+  (section 7). A GPU that has not been through `codec_check` is still unverified.
 
 ## 6. Impact
 
@@ -199,34 +201,30 @@ codec_check.exe --quick   (1080p60 only, about a minute)
 
 ## 8. How to continue
 
-The H.264 abstraction in `v6cast-media` already supports more backends:
-`open_encoder` and `open_decoder` choose a backend from a `BackendPreference`, and
-`FallbackEncoder` and `FallbackDecoder` switch to software when a hardware backend fails.
-The Media Foundation decoder and the main GPU's hardware encoder are in that choice (Windows
-`hardware_caps`), and the Windows host captures with Desktop Duplication and Windows Graphics
-Capture. What is left is testing the Windows host across the internet, and then, if the copy
-through system memory shows in the measurements, feeding captured textures to the encoder on
-the GPU (only when the captured monitor and the encoder share a GPU).
+The H.264 abstraction in `v6cast-media` chooses a backend from a `BackendPreference` in
+`open_encoder` and `open_decoder`, and `FallbackEncoder` and `FallbackDecoder` switch to
+software when a hardware backend fails. The Media Foundation decoder and the main GPU's
+hardware encoder are in that choice (Windows `hardware_caps`), and the Windows host captures
+with Desktop Duplication and Windows Graphics Capture.
 
-What is needed:
+What is left:
 
-- a Windows machine with the target GPU, or a tester who has one;
-- the same acceptance rules as VA-API:
-  - never two IDR frames in a row;
-  - automatic fallback to software when the hardware fails or is missing;
-  - the same small-size and short-period guards, found by measurement;
-- an environment variable in the style of `V6CAST_REQUIRE_VAAPI` and `V6CAST_REQUIRE_GPU`, so
-  that tests fail instead of skipping when the hardware is required;
-- a CI job or a manual test that runs on the GPU.
+- testing a Windows host watched from another network, and audio captured on a Windows host;
+- running `codec_check` on more GPUs, Intel's in particular (none has been tested);
+- if the copy through system memory shows in the measurements, feeding captured textures to
+  the encoder on the GPU (only when the captured monitor and the encoder share a GPU).
 
-What not to do without hardware:
+The rules any change keeps:
 
-- do not write a backend and mark it as working;
-- do not claim performance numbers for Windows;
-- do not turn the fallback off in tests to hide a missing backend.
+- never two IDR frames in a row;
+- automatic fallback to software when the hardware fails or is missing;
+- small-size and short-period guards found by measurement, not guessed;
+- no performance claim without a `codec_check` log or a live test on that hardware;
+- the fallback is never turned off in tests to hide a missing backend. The Windows CI runner
+  has no GPU, so hardware checks are manual, with `codec_check`.
 
 ## 9. Contributions
 
-If you have a Windows machine with an NVIDIA, Intel or AMD GPU and want to help test or write
-the backend, open an issue or a pull request into `dev`. Measurements from real hardware are
+If you have a Windows machine with an NVIDIA, Intel or AMD GPU and want to help test, run
+`codec_check` and open an issue with its log, or a pull request into `dev`. Measurements from real hardware are
 the most useful contribution.
