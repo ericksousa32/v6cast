@@ -13,10 +13,13 @@ pub enum Icon {
     Stats,
     Fullscreen,
     ExitFullscreen,
+    Monitor,
+    Window,
+    Refresh,
 }
 
 impl Icon {
-    pub const ALL: [Icon; 8] = [
+    pub const ALL: [Icon; 11] = [
         Icon::Home,
         Icon::Share,
         Icon::Watch,
@@ -25,6 +28,9 @@ impl Icon {
         Icon::Stats,
         Icon::Fullscreen,
         Icon::ExitFullscreen,
+        Icon::Monitor,
+        Icon::Window,
+        Icon::Refresh,
     ];
 }
 
@@ -99,6 +105,32 @@ pub fn paint(painter: &Painter, rect: Rect, size: f32, icon: Icon, color: Color3
             line(&[p(15.0, 4.0), p(15.0, 9.0), p(20.0, 9.0)]);
             line(&[p(9.0, 20.0), p(9.0, 15.0), p(4.0, 15.0)]);
             line(&[p(15.0, 20.0), p(15.0, 15.0), p(20.0, 15.0)]);
+        }
+        Icon::Monitor => {
+            screen(painter, p(3.0, 4.0), p(21.0, 16.0), stroke);
+            line(&[p(8.0, 20.0), p(16.0, 20.0)]);
+            line(&[p(12.0, 16.0), p(12.0, 20.0)]);
+        }
+        Icon::Window => {
+            screen(painter, p(3.0, 5.0), p(21.0, 19.0), stroke);
+            line(&[p(3.0, 9.0), p(21.0, 9.0)]);
+            painter.circle_filled(p(6.0, 7.0), 0.9 * scale, color);
+            painter.circle_filled(p(8.8, 7.0), 0.9 * scale, color);
+        }
+        Icon::Refresh => {
+            let arc: Vec<Pos2> = (0..=24)
+                .map(|i| {
+                    let a = -0.35 + i as f32 / 24.0 * 5.2;
+                    p(12.0 + 7.5 * a.cos(), 12.0 + 7.5 * a.sin())
+                })
+                .collect();
+            let end = *arc.last().expect("the arc has points");
+            line(&arc);
+            line(&[
+                end + egui::vec2(-4.0, -0.5) * scale,
+                end,
+                end + egui::vec2(0.5, -4.0) * scale,
+            ]);
         }
     }
 }

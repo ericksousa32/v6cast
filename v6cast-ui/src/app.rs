@@ -1,6 +1,7 @@
 //! The application's state and its interface, independent of the window: the
 //! navigation rail, the sidebar and the main area.
 
+mod share_view;
 mod watch_view;
 
 use std::time::Instant;
@@ -13,6 +14,7 @@ use egui::{
 use crate::i18n::{Lang, Strings};
 use crate::icons::{self, Icon};
 use crate::prefs::Store;
+use crate::share::Share;
 use crate::theme;
 use crate::watch::{Controls, Notify, Watch};
 use v6cast_runtime::Picture;
@@ -34,6 +36,9 @@ pub struct App {
     /// The name when the user has not set one.
     login_name: String,
     watch: Watch,
+    share: Share,
+    /// When the invite was last copied, to say so for a moment.
+    copied_at: Option<Instant>,
     /// When the controls over the picture hide.
     controls: Controls,
     /// The volume slider shows next to the mute button.
@@ -55,7 +60,9 @@ impl App {
             prefs,
             system_lang,
             login_name,
-            watch: Watch::new(name, notify),
+            watch: Watch::new(name, notify.clone()),
+            share: Share::new(notify),
+            copied_at: None,
             controls: Controls::new(Instant::now()),
             volume_open: false,
             bar_held: false,
@@ -68,15 +75,36 @@ impl App {
         self.watch.on_picture(generation, picture)
     }
 
-    /// Whether the picture on the GPU belongs to a session that is over and
-    /// must be forgotten. Asked once per frame.
-    pub fn take_video_reset(&mut self) -> bool {
-        self.watch.take_video_reset()
+    /// Takes a preview picture of share number `generation`: `true` when it
+    /// belongs to the session being shared and must be drawn.
+    pub fn on_preview(&mut self, generation: u64) -> bool {
+        self.share.on_preview(generation)
     }
 
-    /// Ends what runs as the window closes: the session being watched.
+    /// Whether the pictures on the GPU belong to sessions that are over and
+    /// must be forgotten: the watched host's, then the preview. Asked once
+    /// per frame.
+    pub fn take_video_reset(&mut self) -> (bool, bool) {
+        (
+            self.watch.take_video_reset(),
+            self.share.take_preview_reset(),
+        )
+    }
+
+    /// Ends what runs as the window closes: the session being watched and
+    /// the one being shared, side by side, each waiting for its peers to be
+    /// told.
     pub fn shutdown(&mut self) {
-        self.watch.shutdown();
+        let (watch, share) = (&mut self.watch, &mut self.share);
+        std::thread::scope(|scope| {
+            scope.spawn(|| share.shutdown());
+            watch.shutdown();
+        });
+    }
+
+    /// Whether this computer is sharing.
+    pub fn is_sharing(&self) -> bool {
+        self.share.sharing().is_some()
     }
 
     /// Whether a session is being watched.
@@ -119,7 +147,14 @@ impl App {
     pub fn ui(&mut self, ui: &mut Ui) {
         let t = self.lang().strings();
         self.watch.poll();
+        self.share.poll();
         let fullscreen = watch_view::is_fullscreen(ui.ctx());
+        let on_view = self.share_on_view(fullscreen);
+        if let Some(sharing) = self.share.sharing() {
+            sharing.want_preview(on_view);
+            // The figures and the viewers' list move on by themselves.
+            ui.ctx().request_repaint_after(share_view::FIGURES_EVERY);
+        }
         if fullscreen && self.is_watching() {
             // The picture alone, over the whole screen.
             CentralPanel::default()
@@ -152,7 +187,7 @@ impl App {
             .frame(Frame::NONE.fill(theme::MAIN))
             .show(ui, |ui| match self.screen {
                 Screen::Home => self.home(ui, t),
-                Screen::Share => not_ready(ui, t.share, t.share_not_ready),
+                Screen::Share => self.share_screen(ui, t),
                 Screen::Watch => self.watch_screen(ui, t),
             });
     }
@@ -225,22 +260,31 @@ impl App {
             .show(ui, |ui| {
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     let name = self.user_name().to_owned();
-                    let watching = self.is_watching();
-                    avatar(ui, &name, watching);
+                    let live = self.is_watching() || self.is_sharing();
+                    avatar(ui, &name, live);
                     ui.add_space(10.0);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         ui.add_space(10.0);
                         ui.label(RichText::new(&name).font(theme::semibold(13.0)));
-                        let status = if watching { t.watching } else { t.idle };
+                        let status = if self.is_sharing() {
+                            t.sharing
+                        } else if self.is_watching() {
+                            t.watching
+                        } else {
+                            t.idle
+                        };
                         ui.label(RichText::new(status).size(12.0).color(theme::MUTED));
                     });
                 });
             });
         CentralPanel::default()
             .frame(Frame::NONE.inner_margin(Margin::symmetric(16, 12)))
-            .show(ui, |ui| {
-                ui.label(RichText::new(t.nothing_yet).size(13.0).color(theme::MUTED));
+            .show(ui, |ui| match self.screen {
+                Screen::Share => self.share_sources(ui, t),
+                Screen::Home | Screen::Watch => {
+                    ui.label(RichText::new(t.nothing_yet).size(13.0).color(theme::MUTED));
+                }
             });
     }
 
@@ -283,16 +327,6 @@ impl App {
             });
         });
     }
-}
-
-/// The main area of a screen that is not built yet: its title bar and a note.
-fn not_ready(ui: &mut Ui, title: &str, note: &str) {
-    header(ui, title);
-    ui.add_space(((ui.available_height() - 40.0) / 2.0).max(24.0));
-    ui.vertical_centered(|ui| {
-        ui.set_max_width(460.0);
-        ui.label(RichText::new(note).size(15.0).color(theme::MUTED));
-    });
 }
 
 /// The title bar at the top of the main area.
@@ -383,8 +417,9 @@ fn action_card(
     response
 }
 
-/// The user's initial in a circle.
-fn avatar(ui: &mut Ui, name: &str, watching: bool) {
+/// The user's initial in a circle, with a green dot while watching or
+/// sharing.
+fn avatar(ui: &mut Ui, name: &str, live: bool) {
     let (rect, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
     let initial: String = name
         .chars()
@@ -401,11 +436,7 @@ fn avatar(ui: &mut Ui, name: &str, watching: bool) {
     );
     let dot = rect.right_bottom() - vec2(4.0, 4.0);
     ui.painter().circle_filled(dot, 7.0, theme::USER_PANEL);
-    let color = if watching {
-        theme::LIVE
-    } else {
-        theme::IDLE_DOT
-    };
+    let color = if live { theme::LIVE } else { theme::IDLE_DOT };
     ui.painter().circle_filled(dot, 4.5, color);
 }
 
@@ -480,6 +511,86 @@ mod tests {
         assert_eq!(app.prefs().get().lang, Some(Lang::Pt), "remembered");
         app.switch_lang();
         assert_eq!(app.lang(), Lang::En);
+    }
+
+    /// A share with nothing behind it, as the screen shows one.
+    fn offline_sharing() -> crate::share::Sharing {
+        use crate::share::{Choice, Plan, Shared, Sharing};
+        use v6cast_media::audio::{AudioPlan, SilentReason};
+        use v6cast_media::capture::CaptureSource;
+        let plan = Plan {
+            choice: Choice::default(),
+            preset: v6cast_protocol::Preset::P1080,
+            frame_rate: v6cast_protocol::FrameRate::Fps60,
+            audio: crate::prefs::AudioChoice::App,
+            token: crate::token::Secret::generate(),
+            name: "Alex".into(),
+            port: 47600,
+        };
+        let shared = Shared {
+            kind: CaptureSource::Window,
+            name: Some("A window with a rather long title that goes on and on".into()),
+            size: Some(v6cast_media::Resolution::new(1280, 720)),
+            border: true,
+        };
+        let audio = Some(AudioPlan::Silent(SilentReason::UnknownWindowOwner));
+        Sharing::without_host(plan, shared, audio, 1)
+    }
+
+    /// The right edge of everything drawn.
+    fn right_edge(out: &egui::FullOutput) -> f32 {
+        out.shapes
+            .iter()
+            .map(|s| s.shape.visual_bounding_rect())
+            .filter(|r| r.is_finite())
+            .fold(0.0, |edge, r| edge.max(r.max.x))
+    }
+
+    #[test]
+    fn the_share_screen_fits_the_window() {
+        use crate::prefs::{AudioChoice, TokenMode};
+        use crate::share::Phase;
+        for lang in [Lang::En, Lang::Pt] {
+            for live in [false, true] {
+                let prefs = Prefs {
+                    lang: Some(lang),
+                    audio: AudioChoice::App,
+                    token_mode: TokenMode::Fixed,
+                    fixed_token: Some(crate::token::Secret::generate()),
+                    ..Prefs::default()
+                };
+                let mut app = App::new(Store::in_memory(prefs), Lang::En, "alex".into(), quiet());
+                app.show(Screen::Share);
+                app.share.notice = Some(crate::share::ShareNotice::CaptureEnded(Some(
+                    "a long error from the system that should wrap and not widen".into(),
+                )));
+                if live {
+                    app.share.phase = Phase::Sharing(Box::new(offline_sharing()));
+                }
+                let edge = right_edge(&run(&mut app, 3));
+                assert!(edge <= 1101.0, "{lang:?} live={live}: drawn up to x={edge}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_share_screen_draws_while_sharing() {
+        use crate::share::Phase;
+        for lang in [Lang::En, Lang::Pt] {
+            let mut app = app(Some(lang), "alex");
+            app.show(Screen::Share);
+            app.share.phase = Phase::Sharing(Box::new(offline_sharing()));
+            assert!(app.is_sharing());
+            let out = run(&mut app, 2);
+            assert!(!out.shapes.is_empty(), "{lang:?} drew nothing");
+            app.share.stop();
+            assert!(!app.is_sharing());
+            assert_eq!(
+                app.take_video_reset(),
+                (false, true),
+                "the preview is cleared"
+            );
+        }
     }
 
     #[test]
