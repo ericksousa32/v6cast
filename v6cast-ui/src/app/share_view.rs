@@ -292,7 +292,7 @@ impl App {
     fn setup_invite(&mut self, ui: &mut Ui, t: &Strings, enabled: bool) {
         let mode = self.prefs.get().token_mode;
         card(ui, |ui| {
-            ui.horizontal(|ui| {
+            row(ui, 38.0, |ui| {
                 ui.label(RichText::new(t.invite).font(theme::semibold(15.0)));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let options = [
@@ -371,7 +371,7 @@ impl App {
         let copied = self.copied_at.is_some_and(|at| at.elapsed() < COPIED_FOR);
         let mut toggle = false;
         let mut copy = false;
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        right_row(ui, 40.0, |ui| {
             let label = if copied { t.copied } else { t.copy_short };
             copy = ui
                 .add_enabled_ui(invite.is_some(), |ui| {
@@ -626,6 +626,24 @@ fn title_bar(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     );
 }
 
+/// A row `height` tall across the width, its content centred on it.
+fn row(ui: &mut Ui, height: f32, add: impl FnOnce(&mut Ui)) {
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), height),
+        Layout::left_to_right(Align::Center),
+        add,
+    );
+}
+
+/// The same, laid out from the right.
+fn right_row(ui: &mut Ui, height: f32, add: impl FnOnce(&mut Ui)) {
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), height),
+        Layout::right_to_left(Align::Center),
+        add,
+    );
+}
+
 fn card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     Frame::NONE
         .fill(theme::CARD)
@@ -714,7 +732,7 @@ fn profile_choice(
         picked.1 = segmented(ui, rate, &rates(), enabled);
     };
     if ui.available_width() >= SIDE_BY_SIDE {
-        ui.horizontal(|ui| {
+        ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 12.0;
             both(ui);
         });
@@ -774,7 +792,14 @@ fn warning(ui: &mut Ui, text: &str, action: Option<&str>) -> bool {
                 let (icon, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
                 warning_icon(ui.painter(), icon);
                 ui.add_space(4.0);
-                let button_width = if action.is_some() { 130.0 } else { 0.0 };
+                let button_width = action.map_or(0.0, |action| {
+                    let text = ui.painter().layout_no_wrap(
+                        action.to_owned(),
+                        theme::semibold(13.0),
+                        Color32::WHITE,
+                    );
+                    text.size().x + 2.0 * ui.spacing().button_padding.x + 16.0
+                });
                 let width = (ui.available_width() - button_width).max(80.0);
                 ui.vertical(|ui| {
                     ui.set_width(width);
@@ -850,7 +875,12 @@ fn screen_drawing(painter: &Painter, rect: Rect, kind: CaptureSource) {
             painter.rect_filled(at(0.06, 0.10, 0.61, 0.80), r, DESK_WINDOW);
             painter.rect_filled(at(0.06, 0.10, 0.61, 0.18), r, DESK_TITLE);
             painter.rect_filled(at(0.66, 0.22, 0.94, 0.72), r, DESK_OTHER);
-            painter.rect_filled(at(0.0, 0.91, 1.0, 1.0), 0.0, DESK_BAR);
+            let bottom = CornerRadius {
+                sw: (r * 2.0) as u8,
+                se: (r * 2.0) as u8,
+                ..CornerRadius::ZERO
+            };
+            painter.rect_filled(at(0.0, 0.91, 1.0, 1.0), bottom, DESK_BAR);
         }
         CaptureSource::Window => {
             painter.rect_filled(rect, r * 2.0, DESK_WINDOW);
@@ -1013,9 +1043,9 @@ fn figure_tiles(ui: &mut Ui, t: &Strings, figures: &ShareFigures, sharing: &Shar
     let sent = figures
         .sent_fps
         .map(|fps| t.sent_fps.replace("{fps}", &format!("{fps:.0}")));
-    let bitrate = figures.mbits.map_or(format!("– · {}", t.auto), |m| {
-        format!("{m:.1} Mbit/s · {}", t.auto)
-    });
+    let bitrate = figures
+        .mbits
+        .map_or("–".to_owned(), |m| format!("{m:.1} Mbit/s"));
     let target = format!("{} {:.1} Mbit/s", t.stat_target, figures.target_mbits);
     let encoder = figures.encoder.map_or("–".to_owned(), |b| b.to_string());
     let (audio, why) = audio_text(t, sharing.audio.as_ref());

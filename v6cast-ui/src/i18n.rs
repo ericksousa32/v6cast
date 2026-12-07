@@ -175,8 +175,6 @@ strings! {
     preview_note,
     preview_badge,
     profile,
-    /// The bitrate adapts by itself.
-    auto,
     /// `{fps}` is replaced by the frame rate sent.
     sent_fps,
     no_address,
@@ -318,7 +316,6 @@ static EN: Strings = Strings {
     preview_note: "The preview of what is sent shows once sharing starts.",
     preview_badge: "What viewers see",
     profile: "Profile",
-    auto: "auto",
     sent_fps: "{fps} fps sent",
     no_address: "This computer has no global IPv6 address: only viewers on this computer can connect.",
     port_note: "Viewers come in on UDP port {port}: open it in the firewall and the router.",
@@ -453,7 +450,6 @@ static PT: Strings = Strings {
     preview_note: "A prévia do que é enviado aparece quando o compartilhamento começa.",
     preview_badge: "O que os espectadores veem",
     profile: "Perfil",
-    auto: "automática",
     sent_fps: "{fps} fps enviados",
     no_address: "Este computador não tem endereço IPv6 global: só espectadores neste computador podem conectar.",
     port_note: "Os espectadores entram pela porta UDP {port}: libere no firewall e no roteador.",

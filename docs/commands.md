@@ -50,7 +50,7 @@ for a `pt` locale, English otherwise); the `EN`/`PT` button at the bottom of the
 switches it. It watches a host from the Watch screen: paste the invite, or type the address
 and token. It shares from the Share screen: pick a monitor or a window in the sidebar (on
 Linux the desktop's dialog asks which one), the quality, frame rate, audio and token, then
-Start sharing, and send the invite it shows. Its port is always 47600 (`host --port` takes
+Start sharing; the invite shows before the start, so it can be sent ahead. Its port is always 47600 (`host --port` takes
 another).
 
 Keys while watching:
