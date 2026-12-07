@@ -869,22 +869,29 @@ fn screen_drawing(painter: &Painter, rect: Rect, kind: CaptureSource) {
         )
     };
     let r = (rect.height() * 0.03).max(2.0);
+    // Pieces that touch the edge are rounded like it, so no corner shows.
+    let outer = (r * 2.0).round().clamp(1.0, 255.0) as u8;
+    let top = CornerRadius {
+        nw: outer,
+        ne: outer,
+        ..CornerRadius::ZERO
+    };
+    let bottom = CornerRadius {
+        sw: outer,
+        se: outer,
+        ..CornerRadius::ZERO
+    };
     match kind {
         CaptureSource::Monitor => {
-            painter.rect_filled(rect, r * 2.0, DESK);
+            painter.rect_filled(rect, outer, DESK);
             painter.rect_filled(at(0.06, 0.10, 0.61, 0.80), r, DESK_WINDOW);
             painter.rect_filled(at(0.06, 0.10, 0.61, 0.18), r, DESK_TITLE);
             painter.rect_filled(at(0.66, 0.22, 0.94, 0.72), r, DESK_OTHER);
-            let bottom = CornerRadius {
-                sw: (r * 2.0) as u8,
-                se: (r * 2.0) as u8,
-                ..CornerRadius::ZERO
-            };
             painter.rect_filled(at(0.0, 0.91, 1.0, 1.0), bottom, DESK_BAR);
         }
         CaptureSource::Window => {
-            painter.rect_filled(rect, r * 2.0, DESK_WINDOW);
-            painter.rect_filled(at(0.0, 0.0, 1.0, 0.18), 0.0, DESK_TITLE);
+            painter.rect_filled(rect, outer, DESK_WINDOW);
+            painter.rect_filled(at(0.0, 0.0, 1.0, 0.18), top, DESK_TITLE);
             for (y, w) in [(0.32, 0.55), (0.52, 0.72), (0.72, 0.40)] {
                 painter.rect_filled(at(0.10, y, 0.10 + w, y + 0.09), r * 0.5, DESK_TEXT);
             }
@@ -892,7 +899,7 @@ fn screen_drawing(painter: &Painter, rect: Rect, kind: CaptureSource) {
     }
     painter.rect_stroke(
         rect,
-        r * 2.0,
+        outer,
         Stroke::new(1.0, theme::BORDER),
         egui::StrokeKind::Inside,
     );
