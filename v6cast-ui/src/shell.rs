@@ -1,0 +1,312 @@
+//! The window: winit's event loop, the wgpu surface and egui drawn on it.
+//!
+//! The surface uses a non-sRGB format, as the video renderer of
+//! `v6cast-media` writes gamma-encoded colour; egui draws correctly on it.
+//! Later the video is drawn first and egui on top, on the same device.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use egui::ViewportId;
+use winit::application::ApplicationHandler;
+use winit::dpi::{LogicalSize, PhysicalSize};
+use winit::event::WindowEvent;
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::window::{Window, WindowId};
+
+use crate::app::App;
+use crate::i18n::Lang;
+use crate::theme;
+
+/// Opens the window and runs until it is closed.
+pub fn run() -> Result<(), String> {
+    let event_loop = EventLoop::new().map_err(|e| format!("cannot open a window: {e}"))?;
+    event_loop.set_control_flow(ControlFlow::Wait);
+    let mut shell = Shell::new(App::new(Lang::system(), default_name()));
+    event_loop
+        .run_app(&mut shell)
+        .map_err(|e| format!("the window stopped: {e}"))?;
+    shell.error.map_or(Ok(()), Err)
+}
+
+/// The user's login name, as the `view` program uses it.
+pub fn default_name() -> String {
+    std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .unwrap_or_default()
+}
+
+struct Shell {
+    app: App,
+    ctx: egui::Context,
+    window: Option<Arc<Window>>,
+    gpu: Option<Gpu>,
+    egui: Option<egui_winit::State>,
+    /// When egui asked to be drawn again, if not at once.
+    repaint_at: Option<Instant>,
+    error: Option<String>,
+}
+
+impl Shell {
+    fn new(app: App) -> Self {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        Self {
+            app,
+            ctx,
+            window: None,
+            gpu: None,
+            egui: None,
+            repaint_at: None,
+            error: None,
+        }
+    }
+
+    fn open(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
+        let attributes = Window::default_attributes()
+            .with_title("v6cast")
+            .with_inner_size(LogicalSize::new(1100.0, 700.0))
+            .with_min_inner_size(LogicalSize::new(800.0, 520.0));
+        let window = Arc::new(
+            event_loop
+                .create_window(attributes)
+                .map_err(|e| format!("cannot open a window: {e}"))?,
+        );
+        let gpu = Gpu::new(window.clone())?;
+        let egui = egui_winit::State::new(
+            self.ctx.clone(),
+            ViewportId::ROOT,
+            &window,
+            Some(window.scale_factor() as f32),
+            window.theme(),
+            Some(gpu.max_texture_side),
+        );
+        window.request_redraw();
+        self.window = Some(window);
+        self.gpu = Some(gpu);
+        self.egui = Some(egui);
+        Ok(())
+    }
+
+    fn redraw(&mut self) {
+        let (Some(window), Some(gpu), Some(egui)) = (&self.window, &mut self.gpu, &mut self.egui)
+        else {
+            return;
+        };
+        let input = egui.take_egui_input(window);
+        let app = &mut self.app;
+        let mut output = self.ctx.run_ui(input, |ui| app.ui(ui));
+        egui.handle_platform_output(window, output.platform_output);
+        let primitives = self.ctx.tessellate(output.shapes, output.pixels_per_point);
+        gpu.paint(
+            &primitives,
+            &mut output.textures_delta,
+            output.pixels_per_point,
+        );
+        let delay = output
+            .viewport_output
+            .get(&ViewportId::ROOT)
+            .map_or(Duration::MAX, |v| v.repaint_delay);
+        self.repaint_at = if delay.is_zero() {
+            window.request_redraw();
+            None
+        } else {
+            Instant::now().checked_add(delay)
+        };
+    }
+}
+
+impl ApplicationHandler for Shell {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        if let Err(e) = self.open(event_loop) {
+            self.error = Some(e);
+            event_loop.exit();
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        let (Some(window), Some(egui)) = (&self.window, &mut self.egui) else {
+            return;
+        };
+        let response = egui.on_window_event(window, &event);
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Resized(size) => {
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.resize(size);
+                }
+            }
+            WindowEvent::RedrawRequested => self.redraw(),
+            _ => {}
+        }
+        if response.repaint {
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        match self.repaint_at {
+            Some(at) if at <= Instant::now() => {
+                self.repaint_at = None;
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+                event_loop.set_control_flow(ControlFlow::Wait);
+            }
+            Some(at) => event_loop.set_control_flow(ControlFlow::WaitUntil(at)),
+            None => event_loop.set_control_flow(ControlFlow::Wait),
+        }
+    }
+}
+
+struct Gpu {
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    renderer: egui_wgpu::Renderer,
+    max_texture_side: usize,
+}
+
+impl Gpu {
+    fn new(window: Arc<Window>) -> Result<Self, String> {
+        let size = window.inner_size();
+        let instance = wgpu::Instance::default();
+        let surface = instance
+            .create_surface(window)
+            .map_err(|e| format!("cannot draw in the window: {e}"))?;
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: Some(&surface),
+            ..Default::default()
+        }))
+        .map_err(|e| format!("no GPU adapter for the window: {e}"))?;
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+                .map_err(|e| format!("cannot open the GPU: {e}"))?;
+        let caps = surface.get_capabilities(&adapter);
+        let format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|f| !f.is_srgb())
+            .or_else(|| caps.formats.first().copied())
+            .ok_or("the window offers no surface format")?;
+        let mut config = surface
+            .get_default_config(&adapter, size.width.max(1), size.height.max(1))
+            .ok_or("the window cannot be drawn on by this GPU")?;
+        config.format = format;
+        config.present_mode = wgpu::PresentMode::AutoVsync;
+        config.desired_maximum_frame_latency = 1;
+        surface.configure(&device, &config);
+        let renderer =
+            egui_wgpu::Renderer::new(&device, format, egui_wgpu::RendererOptions::default());
+        let max_texture_side = device.limits().max_texture_dimension_2d as usize;
+        Ok(Self {
+            surface,
+            config,
+            device,
+            queue,
+            renderer,
+            max_texture_side,
+        })
+    }
+
+    fn resize(&mut self, size: PhysicalSize<u32>) {
+        self.config.width = size.width.max(1);
+        self.config.height = size.height.max(1);
+        self.surface.configure(&self.device, &self.config);
+    }
+
+    fn paint(
+        &mut self,
+        primitives: &[egui::ClippedPrimitive],
+        textures: &mut egui::TexturesDelta,
+        pixels_per_point: f32,
+    ) {
+        for (id, deltas) in &textures.set {
+            for delta in deltas {
+                self.renderer
+                    .update_texture(&self.device, &self.queue, *id, delta);
+            }
+        }
+        let mut suboptimal = false;
+        let frame = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(t) => Some(t),
+            wgpu::CurrentSurfaceTexture::Suboptimal(t) => {
+                // Drawn this time, configured again below for the next.
+                suboptimal = true;
+                Some(t)
+            }
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                self.surface.configure(&self.device, &self.config);
+                None
+            }
+            // Minimised, busy or a validation error: skip this frame.
+            _ => None,
+        };
+        if let Some(frame) = frame {
+            let view = frame.texture.create_view(&Default::default());
+            let screen = egui_wgpu::ScreenDescriptor {
+                size_in_pixels: [self.config.width, self.config.height],
+                pixels_per_point,
+            };
+            let mut encoder = self.device.create_command_encoder(&Default::default());
+            let mut commands = self.renderer.update_buffers(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                primitives,
+                &screen,
+            );
+            {
+                let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("v6cast ui"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(color(theme::MAIN)),
+                            store: wgpu::StoreOp::Store,
+                        },
+                        depth_slice: None,
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                let mut pass = pass.forget_lifetime();
+                self.renderer.render(&mut pass, primitives, &screen);
+            }
+            commands.push(encoder.finish());
+            self.queue.submit(commands);
+            self.queue.present(frame);
+            if suboptimal {
+                self.surface.configure(&self.device, &self.config);
+            }
+        }
+        for id in &textures.free {
+            self.renderer.free_texture(id);
+        }
+        // Applied (or, for a skipped frame, uploaded and freed all the same).
+        textures.clear();
+    }
+}
+
+/// A gamma-encoded colour as the clear colour of a non-sRGB target.
+fn color(c: egui::Color32) -> wgpu::Color {
+    let [r, g, b, a] = c.to_array();
+    let f = |v: u8| f64::from(v) / 255.0;
+    wgpu::Color {
+        r: f(r),
+        g: f(g),
+        b: f(b),
+        a: f(a),
+    }
+}
