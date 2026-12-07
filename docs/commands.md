@@ -42,7 +42,7 @@ the connection. For a test on one machine, connect to `'[::1]:47600'`.
 ```text
 host [--port N] [--token T] [--name NAME] [--monitor|--window] [--source NUMBER|TITLE]
      [--list-sources] [--preset 720p|1080p|1440p|native] [--fps 30|60] [--software]
-     [--bitrate MBIT] [--baseline] [--keyframe-interval SECONDS]
+     [--bitrate MBIT] [--baseline] [--keyframe-interval SECONDS] [--fixed-profile]
      [--no-audio|--system-audio|--audio-app NAME]
 ```
 
@@ -63,6 +63,7 @@ host [--port N] [--token T] [--name NAME] [--monitor|--window] [--source NUMBER|
 | `--bitrate MBIT` | Fixes the bitrate in Mbit/s (0.1 to 200) | Adapts to the viewers | Yes | Yes |
 | `--baseline` | H.264 Constrained Baseline instead of Main (CABAC) on a hardware encoder, for a viewer that cannot decode Main | Main | Yes | Yes |
 | `--keyframe-interval S` | Seconds between periodic keyframes (1 to 10) | `2` | Yes | Yes |
+| `--fixed-profile` | Keeps the preset and frame rate when the encoder cannot keep up | Lowers the preset, then the frame rate, one step at a time | Yes | Yes |
 | `--no-audio` | Sends no audio | Audio on | Yes | Yes |
 | `--system-audio` | Sends the whole system's audio for a window too | A monitor: the system's audio; a window: its application's | Yes | Yes |
 | `--audio-app NAME` | The application whose audio goes with a shared window (its PipeWire application name, id or binary, e.g. `firefox`); its streams are looked up when the host starts | - (a window is sent without audio) | Yes | No (Windows finds the window's application itself; Windows 11 or Windows 10 build 20348+) |
@@ -94,6 +95,7 @@ Type a line in the host's terminal and press Enter:
 | Software encoding (to compare with the hardware) | `./host --software --preset 720p --fps 30` | `.\host.exe --software --preset 720p --fps 30` |
 | A viewer that cannot decode Main | `./host --baseline` | `.\host.exe --baseline` |
 | Keyframe every second | `./host --keyframe-interval 1` | `.\host.exe --keyframe-interval 1` |
+| Software encoding at 1080p 60, never lowered | `./host --software --fixed-profile` | `.\host.exe --software --fixed-profile` |
 | Full resolution of the screen | `./host --preset native` | `.\host.exe --preset native` |
 | A window with its application's audio | `./host --window --audio-app firefox` | `.\host.exe --source "firefox"` (Windows 11) |
 | A window with the whole system's audio | `./host --window --system-audio` | `.\host.exe --source "firefox" --system-audio` |

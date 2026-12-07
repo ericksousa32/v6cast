@@ -63,6 +63,7 @@ pub mod bitrate_control;
 pub mod broadcast;
 pub mod clock;
 pub mod config;
+pub mod encoder_load;
 pub mod error;
 pub mod frame_gate;
 pub mod host_audio;
@@ -83,6 +84,7 @@ pub use broadcast::{
 };
 pub use clock::{Clock, ManualClock, SharedClock, SystemClock};
 pub use config::{HostConfig, ViewerConfig};
+pub use encoder_load::{EncoderLoad, Overload};
 pub use error::{ConfigError, Result, RuntimeError};
 pub use frame_gate::{FrameGate, GateStats, Verdict};
 pub use host_audio::{

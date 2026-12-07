@@ -213,6 +213,9 @@ fn run(
                 return Ok(video.stats());
             }
         }
+        if let Some((preset, rate)) = video.take_lowering() {
+            video.set_profile(preset, rate, source.as_mut(), clock.now());
+        }
     }
 }
 

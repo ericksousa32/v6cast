@@ -202,6 +202,14 @@ fn main() -> ExitCode {
             Ok(VideoEvent::OpenFailed { size, error }) => {
                 eprintln!("no encoder for {size}: {error}")
             }
+            Ok(VideoEvent::ProfileLowered {
+                to, encode_time, ..
+            }) => println!(
+                "the encoder took {:.1} ms a frame: lowered to {:?} {:?}",
+                encode_time.as_secs_f64() * 1000.0,
+                to.0,
+                to.1
+            ),
             Err(_) if thread.is_finished() => break,
             Err(_) => {}
         }

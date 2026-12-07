@@ -252,6 +252,18 @@ pub enum HostEvent {
         bitrate_bps: u32,
         reason: BitrateReason,
     },
+    /// The encoder did not keep up with the frame rate, so the preset (or,
+    /// at the smallest size, the frame rate) went down one step; it is not
+    /// raised again by itself (see [`crate::encoder_load`]). A fixed
+    /// bitrate ends here, as with [`HostSession::set_profile`].
+    ProfileLowered {
+        from: (Preset, FrameRate),
+        to: (Preset, FrameRate),
+        /// Average time the encoder took per frame.
+        encode_time: Duration,
+        /// The frame period it had to fit in.
+        frame_period: Duration,
+    },
 }
 
 /// A viewer as the host sees it.
@@ -1014,6 +1026,21 @@ async fn pump(shared: Arc<Shared>, mut video: async_mpsc::Receiver<VideoEvent>) 
                 shared.emit(HostEvent::EncoderUnavailable {
                     size,
                     message: error.to_string(),
+                });
+            }
+            VideoEvent::ProfileLowered {
+                from,
+                to,
+                encode_time,
+                frame_period,
+            } => {
+                // The pipeline drops a fixed bitrate with the profile.
+                *lock(&shared.fixed_bitrate) = None;
+                shared.emit(HostEvent::ProfileLowered {
+                    from,
+                    to,
+                    encode_time,
+                    frame_period,
                 });
             }
         }
