@@ -3,6 +3,11 @@
 //! The surface uses a non-sRGB format, as the video renderer of
 //! `v6cast-media` writes gamma-encoded colour; egui draws correctly on it.
 //! Later the video is drawn first and egui on top, on the same device.
+//!
+//! Everything that talks to the display server is dropped in
+//! [`ApplicationHandler::exiting`], while the event loop still holds the
+//! connection: the Wayland clipboard keeps a raw pointer to it, and freeing
+//! it after the event loop crashes the program on close.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -90,6 +95,14 @@ impl Shell {
         Ok(())
     }
 
+    /// Drops the egui state (with its clipboard), the surface and the window,
+    /// in that order, while the display connection is still open.
+    fn close(&mut self) {
+        self.egui = None;
+        self.gpu = None;
+        self.window = None;
+    }
+
     fn redraw(&mut self) {
         let (Some(window), Some(gpu), Some(egui)) = (&self.window, &mut self.gpu, &mut self.egui)
         else {
@@ -102,6 +115,7 @@ impl Shell {
         self.app.save_prefs();
         let primitives = self.ctx.tessellate(output.shapes, output.pixels_per_point);
         gpu.paint(
+            window,
             &primitives,
             &mut output.textures_delta,
             output.pixels_per_point,
@@ -136,11 +150,16 @@ impl ApplicationHandler for Shell {
         };
         let response = egui.on_window_event(window, &event);
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                self.close();
+                event_loop.exit();
+                return;
+            }
             WindowEvent::Resized(size) => {
                 if let Some(gpu) = &mut self.gpu {
                     gpu.resize(size);
                 }
+                window.request_redraw();
             }
             WindowEvent::RedrawRequested => self.redraw(),
             _ => {}
@@ -150,6 +169,10 @@ impl ApplicationHandler for Shell {
                 window.request_redraw();
             }
         }
+    }
+
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        self.close();
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
@@ -174,6 +197,8 @@ struct Gpu {
     queue: wgpu::Queue,
     renderer: egui_wgpu::Renderer,
     max_texture_side: usize,
+    /// The window changed size since the surface was last configured.
+    stale: bool,
 }
 
 impl Gpu {
@@ -217,17 +242,25 @@ impl Gpu {
             queue,
             renderer,
             max_texture_side,
+            stale: false,
         })
     }
 
+    /// Notes the new size. The surface is configured once, before the next
+    /// frame: while the user drags the border the window gets many sizes per
+    /// frame, and configuring the surface for each one makes the drag lag.
     fn resize(&mut self, size: PhysicalSize<u32>) {
-        self.config.width = size.width.max(1);
-        self.config.height = size.height.max(1);
-        self.surface.configure(&self.device, &self.config);
+        let (width, height) = (size.width.max(1), size.height.max(1));
+        if (width, height) != (self.config.width, self.config.height) {
+            self.config.width = width;
+            self.config.height = height;
+            self.stale = true;
+        }
     }
 
     fn paint(
         &mut self,
+        window: &Window,
         primitives: &[egui::ClippedPrimitive],
         textures: &mut egui::TexturesDelta,
         pixels_per_point: f32,
@@ -237,6 +270,9 @@ impl Gpu {
                 self.renderer
                     .update_texture(&self.device, &self.queue, *id, delta);
             }
+        }
+        if std::mem::take(&mut self.stale) {
+            self.surface.configure(&self.device, &self.config);
         }
         let mut suboptimal = false;
         let frame = match self.surface.get_current_texture() {
@@ -289,6 +325,8 @@ impl Gpu {
             }
             commands.push(encoder.finish());
             self.queue.submit(commands);
+            // On Wayland, lets winit pace the next redraw to the compositor.
+            window.pre_present_notify();
             self.queue.present(frame);
             if suboptimal {
                 self.surface.configure(&self.device, &self.config);
