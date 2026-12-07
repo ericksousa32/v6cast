@@ -1,0 +1,72 @@
+[package]
+name = "v6cast-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "v6cast media pipeline: presets and scaling, H.264 coding, rendering and capture"
+
+[dependencies]
+v6cast-protocol = { path = "../v6cast-protocol" }
+openh264 = "0.9.10"
+opus = "0.4.0"
+pollster = "1.0.3"
+thiserror = "2.0.21"
+tracing = "0.1.44"
+wgpu = "30.0.2"
+
+[features]
+default = []
+# VA-API hardware H.264 (AMD/Intel, Linux). Needs libva, libgbm and libdrm
+# development files at build time.
+vaapi = ["dep:cros-codecs", "dep:gbm"]
+# Screen and window capture through the XDG Desktop Portal and PipeWire
+# (Linux). Needs libpipewire-0.3 and clang (bindgen) at build time.
+pipewire = ["dep:pipewire", "dep:ashpd", "dep:tokio"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+cros-codecs = { version = "0.0.6", features = ["vaapi"], optional = true }
+gbm = { version = "0.15.0", default-features = false, optional = true }
+pipewire = { version = "0.10.1", features = ["v0_3_49"], optional = true }
+ashpd = { version = "0.14.3", default-features = false, features = ["tokio", "screencast"], optional = true }
+tokio = { version = "1.54.1", features = ["rt-multi-thread"], optional = true }
+
+[target.'cfg(windows)'.dependencies]
+# `#[implement]` (COM callbacks) refers to this crate by name.
+windows-core = "0.62.2"
+windows = { version = "0.62.2", features = [
+    "Foundation",
+    "Foundation_Metadata",
+    "Graphics",
+    "Graphics_Capture",
+    "Graphics_DirectX",
+    "Graphics_DirectX_Direct3D11",
+    "Security_Authorization_AppCapabilityAccess",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
+    "Win32_Security",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Ole",
+    "Win32_System_Performance",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_System_WinRT",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_System_WinRT_Graphics_Capture",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[[example]]
+name = "capture_portal"
+required-features = ["pipewire"]

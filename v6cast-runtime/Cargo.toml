@@ -1,0 +1,47 @@
+[package]
+name = "v6cast-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "v6cast: runtime that connects the network engine to the media pipeline"
+
+[dependencies]
+v6cast-protocol = { path = "../v6cast-protocol" }
+v6cast-net = { path = "../v6cast-net" }
+v6cast-media = { path = "../v6cast-media" }
+bytes = "1.12.2"
+thiserror = "2.0.21"
+tracing = "0.1.44"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+
+[dev-dependencies]
+# A raw QUIC viewer for the QA tests (tests/qa_s3.rs): a small flow-control
+# window, malformed control frames.
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+# The `view` example: a window and the GPU surface it draws into.
+winit = "0.30.13"
+wgpu = "30.0.2"
+pollster = "1.0.3"
+# The `host` example: Ctrl+C stops the session cleanly.
+ctrlc = "3.5.3"
+
+[features]
+default = []
+# Passed through to v6cast-media: VA-API hardware H.264 (Linux; libva, libgbm
+# and libdrm development files at build time).
+vaapi = ["v6cast-media/vaapi"]
+# Passed through to v6cast-media: portal + PipeWire capture and audio (Linux;
+# libpipewire-0.3 and clang at build time).
+pipewire = ["v6cast-media/pipewire"]
+
+[[example]]
+name = "host_pipeline"
+required-features = ["pipewire"]
+
+# No required feature: on Linux the host needs `pipewire` to capture (and
+# says so when it is missing); on Windows it captures without any feature.
+[[example]]
+name = "host"

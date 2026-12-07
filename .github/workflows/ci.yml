@@ -1,0 +1,143 @@
+name: CI
+
+on:
+  push:
+    branches: [main, dev, "feat/**"]
+  pull_request:
+    branches: [main, dev]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: fmt, clippy and test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    env:
+      # Integration tests fail instead of skipping when IPv6 loopback is missing.
+      V6CAST_REQUIRE_IPV6: "1"
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace
+
+      # The view and host programs for Windows, so testing does not need a
+      # Rust toolchain on that machine.
+      - name: Build the Windows view and host programs
+        if: runner.os == 'Windows'
+        run: cargo build --release -p v6cast-runtime --example view --example host
+
+      - name: Upload the Windows view program
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: v6cast-view-windows
+          path: target/release/examples/view.exe
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload the Windows host program
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: v6cast-host-windows
+          path: target/release/examples/host.exe
+          if-no-files-found: error
+          retention-days: 14
+
+      # codec_check measures the Media Foundation encoders and decoders of a
+      # Windows machine and writes one log (see the README).
+      - name: Build codec_check
+        if: runner.os == 'Windows'
+        env:
+          V6CAST_COMMIT: ${{ github.sha }}
+        run: cargo build --release -p v6cast-media --example codec_check
+
+      - name: Upload codec_check
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: v6cast-codec-check-windows
+          path: target/release/examples/codec_check.exe
+          if-no-files-found: error
+          retention-days: 14
+
+      # A smoke run on the runner (no GPU: Microsoft's software transforms
+      # and openh264 only). It may lack Media Foundation, so it cannot fail
+      # the build; its log is kept for reading.
+      - name: Smoke-run codec_check
+        if: runner.os == 'Windows'
+        continue-on-error: true
+        working-directory: target/release/examples
+        run: ./codec_check.exe --quick
+
+      - name: Upload the smoke-run log
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: codec-check-ci-log
+          path: target/release/examples/codec_check-*.log
+          if-no-files-found: warn
+          retention-days: 14
+
+  hardware-features:
+    name: vaapi and pipewire features (ubuntu-latest)
+    runs-on: ubuntu-latest
+    env:
+      V6CAST_REQUIRE_IPV6: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install system libraries for VA-API and PipeWire
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libva-dev libgbm-dev libdrm-dev libclang-dev clang pkg-config \
+            libpipewire-0.3-dev libspa-0.2-dev
+
+      - name: Clippy (vaapi, pipewire)
+        run: cargo clippy -p v6cast-media -p v6cast-runtime --all-targets --features vaapi,pipewire -- -D warnings
+
+      - name: Test (vaapi, pipewire)
+        run: cargo test -p v6cast-media -p v6cast-runtime --features vaapi,pipewire
+
+      # The host and view programs for Linux, so testing does not need a Rust
+      # toolchain. Built on Ubuntu: they need glibc 2.39 or newer (Fedora 40+)
+      # and the libpipewire, libva, libgbm and libdrm of a normal desktop.
+      - name: Build the Linux host and view programs
+        run: |
+          cargo build --release -p v6cast-runtime --features vaapi,pipewire --example host --example view
+          # A tarball keeps the executable bits, which artifacts drop.
+          tar -czf v6cast-linux.tar.gz -C target/release/examples host view
+
+      - name: Upload the Linux host and view programs
+        uses: actions/upload-artifact@v4
+        with:
+          name: v6cast-linux
+          path: v6cast-linux.tar.gz
+          if-no-files-found: error
+          retention-days: 14
