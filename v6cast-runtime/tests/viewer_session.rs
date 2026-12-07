@@ -221,9 +221,12 @@ fn the_viewer_is_told_about_the_audio_and_receives_it() {
         viewer_event(&viewer, |e| matches!(e, ViewerEvent::AudioStarted(_))),
         ViewerEvent::AudioStarted("manual".into())
     );
-    // The video is not held up by the audio next to it.
+    // The video is not held up by the audio next to it. The slot keeps only
+    // the newest picture, so the joining IDR may already have been replaced
+    // while the audio events were awaited (a slow CI runner): check that
+    // pictures come, not which one is first.
     let first = picture(&viewer);
-    assert!(first.keyframe);
+    assert_eq!(first.frame.resolution(), SCREEN);
     pictures(&viewer, 10);
     let deadline = Instant::now() + STEP;
     while viewer.stats().audio_frames < 20 && Instant::now() < deadline {
