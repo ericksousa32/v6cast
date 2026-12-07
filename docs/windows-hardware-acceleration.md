@@ -191,8 +191,11 @@ codec_check.exe --quick   (1080p60 only, about a minute)
 - The `host` and `view` programs on one machine (RTX 3060): Desktop Duplication, NVIDIA's encoder
   MFT, DXVA decoding. Under the 60 fps limit the capture converted 60 of the 195 frames a second
   Windows delivered, in 4.2 ms each.
+- The `view` program on Windows (RTX 3060) watching a Fedora host over the internet, with
+  audio through WASAPI: the sound stayed 30 to 42 ms after the pictures. A keyframe took about
+  36 ms to decode against 9 ms on average.
 - Not yet: a Windows host watched from another network (blocked by the host's router so far);
-  live audio.
+  audio captured on a Windows host.
 
 ## 8. How to continue
 

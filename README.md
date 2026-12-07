@@ -12,17 +12,17 @@ v6cast is being built in four stages (see the technical plan in the issue tracke
 | Stage | Scope | Status |
 |-------|-------|--------|
 | 1 | Network engine: wire format, QUIC over IPv6, group-token auth, IPv6 discovery, telemetry | Done; validated between a Fedora host and a Windows viewer on different networks over the internet (the host behind IPv4 CGNAT, direct IPv6) |
-| 2A | Media pipeline on Linux: capture, scaling, H.264 encode/decode, rendering, conditional audio | Code done and tested in a container; live capture not yet tested on a real session |
+| 2A | Media pipeline on Linux: capture, scaling, H.264 encode/decode, rendering, conditional audio | Done; tested live on Fedora (portal and PipeWire capture at 1080p60, the VA-API encoder of an AMD GPU), streaming to a Windows viewer over the internet |
 | 2B | Hardware H.264 and capture on Windows (NVIDIA, Intel, AMD) | Done in code: the Windows viewer decodes with the GPU (Media Foundation, DXVA) and the encoder selection picks the main GPU's Media Foundation encoder, both measured correct on AMD and NVIDIA with `codec_check`; Windows capture (Desktop Duplication for a monitor, Windows Graphics Capture for a window) works in `codec_check` and in the Windows host, tested with a viewer on the same machine. A Windows host across the internet is still to be tested. See [Windows hardware acceleration](docs/windows-hardware-acceleration.md) |
-| 3 | Runtime: connects the network engine to the media pipeline | S0–S6 merged in dev (host pipeline, host and viewer sessions, host and view programs, bitrate control); S7 (audio) in progress: the host sends Opus audio and the viewer plays it; manual tests pending |
+| 3 | Runtime: connects the network engine to the media pipeline | S0–S7 merged in dev (host pipeline, host and viewer sessions, host and view programs, bitrate control, audio); audio tested by hand from a Fedora host to a viewer on the same machine and to a Windows viewer over the internet; audio captured on a Windows host is still to be tested |
 | 4 | Graphical interface | Not implemented |
 
 Today the repository contains the network engine, the Linux media pipeline (see
 [Media pipeline](#media-pipeline)), the host and viewer sessions of Stage 3 and two test programs
 that use them, `host` and `view` (Linux and Windows): see
 [Sharing a screen](#sharing-a-screen-test-programs). There is no graphical application yet
-(Stage 4). Audio (Stage 3, S7) works in code and in automated tests; it is not yet tested by
-hand on real machines.
+(Stage 4). Audio (Stage 3, S7) plays on Linux and Windows viewers; audio captured on a Windows
+host is not yet tested by hand.
 
 ## Supported platforms
 
@@ -282,9 +282,10 @@ Known limits:
 
 - Done in code and tested in the container: presets, scaler, codec abstraction, VA-API
   encode and decode, renderer, capture and audio planning.
-- Not yet tested: live capture on a real Wayland session, and the hardware encoder on
-  real hardware through the host. Windows, NVIDIA, Intel and AMD hardware is Stage 2B;
-  see [Windows hardware acceleration](docs/windows-hardware-acceleration.md).
+- Tested live: capture on a Fedora Wayland session through the portal and PipeWire, and the
+  VA-API encoder of an AMD GPU through the host, at 1080p60 to a viewer over the internet.
+  Windows, NVIDIA, Intel and AMD hardware on Windows is Stage 2B; see
+  [Windows hardware acceleration](docs/windows-hardware-acceleration.md).
 
 ## Isolated build environment
 
@@ -579,8 +580,21 @@ the connection.
   that drives no display. A captured window shows a yellow border on
   Windows 10. See [Windows hardware acceleration](docs/windows-hardware-acceleration.md).
 - **No application yet.** Only the `host` and `view` test programs exist; the interface is
-  Stage 4. Audio is not yet tested by hand on real machines (S7e). A Windows viewer needs no inbound firewall rule; a
-  Windows host does.
+  Stage 4. Audio captured on a Windows host is not yet tested by hand. A Windows viewer needs
+  no inbound firewall rule; a Windows host does.
+- **A lost frame stops the picture for up to half a second.** After a gap in the video the
+  viewer shows nothing new until the next keyframe, which it asks for at once; the host sends
+  keyframes no closer than 500 ms apart, so the picture can stand still for up to about half a
+  second. It happens only when packets are lost: in a test of several minutes over the
+  internet none were. Intra refresh (each frame refreshing a strip of the picture instead of
+  whole keyframes) would let the picture recover by itself.
+- **Keyframes are slow to decode on Windows.** On an RTX 3060 the viewer took about 36 ms for a
+  keyframe against 9 ms on average (the decoder copies each picture back to system memory, see
+  [Windows hardware acceleration](docs/windows-hardware-acceleration.md)). At 60 fps one
+  picture per keyframe then stays on screen two or three refreshes longer (the worst gap
+  between pictures was 55 to 70 ms against 17 ms on average): a slight hitch every 2 s, the
+  keyframe period, rarely visible. `--keyframe-interval 4` on the host makes it half as
+  frequent.
 - **The bitrate adapts, the size does not.** When the encoder cannot keep the frame rate
   (openh264 at large sizes), the host says so but does not lower the preset itself.
 
