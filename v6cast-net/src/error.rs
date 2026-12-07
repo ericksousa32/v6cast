@@ -77,4 +77,43 @@ impl NetError {
             _ => NetError::Connection(err),
         }
     }
+
+    /// Nothing answered in time: the handshake, the token check or an
+    /// I/O call timed out.
+    pub fn is_timeout(&self) -> bool {
+        match self {
+            NetError::AuthTimeout | NetError::Connection(quinn::ConnectionError::TimedOut) => true,
+            NetError::Io(e) => e.kind() == std::io::ErrorKind::TimedOut,
+            _ => false,
+        }
+    }
+
+    /// This computer has no route to the peer's address (no IPv6 route,
+    /// or no address to send from).
+    pub fn is_no_route(&self) -> bool {
+        use std::io::ErrorKind;
+        match self {
+            NetError::Io(e) => matches!(
+                e.kind(),
+                ErrorKind::NetworkUnreachable
+                    | ErrorKind::HostUnreachable
+                    | ErrorKind::AddrNotAvailable
+            ),
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_handshake_that_timed_out_is_a_timeout() {
+        assert!(NetError::Connection(quinn::ConnectionError::TimedOut).is_timeout());
+        assert!(NetError::AuthTimeout.is_timeout());
+        assert!(!NetError::Connection(quinn::ConnectionError::Reset).is_timeout());
+        assert!(NetError::Io(std::io::ErrorKind::HostUnreachable.into()).is_no_route());
+        assert!(!NetError::Io(std::io::ErrorKind::ConnectionReset.into()).is_no_route());
+    }
 }
