@@ -467,7 +467,7 @@ of the system's audio would take the viewer's sound and send it back, an echo th
 with `M` when the host shares a window's own audio, or with headphones on a machine whose host
 captures the speakers only. Every 5 seconds the terminal adds the audio: frames played,
 concealed (lost), skipped, late, the times it ran dry (also when the host's sound pauses: a
-silent host sends nothing), the audio buffered and the playback rate correction, in parts per
+silent host sends next to nothing), the audio buffered and the playback rate correction, in parts per
 million, that keeps the delay steady although the two sound cards' clocks differ. A second line
 gives how far the sound lags the pictures (`sound after picture: +45 ms ±3 (+40 to +52)`),
 measured at each new picture shown: the host stamps sound and pictures on one clock, and the sound

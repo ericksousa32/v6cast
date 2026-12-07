@@ -11,7 +11,11 @@
 //!   (40 ms by default) is buffered, which absorbs the network's jitter.
 //!   When the buffer runs dry (a stall, or the host stopped sending because
 //!   the sound went silent, DTX), silence plays and it fills to the delay
-//!   again before playing on: a rebuffer.
+//!   again before playing on: a rebuffer. Only the newest delay's worth of
+//!   audio counts while filling: older packets are dropped as stale. In a
+//!   silent pause the host still sends an isolated comfort-noise packet
+//!   about every 400 ms; counted together they would start the playback
+//!   on audio over a second old.
 //! * **Loss.** A missing packet with later ones waiting is concealed by
 //!   Opus (it continues the sound and fades it out); more than
 //!   [`MAX_CONCEAL`] missing in a row are skipped over instead. Packets that
@@ -108,6 +112,10 @@ pub struct AudioPlayStats {
     pub duplicates: u64,
     /// Packets dropped to cut an overfull buffer back to the delay.
     pub overflow_drops: u64,
+    /// Packets dropped while filling, older than the newest delay's worth
+    /// of audio (comfort noise of a silent pause, or packets that piled up
+    /// before playing started).
+    pub stale: u64,
     pub decode_errors: u64,
     /// Smoothed audio waiting in the buffer.
     pub level_ms: u32,
@@ -207,9 +215,9 @@ impl JitterBuffer {
         self.current = None;
         let next = match self.next_ts {
             Some(next) => next,
-            None => match self.packets.keys().next() {
-                Some(&first) if self.packets.len() >= self.target => first,
-                _ => {
+            None => match self.fill_start() {
+                Some(first) => first,
+                None => {
                     self.stats.silent += 1;
                     return Next::Silence;
                 }
@@ -243,6 +251,26 @@ impl JitterBuffer {
         self.current = Some(next);
         self.next_ts = Some(next + FRAME_US);
         Next::Conceal
+    }
+
+    /// While filling: drops the packets older than the delay before the
+    /// newest one, and gives the first frame to play once the rest span the
+    /// delay (missing frames in between are concealed).
+    fn fill_start(&mut self) -> Option<u64> {
+        let &newest = self.packets.keys().next_back()?;
+        // From the first frame to the start of the newest one.
+        let span = (self.target as u64 - 1) * FRAME_US;
+        let oldest = newest.saturating_sub(span + HALF_FRAME_US);
+        while self
+            .packets
+            .first_key_value()
+            .is_some_and(|(&ts, _)| ts < oldest)
+        {
+            self.packets.pop_first();
+            self.stats.stale += 1;
+        }
+        let &first = self.packets.keys().next()?;
+        (newest - first + HALF_FRAME_US >= span).then_some(first)
     }
 
     fn take(&mut self, ts: u64) -> Next {
@@ -590,10 +618,14 @@ mod tests {
     #[test]
     fn a_lost_frame_is_concealed_and_a_long_gap_skipped() {
         let mut b = buffer();
-        for f in [0, 1, 2, 3, 5, 6] {
+        for f in 0..4 {
             b.push(ts(f), p(f));
         }
-        for f in 0..4 {
+        assert_eq!(b.next_frame(), Next::Packet(p(0)));
+        for f in [5, 6] {
+            b.push(ts(f), p(f));
+        }
+        for f in 1..4 {
             assert_eq!(b.next_frame(), Next::Packet(p(f)));
         }
         assert_eq!(b.next_frame(), Next::Conceal, "frame 4 is lost");
@@ -609,11 +641,13 @@ mod tests {
     #[test]
     fn a_late_packet_is_dropped_and_a_duplicate_counted() {
         let mut b = buffer();
-        for f in 0..6 {
+        for f in 0..4 {
             b.push(ts(f), p(f));
         }
-        b.push(ts(5), p(5));
         b.next_frame();
+        for f in [4, 5, 5] {
+            b.push(ts(f), p(f));
+        }
         b.next_frame();
         b.push(ts(0), p(0));
         let s = b.stats();
@@ -643,15 +677,67 @@ mod tests {
     }
 
     #[test]
+    fn comfort_noise_of_a_silent_pause_does_not_build_up() {
+        let mut b = buffer();
+        // The host's sound is silent: an isolated packet every 400 ms.
+        for f in [0, 40, 80, 120, 160] {
+            b.push(ts(f), p(f));
+            assert_eq!(b.next_frame(), Next::Silence, "frame {f}");
+        }
+        // The sound comes back: it plays from its start, a delay later.
+        for f in 200..203 {
+            b.push(ts(f), p(f));
+            assert_eq!(b.next_frame(), Next::Silence);
+        }
+        b.push(ts(203), p(203));
+        for f in 200..204 {
+            assert_eq!(b.next_frame(), Next::Packet(p(f)));
+        }
+        let s = b.stats();
+        assert_eq!((s.stale, s.skipped, s.concealed), (5, 0, 0), "{s:?}");
+    }
+
+    #[test]
+    fn a_recent_comfort_noise_packet_plays_before_the_sound() {
+        let mut b = buffer();
+        b.push(ts(0), p(0));
+        b.next_frame();
+        // The sound comes back 20 ms after it: the packet is within the
+        // delay, and the frame between them is concealed.
+        for f in 2..4 {
+            b.push(ts(f), p(f));
+        }
+        assert_eq!(b.next_frame(), Next::Packet(p(0)));
+        assert_eq!(b.next_frame(), Next::Conceal);
+        assert_eq!(b.next_frame(), Next::Packet(p(2)));
+        assert_eq!(b.stats().stale, 0);
+    }
+
+    #[test]
+    fn packets_piled_up_before_playing_are_cut_to_the_delay() {
+        let mut b = buffer();
+        // The output opened late: 10 frames waited.
+        for f in 0..10 {
+            b.push(ts(f), p(f));
+        }
+        for f in 6..10 {
+            assert_eq!(b.next_frame(), Next::Packet(p(f)));
+        }
+        assert_eq!(b.next_frame(), Next::Silence);
+        assert_eq!(b.stats().stale, 6);
+    }
+
+    #[test]
     fn a_timeline_shifted_by_a_few_samples_is_followed() {
         let mut b = buffer();
         for f in 0..4 {
             b.push(ts(f), p(f));
         }
+        assert_eq!(b.next_frame(), Next::Packet(p(0)));
         // After a gap the host restarted its timeline 2 ms off.
         b.push(ts(4) + 2_000, p(4));
         b.push(ts(5) + 2_000, p(5));
-        for f in 0..6 {
+        for f in 1..6 {
             assert_eq!(b.next_frame(), Next::Packet(p(f)));
         }
         assert_eq!(b.stats().concealed, 0);
@@ -730,14 +816,24 @@ mod tests {
     #[test]
     fn muted_plays_silence_but_keeps_going() {
         let (queue, output) = playout(true);
-        for (ts, data) in tone_packets(20, 0) {
+        let (mut muted, mut unmuted) = (Vec::new(), Vec::new());
+        for (i, (ts, data)) in tone_packets(40, 0).into_iter().enumerate() {
             queue.push(ts, data);
+            if i == 20 {
+                queue.muted.store(false, Ordering::Relaxed);
+            }
+            if i >= 3 {
+                let out = output.pull(480).unwrap();
+                if i < 20 {
+                    muted.extend(out)
+                } else {
+                    unmuted.extend(out)
+                }
+            }
         }
-        let out = output.pull(4800).unwrap();
-        assert_eq!(peak(&out), 0.0);
-        assert!(queue.stats().played >= 10);
-        queue.muted.store(false, Ordering::Relaxed);
-        assert!(peak(&output.pull(2000).unwrap()) > 0.0);
+        assert_eq!(peak(&muted), 0.0);
+        assert!(queue.stats().played >= 30, "{:?}", queue.stats());
+        assert!(peak(&unmuted) > 0.0);
     }
 
     #[test]
@@ -765,11 +861,14 @@ mod tests {
     #[test]
     fn the_current_timestamp_is_the_frame_handed_out() {
         let mut b = buffer();
-        for f in [0, 1, 2, 3, 5] {
+        for f in 0..4 {
             b.push(ts(f), p(f));
         }
         assert_eq!(b.current(), None);
-        for f in 0..4 {
+        b.next_frame();
+        assert_eq!(b.current(), Some(ts(0)));
+        b.push(ts(5), p(5));
+        for f in 1..4 {
             b.next_frame();
             assert_eq!(b.current(), Some(ts(f)));
         }
@@ -790,7 +889,7 @@ mod tests {
         // Silence while filling: nothing is heard.
         playout.fill(&mut out);
         assert_eq!(queue.heard(), None);
-        for (ts, data) in tone_packets(10, start) {
+        for (ts, data) in tone_packets(4, start) {
             queue.push(ts, data);
         }
         playout.heard_after(Duration::from_millis(30));
