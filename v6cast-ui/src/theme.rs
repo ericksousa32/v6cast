@@ -20,6 +20,8 @@ pub const CARD: Color32 = Color32::from_rgb(0x2f, 0x32, 0x38);
 /// A rail button at rest.
 pub const RAIL_BUTTON: Color32 = Color32::from_rgb(0x26, 0x28, 0x2d);
 /// A button or row under the pointer.
+/// The viewers and activity panel while sharing.
+pub const PANEL: Color32 = Color32::from_rgb(0x2b, 0x2d, 0x31);
 pub const HOVER: Color32 = Color32::from_rgb(0x34, 0x37, 0x3e);
 pub const BORDER: Color32 = Color32::from_rgb(0x3a, 0x3d, 0x44);
 pub const TEXT: Color32 = Color32::from_rgb(0xe9, 0xea, 0xee);

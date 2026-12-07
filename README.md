@@ -349,20 +349,24 @@ window, and the desktop's sharing dialog asks which one at the start; on Windows
 and window, primary monitor first (the list has a refresh button; a minimized window sends
 nothing until it is restored). The main area holds the quality (720p, 1080p, 1440p), the frame
 rate (30 or 60 fps), the audio (the whole system's, the shared window's application only on
-Windows, or none) and the token: a new one for each session, or a fixed one so an invite can be used
-again. It also shows the address viewers connect to (the stable global IPv6 address of the
-active interface) and the UDP port to open, 47600. Start sharing opens the capture, the audio,
-the encoder and the network in the background; an error (the dialog closed, the window gone, a
-port in use) shows on the screen. While sharing, the screen shows:
+Windows, or none) and the invite card: the token is a new one for each session, or a fixed one
+(typed, or made and saved on this computer) so an invite can be used again. The invite is ready
+before the start, masked, with Show and Copy, so it can be sent ahead; it holds the address
+viewers connect to (the stable global IPv6 address of the active interface). Next to Start
+sharing is the UDP port to open, 47600. On Linux the preview shows only once sharing starts:
+the desktop's dialog picks the source then. Start sharing opens the capture, the audio, the
+encoder and the network in the background; an error (the dialog closed, the window gone, a
+port in use) shows on the screen. While sharing, the header shows the time on air, Copy invite
+and Stop, and the screen shows:
 
 - a preview of what is sent, a few frames a second (only while the screen is on view);
-- the invite, masked, with Show and Copy invite;
-- the viewers, the frame rate and bitrate sent, the encoder, and the audio (or why there is
-  none, for example a window whose application plays no sound);
+- the profile and frame rate sent, the bitrate and its target, the encoder, and the audio (or
+  why there is none, for example a window whose application plays no sound);
 - the quality and frame rate, changed at once for every viewer; when the encoder cannot keep
   up and the host lowers them, a note says so with a button to go back;
-- the viewers with their round trip time and loss, and the activity: who joined or left, who
-  asked for another quality, what the encoder did.
+- in a panel on the right, the viewers with their round trip time, loss and signal bars, and
+  the activity, newest first: who joined or left, who asked for another quality, what the
+  encoder did.
 
 Stop sharing tells the viewers and ends the session; closing the window does the same and waits
 for it. If the capture ends by itself (the shared window closes, the desktop stops the sharing),
@@ -678,11 +682,10 @@ the connection.
   Windows 10. See [Windows hardware acceleration](docs/windows-hardware-acceleration.md).
 - **The application is not yet tested end to end.** Watching and sharing from the `v6cast`
   window are not yet tested by hand between two machines (the CI machines have no IPv6 between
-  two programs). The Share screen has no thumbnails of the windows on Windows yet, no fixed
-  bitrate and no keyframe button (the `host` program has them). On Linux it sends the whole
-  system's audio or none: a window is not tied to its application there (`host --audio-app`
-  names it by hand). On
-  Windows a release build has no console, so an error at start (no GPU for the window) is not
+  two programs). The Share screen's thumbnails are drawings, not pictures of the sources yet;
+  it has no fixed bitrate and no keyframe button (the `host` program has them). On Linux it
+  sends the whole system's audio or none: a window is not tied to its application there
+  (`host --audio-app` names it by hand). On Windows a release build has no console, so an error at start (no GPU for the window) is not
   shown. Audio captured on a Windows host is not yet tested by hand. A Windows viewer needs
   no inbound firewall rule; a Windows host does.
 - **A lost frame stops the picture for up to half a second.** After a gap in the video the
