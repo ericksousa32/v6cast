@@ -52,14 +52,14 @@ pub enum Notice {
     NameEmpty,
     NameTooLong,
     Rejected,
-    /// Nothing answered on this port.
-    NoAnswer(u16),
+    /// Nothing answered.
+    NoAnswer,
     /// This computer has no route to the host's address.
     NoRoute,
-    /// The host could not be reached; the detail is the network's error.
-    Unreachable(String),
-    NoDecoder(String),
-    Failed(String),
+    /// The host could not be reached (the network's error is logged).
+    Unreachable,
+    NoDecoder,
+    Failed,
     Ended(EndReason),
 }
 
@@ -174,7 +174,8 @@ impl Connecting {
             Ok(result) => Some(result),
             Err(TryRecvError::Empty) => None,
             Err(TryRecvError::Disconnected) => {
-                Some(Err(Notice::Failed("the connection thread stopped".into())))
+                crate::log_error("connecting", &"the connection thread stopped");
+                Some(Err(Notice::Failed))
             }
         }
     }
@@ -186,10 +187,14 @@ fn connect(
     generation: u64,
     notify: Notify,
 ) -> Result<Connected, Notice> {
-    let token =
-        GroupToken::new(target.token.expose()).map_err(|e| Notice::Failed(e.to_string()))?;
-    let decoder =
-        open_decoder(BackendPreference::Auto).map_err(|e| Notice::NoDecoder(e.to_string()))?;
+    let token = GroupToken::new(target.token.expose()).map_err(|e| {
+        crate::log_error("connecting", &e);
+        Notice::Failed
+    })?;
+    let decoder = open_decoder(BackendPreference::Auto).map_err(|e| {
+        crate::log_error("opening the video decoder", &e);
+        Notice::NoDecoder
+    })?;
     // A host on this machine would capture this viewer's sound and send it
     // back, an echo that grows: start muted.
     let local_host = on_this_machine(*target.addr.ip());
@@ -205,7 +210,7 @@ fn connect(
         Box::new(decoder),
         Box::new(DeviceOutput),
     )
-    .map_err(|e| notice_for(&e, target.addr.port()))?;
+    .map_err(|e| notice_for(&e))?;
     forward_pictures(&session, generation, notify);
     Ok(Connected {
         session,
@@ -214,21 +219,30 @@ fn connect(
 }
 
 /// What to tell the user about a failed connection.
-fn notice_for(error: &RuntimeError, port: u16) -> Notice {
+fn notice_for(error: &RuntimeError) -> Notice {
     match error {
         RuntimeError::Net(NetError::AuthRejected) => Notice::Rejected,
-        RuntimeError::ConnectTimeout(_) => Notice::NoAnswer(port),
-        RuntimeError::Net(e) if e.is_timeout() => Notice::NoAnswer(port),
+        RuntimeError::ConnectTimeout(_) => Notice::NoAnswer,
+        RuntimeError::Net(e) if e.is_timeout() => Notice::NoAnswer,
         RuntimeError::Net(e) if e.is_no_route() => Notice::NoRoute,
         RuntimeError::Net(
             e @ (NetError::Io(_) | NetError::Connect(_) | NetError::Connection(_)),
-        ) => Notice::Unreachable(e.to_string()),
+        ) => {
+            crate::log_error("connecting", e);
+            Notice::Unreachable
+        }
         RuntimeError::Config(v6cast_runtime::ConfigError::EmptyPeerName) => Notice::NameEmpty,
         RuntimeError::Config(v6cast_runtime::ConfigError::PeerNameTooLong { .. }) => {
             Notice::NameTooLong
         }
-        RuntimeError::Codec(e) => Notice::NoDecoder(e.to_string()),
-        e => Notice::Failed(e.to_string()),
+        RuntimeError::Codec(e) => {
+            crate::log_error("opening the video decoder", e);
+            Notice::NoDecoder
+        }
+        e => {
+            crate::log_error("connecting", e);
+            Notice::Failed
+        }
     }
 }
 
@@ -702,37 +716,34 @@ mod tests {
     #[test]
     fn network_errors_read_as_what_to_do() {
         assert_eq!(
-            notice_for(&RuntimeError::Net(NetError::AuthRejected), 47600),
+            notice_for(&RuntimeError::Net(NetError::AuthRejected)),
             Notice::Rejected
         );
         assert_eq!(
-            notice_for(&RuntimeError::ConnectTimeout(Duration::from_secs(10)), 5000),
-            Notice::NoAnswer(5000)
+            notice_for(&RuntimeError::ConnectTimeout(Duration::from_secs(10))),
+            Notice::NoAnswer
         );
         assert_eq!(
-            notice_for(&RuntimeError::Net(NetError::AuthTimeout), 47600),
-            Notice::NoAnswer(47600)
+            notice_for(&RuntimeError::Net(NetError::AuthTimeout)),
+            Notice::NoAnswer
         );
         assert_eq!(
-            notice_for(
-                &RuntimeError::Net(NetError::Io(std::io::ErrorKind::TimedOut.into())),
-                47600
-            ),
-            Notice::NoAnswer(47600)
+            notice_for(&RuntimeError::Net(NetError::Io(
+                std::io::ErrorKind::TimedOut.into()
+            )),),
+            Notice::NoAnswer
         );
         assert_eq!(
-            notice_for(
-                &RuntimeError::Net(NetError::Io(std::io::ErrorKind::NetworkUnreachable.into())),
-                47600
-            ),
+            notice_for(&RuntimeError::Net(NetError::Io(
+                std::io::ErrorKind::NetworkUnreachable.into()
+            )),),
             Notice::NoRoute
         );
         assert!(matches!(
-            notice_for(
-                &RuntimeError::Net(NetError::Io(std::io::ErrorKind::ConnectionReset.into())),
-                47600
-            ),
-            Notice::Unreachable(_)
+            notice_for(&RuntimeError::Net(NetError::Io(
+                std::io::ErrorKind::ConnectionReset.into()
+            )),),
+            Notice::Unreachable
         ));
         assert!(!Notice::Ended(EndReason::HostClosed).is_error());
         assert!(Notice::Ended(EndReason::Disconnected).is_error());

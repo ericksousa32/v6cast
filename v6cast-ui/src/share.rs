@@ -57,8 +57,8 @@ pub enum Sources {
     Dialog,
     /// The monitors and windows, primary monitor first (Windows).
     Listed(Vec<SourceEntry>),
-    /// They could not be listed; the detail is the system's error.
-    Failed(String),
+    /// They could not be listed (the system's error is logged).
+    Failed,
 }
 
 impl Sources {
@@ -67,7 +67,10 @@ impl Sources {
         match list_sources() {
             Ok(list) => Sources::Listed(list),
             Err(CaptureError::Unsupported) => Sources::Dialog,
-            Err(e) => Sources::Failed(e.to_string()),
+            Err(e) => {
+                crate::log_error("listing the sources", &e);
+                Sources::Failed
+            }
         }
     }
 }
@@ -130,15 +133,15 @@ pub enum ShareNotice {
     NeedsPipeWire,
     /// The picked window is gone.
     SourceGone,
-    /// The capture did not start; the detail is the system's error.
-    CaptureFailed(String),
+    /// The capture did not start (the system's error is logged).
+    CaptureFailed,
     /// Another program (another v6cast?) listens on this port.
     PortInUse(u16),
-    /// The session did not start; the detail is the error.
-    Failed(String),
+    /// The session did not start (the error is logged).
+    Failed,
     /// The capture stopped on its own (the window closed, the desktop
-    /// ended the sharing); the detail is the error, if any.
-    CaptureEnded(Option<String>),
+    /// ended the sharing).
+    CaptureEnded,
 }
 
 /// The name a host sends: the user's, cut to the protocol's limit, or a
@@ -257,15 +260,19 @@ impl Starting {
         match self.result.try_recv() {
             Ok(result) => Some(result),
             Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => Some(Err(Some(ShareNotice::Failed(
-                "the start thread stopped".into(),
-            )))),
+            Err(TryRecvError::Disconnected) => {
+                crate::log_error("starting to share", &"the start thread stopped");
+                Some(Err(Some(ShareNotice::Failed)))
+            }
         }
     }
 }
 
 fn start(plan: &Plan, generation: u64, notify: Notify) -> Result<Started, Option<ShareNotice>> {
-    let fail = |e: String| Some(ShareNotice::Failed(e));
+    let fail = |e: String| {
+        crate::log_error("starting to share", &e);
+        Some(ShareNotice::Failed)
+    };
     let token = GroupToken::new(plan.token.expose()).map_err(|e| fail(e.to_string()))?;
     let mut config = HostConfig::new(plan.port, token, host_name(&plan.name));
     config.source = plan.choice.kind;
@@ -344,7 +351,10 @@ fn capture_notice(error: &CaptureError) -> Option<ShareNotice> {
         CaptureError::Cancelled => None,
         CaptureError::Unsupported if cfg!(target_os = "linux") => Some(ShareNotice::NeedsPipeWire),
         CaptureError::NoSource(_) => Some(ShareNotice::SourceGone),
-        e => Some(ShareNotice::CaptureFailed(e.to_string())),
+        e => {
+            crate::log_error("starting the capture", e);
+            Some(ShareNotice::CaptureFailed)
+        }
     }
 }
 
@@ -355,7 +365,10 @@ fn start_notice(error: &RuntimeError, port: u16) -> ShareNotice {
         RuntimeError::Io(e) | RuntimeError::Net(NetError::Io(e)) if in_use(e) => {
             ShareNotice::PortInUse(port)
         }
-        e => ShareNotice::Failed(e.to_string()),
+        e => {
+            crate::log_error("starting to share", e);
+            ShareNotice::Failed
+        }
     }
 }
 
@@ -821,7 +834,10 @@ impl Share {
             },
             Phase::Sharing(sharing) => {
                 if let Some(error) = sharing.poll() {
-                    self.notice = Some(ShareNotice::CaptureEnded(error));
+                    if let Some(error) = error {
+                        crate::log_error("the capture ended", &error);
+                    }
+                    self.notice = Some(ShareNotice::CaptureEnded);
                     self.stop();
                 }
             }
@@ -937,7 +953,7 @@ mod tests {
         if cfg!(target_os = "linux") {
             assert_eq!(unsupported, Some(ShareNotice::NeedsPipeWire));
         } else {
-            assert!(matches!(unsupported, Some(ShareNotice::CaptureFailed(_))));
+            assert!(matches!(unsupported, Some(ShareNotice::CaptureFailed)));
         }
         let in_use = std::io::Error::from(std::io::ErrorKind::AddrInUse);
         assert_eq!(
@@ -946,7 +962,7 @@ mod tests {
         );
         assert!(matches!(
             start_notice(&RuntimeError::AsyncContext, 47600),
-            ShareNotice::Failed(_)
+            ShareNotice::Failed
         ));
     }
 

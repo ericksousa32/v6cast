@@ -564,9 +564,7 @@ mod tests {
                 };
                 let mut app = App::new(Store::in_memory(prefs), Lang::En, "alex".into(), quiet());
                 app.show(Screen::Share);
-                app.share.notice = Some(crate::share::ShareNotice::CaptureEnded(Some(
-                    "a long error from the system that should wrap and not widen".into(),
-                )));
+                app.share.notice = Some(crate::share::ShareNotice::CaptureEnded);
                 if live {
                     app.share.phase = Phase::Sharing(Box::new(offline_sharing()));
                 }
