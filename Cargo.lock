@@ -3874,8 +3874,10 @@ dependencies = [
  "serde",
  "sys-locale",
  "toml",
+ "v6cast-media",
  "v6cast-net",
  "v6cast-protocol",
+ "v6cast-runtime",
  "wgpu",
  "winit",
 ]

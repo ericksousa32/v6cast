@@ -29,6 +29,8 @@ pub const MUTED: Color32 = Color32::from_rgb(0xa3, 0xa7, 0xb0);
 pub const ACCENT: Color32 = Color32::from_rgb(0x35, 0x63, 0xe9);
 /// The "watch" action.
 pub const GREEN: Color32 = Color32::from_rgb(0x1f, 0x7a, 0x4d);
+/// Status dot while watching or sharing.
+pub const LIVE: Color32 = Color32::from_rgb(0x2f, 0xbf, 0x71);
 /// Status dot when idle.
 pub const IDLE_DOT: Color32 = Color32::from_rgb(0x80, 0x84, 0x8e);
 /// The user's avatar.

@@ -40,7 +40,7 @@
 
 use std::any::Any;
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -315,19 +315,73 @@ fn signed_us(a: Instant, b: Instant) -> i64 {
     }
 }
 
+/// How loud the viewer plays: muted or not, and a gain from 0 to 1. The
+/// viewer's controls write it, the device thread reads it on every pull.
+#[derive(Debug)]
+pub struct Volume {
+    muted: AtomicBool,
+    /// The gain's `f32` bits.
+    gain: AtomicU32,
+}
+
+impl Volume {
+    /// Full gain, muted or not.
+    pub fn new(muted: bool) -> Arc<Self> {
+        Arc::new(Self {
+            muted: AtomicBool::new(muted),
+            gain: AtomicU32::new(1.0f32.to_bits()),
+        })
+    }
+
+    pub fn muted(&self) -> bool {
+        self.muted.load(Ordering::Relaxed)
+    }
+
+    pub fn set_muted(&self, muted: bool) {
+        self.muted.store(muted, Ordering::Relaxed);
+    }
+
+    /// The gain, from 0 (silent) to 1 (as the host sends it).
+    pub fn gain(&self) -> f32 {
+        f32::from_bits(self.gain.load(Ordering::Relaxed))
+    }
+
+    /// Sets the gain, kept between 0 and 1 (a NaN counts as 1).
+    pub fn set_gain(&self, gain: f32) {
+        let gain = if gain.is_nan() {
+            1.0
+        } else {
+            gain.clamp(0.0, 1.0)
+        };
+        self.gain.store(gain.to_bits(), Ordering::Relaxed);
+    }
+
+    /// Applies the volume to samples about to be played.
+    fn apply(&self, out: &mut [f32]) {
+        if self.muted() {
+            out.fill(0.0);
+            return;
+        }
+        let gain = self.gain();
+        if gain < 1.0 {
+            out.iter_mut().for_each(|s| *s *= gain);
+        }
+    }
+}
+
 /// What the network task and the device thread share.
 #[derive(Debug)]
 pub struct AudioQueue {
     buffer: Mutex<JitterBuffer>,
-    muted: Arc<AtomicBool>,
+    volume: Arc<Volume>,
     heard: Mutex<Option<HeardAudio>>,
 }
 
 impl AudioQueue {
-    pub fn new(delay: Duration, muted: Arc<AtomicBool>) -> Arc<Self> {
+    pub fn new(delay: Duration, volume: Arc<Volume>) -> Arc<Self> {
         Arc::new(Self {
             buffer: Mutex::new(JitterBuffer::new(delay)),
-            muted,
+            volume,
             heard: Mutex::new(None),
         })
     }
@@ -500,9 +554,7 @@ impl PlayoutSource for Playout {
                 recorded_at: now,
             });
         }
-        if self.queue.muted.load(Ordering::Relaxed) {
-            out.fill(0.0);
-        }
+        self.queue.volume.apply(out);
     }
 
     fn heard_after(&mut self, delay: Duration) {
@@ -778,7 +830,7 @@ mod tests {
     }
 
     fn playout(muted: bool) -> (Arc<AudioQueue>, ManualOutput) {
-        let queue = AudioQueue::new(DEFAULT_AUDIO_DELAY, Arc::new(AtomicBool::new(muted)));
+        let queue = AudioQueue::new(DEFAULT_AUDIO_DELAY, Volume::new(muted));
         let mut output = ManualOutput::new();
         let source = Playout::new(Arc::clone(&queue), OpusDecoder::new().unwrap());
         output.start(Box::new(source)).unwrap();
@@ -820,7 +872,7 @@ mod tests {
         for (i, (ts, data)) in tone_packets(40, 0).into_iter().enumerate() {
             queue.push(ts, data);
             if i == 20 {
-                queue.muted.store(false, Ordering::Relaxed);
+                queue.volume.set_muted(false);
             }
             if i >= 3 {
                 let out = output.pull(480).unwrap();
@@ -834,6 +886,42 @@ mod tests {
         assert_eq!(peak(&muted), 0.0);
         assert!(queue.stats().played >= 30, "{:?}", queue.stats());
         assert!(peak(&unmuted) > 0.0);
+    }
+
+    #[test]
+    fn the_gain_scales_what_plays() {
+        let (queue, output) = playout(false);
+        let (mut full, mut half) = (Vec::new(), Vec::new());
+        for (i, (ts, data)) in tone_packets(60, 0).into_iter().enumerate() {
+            queue.push(ts, data);
+            if i == 30 {
+                queue.volume.set_gain(0.5);
+            }
+            if (10..30).contains(&i) {
+                full.extend(output.pull(480).unwrap());
+            } else if i > 30 {
+                half.extend(output.pull(480).unwrap());
+            } else if i >= 3 {
+                output.pull(480).unwrap();
+            }
+        }
+        let ratio = peak(&half) / peak(&full);
+        assert!((ratio - 0.5).abs() < 0.05, "ratio {ratio}");
+    }
+
+    #[test]
+    fn the_gain_stays_between_zero_and_one() {
+        let v = Volume::new(false);
+        v.set_gain(1.5);
+        assert_eq!(v.gain(), 1.0);
+        v.set_gain(-1.0);
+        assert_eq!(v.gain(), 0.0);
+        v.set_gain(f32::NAN);
+        assert_eq!(v.gain(), 1.0);
+        let mut samples = [0.5, -0.5];
+        v.set_gain(0.0);
+        v.apply(&mut samples);
+        assert_eq!(samples, [0.0, 0.0]);
     }
 
     #[test]
@@ -882,7 +970,7 @@ mod tests {
 
     #[test]
     fn the_playout_records_which_timestamp_is_heard_when() {
-        let queue = AudioQueue::new(DEFAULT_AUDIO_DELAY, Arc::new(AtomicBool::new(false)));
+        let queue = AudioQueue::new(DEFAULT_AUDIO_DELAY, Volume::new(false));
         let mut playout = Playout::new(Arc::clone(&queue), OpusDecoder::new().unwrap());
         let start = 5_000_000;
         let mut out = vec![0.0; 333 * STEREO];

@@ -15,13 +15,13 @@ v6cast is being built in four stages (see the technical plan in the issue tracke
 | 2A | Media pipeline on Linux: capture, scaling, H.264 encode/decode, rendering, conditional audio | Done; tested live on Fedora (portal and PipeWire capture at 1080p60, the VA-API encoder of an AMD GPU), streaming to a Windows viewer over the internet |
 | 2B | Hardware H.264 and capture on Windows (NVIDIA, Intel, AMD) | Done in code: the Windows viewer decodes with the GPU (Media Foundation, DXVA) and the encoder selection picks the main GPU's Media Foundation encoder, both measured correct on AMD and NVIDIA with `codec_check`; Windows capture (Desktop Duplication for a monitor, Windows Graphics Capture for a window) works in `codec_check` and in the Windows host, tested with a viewer on the same machine. A Windows host across the internet is still to be tested. See [Windows hardware acceleration](docs/windows-hardware-acceleration.md) |
 | 3 | Runtime: connects the network engine to the media pipeline | S0–S7 merged in dev (host pipeline, host and viewer sessions, host and view programs, bitrate control, audio); audio tested by hand from a Fedora host to a viewer on the same machine and to a Windows viewer over the internet; audio captured on a Windows host is still to be tested |
-| 4 | Graphical interface | In progress: the `v6cast` application window (navigation, English and Portuguese); sharing and watching from it come next |
+| 4 | Graphical interface | In progress: the `v6cast` application (navigation, English and Portuguese, saved choices) watches a host; sharing from it comes next |
 
 Today the repository contains the network engine, the Linux media pipeline (see
 [Media pipeline](#media-pipeline)), the host and viewer sessions of Stage 3 and two test programs
 that use them, `host` and `view` (Linux and Windows): see
 [Sharing a screen](#sharing-a-screen-test-programs). The graphical application, `v6cast`
-(Stage 4), opens its window but cannot share or watch yet: see [Application](#application). Audio (Stage 3, S7) plays on Linux and Windows viewers; audio captured on a Windows
+(Stage 4), watches a host from its window but cannot share yet: see [Application](#application). Audio (Stage 3, S7) plays on Linux and Windows viewers; audio captured on a Windows
 host is not yet tested by hand.
 
 ## Supported platforms
@@ -39,7 +39,7 @@ The code is a Cargo workspace with five crates:
 | `v6cast-net` | Network engine: QUIC (`quinn`) server and client over IPv6-only sockets, multi-viewer fan-out, IPv6 discovery, telemetry | Implemented |
 | `v6cast-media` | Screen/window capture, scaling, H.264 codec, local rendering | Implemented on Linux (Stage 2A) and Windows (Stage 2B) |
 | `v6cast-runtime` | Ties the network and media crates together, session management | Host video and audio pipelines, host session, bitrate control; viewer session (receive, keyframe recovery, decode, audio playback) |
-| `v6cast-ui` | Graphical interface: the `v6cast` application (egui on wgpu) | Window and navigation (Stage 4, in progress) |
+| `v6cast-ui` | Graphical interface: the `v6cast` application (egui on wgpu) | Window, navigation and watching (Stage 4, in progress) |
 
 ### Transport
 
@@ -341,11 +341,29 @@ What it does not cover:
 `v6cast` is the graphical application (crate `v6cast-ui`), for Linux and Windows. One window
 holds a navigation rail (home, share, watch), a sidebar and the main area, in a dark theme. The
 text is in English or Portuguese: it starts in the system's language and the `EN`/`PT` button at
-the bottom of the rail switches it. Sharing and watching from the window come in the next
-steps; until then the `host` and `view` programs below do it.
+the bottom of the rail switches it. Sharing from the window comes in the next step; until then
+the `host` program below does it.
+
+**Watching.** The Watch screen takes the host's invite (or its address and token typed apart)
+and the name the host will see. Connecting runs in the background; when it fails, the form says
+why in the interface's language: a token the host refused, a host that did not answer (check
+its firewall and router for its UDP port), an address that cannot be reached. The picture then
+fills the main area, or the whole screen (`F11`, the button, or a double click; `Esc` leaves
+it). The controls over the picture hide after three seconds without a mouse move, and the
+pointer with them:
+
+- the mute button (`M`), with a volume slider beside it while the pointer is on it;
+- the statistics (hidden by default): the stream's size and frame rate, the frame rate shown,
+  the round trip time, the bitrate, the decoder and the audio's output;
+- full screen, and Leave.
+
+When the host is on the same computer, the audio starts muted: the host would capture it and
+send it back, an echo that grows. If the session ends (the host stops, the connection drops),
+the window returns to the form and says why.
 
 There is no settings screen: the application remembers what the user picks (language, name,
-quality, frame rate, audio, the fixed token if one is set, the viewer's volume) in
+quality, frame rate, audio, the fixed token if one is set, the viewer's volume, mute and
+statistics) in
 `~/.config/v6cast/config.toml` on Linux (`$XDG_CONFIG_HOME` when set) and
 `%APPDATA%\v6cast\config.toml` on Windows. A fixed token is stored there in plain text; on Linux
 the file is readable by its owner only. A file that cannot be read is kept as
@@ -366,7 +384,9 @@ cargo run --release -p v6cast-ui
 ```
 
 The CI builds it as `v6cast-app-windows` (`v6cast.exe`) and inside the `v6cast-linux` tarball
-(`v6cast`). It needs a GPU the window can draw with (Vulkan, Metal, DirectX 12 or OpenGL).
+(`v6cast`, with VA-API decoding and PipeWire audio). It needs a GPU the window can draw with
+(Vulkan, Metal, DirectX 12 or OpenGL). Built with cargo on Linux, `--features vaapi,pipewire`
+adds hardware decoding and the host's audio; without `pipewire` the picture plays silent.
 
 ## Sharing a screen (test programs)
 
@@ -632,8 +652,9 @@ the connection.
   is still to be tested. Only the main GPU's encoder is used: NVIDIA's did not start on a GPU
   that drives no display. A captured window shows a yellow border on
   Windows 10. See [Windows hardware acceleration](docs/windows-hardware-acceleration.md).
-- **The application cannot share or watch yet.** The `v6cast` window has its navigation and
-  both languages; sharing and watching still go through the `host` and `view` programs. On
+- **The application cannot share yet.** The `v6cast` window watches a host; sharing still
+  goes through the `host` program. Watching from the window is not yet tested against a real
+  host by hand (the CI machines have no IPv6 between two programs). On
   Windows a release build has no console, so an error at start (no GPU for the window) is not
   shown. Audio captured on a Windows host is not yet tested by hand. A Windows viewer needs
   no inbound firewall rule; a Windows host does.

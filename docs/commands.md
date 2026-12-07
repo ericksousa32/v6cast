@@ -5,7 +5,7 @@ README explains what each one prints and how to read it; this page is the quick 
 
 | Program | What it does | Linux | Windows |
 |---|---|---|---|
-| `v6cast` | The graphical application (window and navigation so far; sharing and watching come next) | Yes | Yes |
+| `v6cast` | The graphical application: watches a host (sharing comes next) | Yes | Yes |
 | `host` | Shares a monitor or a window with viewers | Yes (Wayland, `pipewire` feature) | Yes |
 | `view` | Shows a host's stream in a window | Yes | Yes |
 | `codec_check` | Measures the H.264 encoders, decoders, screen capture and audio capture of the machine; writes a log | openh264 only | Everything (Media Foundation, DXVA, capture, audio) |
@@ -19,7 +19,7 @@ README explains what each one prints and how to read it; this page is the quick 
 | Download (no Rust needed) | Artifact `v6cast-linux` of the latest CI run (GitHub, Actions tab), then `tar -xzf v6cast-linux.tar.gz` (`v6cast`, `host`, `view`). Needs glibc 2.39+ (Fedora 40+) | Artifacts `v6cast-app-windows`, `v6cast-host-windows`, `v6cast-view-windows` and `v6cast-codec-check-windows` of the latest CI run |
 | Build in the dev container | `dev/build-manual-tests.sh` (writes `target/manual/host`, `view`, `capture_portal`, `host_pipeline`) | - |
 | Build with cargo | `cargo build --release -p v6cast-runtime --features vaapi,pipewire --example host --example view` | `cargo build --release -p v6cast-runtime --example host --example view` |
-| Build the application | `cargo build --release -p v6cast-ui` | `cargo build --release -p v6cast-ui` |
+| Build the application | `cargo build --release -p v6cast-ui --features vaapi,pipewire` | `cargo build --release -p v6cast-ui` |
 | Build `codec_check` | `cargo build --release -p v6cast-media --example codec_check` | `cargo build --release -p v6cast-media --example codec_check` |
 | First run of a downloaded program | - | `Unblock-File .\host.exe` (and the same for `v6cast.exe`, `view.exe`, `codec_check.exe`), so SmartScreen does not stop it |
 
@@ -47,8 +47,19 @@ v6cast
 
 The graphical application. It has no options. It starts in the system's language (Portuguese
 for a `pt` locale, English otherwise); the `EN`/`PT` button at the bottom of the left rail
-switches it. Sharing and watching from the window come in the next versions; until then use
-`host` and `view`.
+switches it. It watches a host from the Watch screen: paste the invite, or type the address
+and token. Sharing from the window comes in the next version; until then use `host`.
+
+Keys while watching:
+
+| Key | Action |
+|---|---|
+| `F11` (or a double click) | Full screen on or off |
+| `Esc` | Leaves full screen |
+| `M` | Mutes or unmutes the audio |
+
+The controls over the picture hide after three seconds without a mouse move. Volume, mute and
+whether the statistics show are remembered.
 
 Its choices are saved in `~/.config/v6cast/config.toml` (Linux) or `%APPDATA%\v6cast\config.toml`
 (Windows); see the README's Application section for the invite format.

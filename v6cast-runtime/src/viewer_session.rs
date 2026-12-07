@@ -47,7 +47,6 @@
 
 use std::future::Future;
 use std::net::SocketAddrV6;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self as std_mpsc, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -67,7 +66,7 @@ use crate::config::ViewerConfig;
 use crate::error::RuntimeError;
 use crate::frame_gate::{FrameGate, GateStats};
 use crate::viewer_audio::{
-    playable, AudioOutput, AudioPlayStats, AudioQueue, HeardAudio, OutputGuard, Playout,
+    playable, AudioOutput, AudioPlayStats, AudioQueue, HeardAudio, OutputGuard, Playout, Volume,
     DEFAULT_AUDIO_DELAY,
 };
 use crate::viewer_video::{
@@ -97,6 +96,8 @@ pub struct ViewerSettings {
     pub audio_delay: Duration,
     /// Start with the audio muted.
     pub start_muted: bool,
+    /// The audio's gain at the start, from 0 to 1.
+    pub start_gain: f32,
 }
 
 impl Default for ViewerSettings {
@@ -108,6 +109,7 @@ impl Default for ViewerSettings {
             reassembly: ReassemblyConfig::default(),
             audio_delay: DEFAULT_AUDIO_DELAY,
             start_muted: false,
+            start_gain: 1.0,
         }
     }
 }
@@ -236,7 +238,7 @@ struct Shared {
     audio_queue: Mutex<Option<Arc<AudioQueue>>>,
     /// The running output; dropped on shutdown.
     audio_output: Mutex<Option<OutputGuard>>,
-    muted: Arc<AtomicBool>,
+    volume: Arc<Volume>,
     ended: Mutex<Option<EndReason>>,
     events: SyncSender<ViewerEvent>,
     control: mpsc::Sender<ControlMessage>,
@@ -250,7 +252,7 @@ impl Shared {
         if let Some(queue) = lock(&self.audio_queue).as_ref() {
             stats.audio = queue.stats();
         }
-        stats.audio_muted = self.muted.load(Ordering::Relaxed);
+        stats.audio_muted = self.volume.muted();
         stats
     }
 
@@ -401,7 +403,11 @@ impl ViewerSession {
             audio: Mutex::new(None),
             audio_queue: Mutex::new(None),
             audio_output: Mutex::new(None),
-            muted: Arc::new(AtomicBool::new(settings.start_muted)),
+            volume: {
+                let volume = Volume::new(settings.start_muted);
+                volume.set_gain(settings.start_gain);
+                volume
+            },
             ended: Mutex::new(None),
             events: event_tx,
             control,
@@ -491,11 +497,20 @@ impl ViewerSession {
     /// Mutes or unmutes the audio. Muted audio keeps its place: unmuting
     /// plays what is due then.
     pub fn set_audio_muted(&self, muted: bool) {
-        self.shared.muted.store(muted, Ordering::Relaxed);
+        self.shared.volume.set_muted(muted);
     }
 
     pub fn audio_muted(&self) -> bool {
-        self.shared.muted.load(Ordering::Relaxed)
+        self.shared.volume.muted()
+    }
+
+    /// Sets the audio's gain, from 0 (silent) to 1 (as the host sends it).
+    pub fn set_audio_gain(&self, gain: f32) {
+        self.shared.volume.set_gain(gain);
+    }
+
+    pub fn audio_gain(&self) -> f32 {
+        self.shared.volume.gain()
     }
 
     /// Which host timestamp the speakers play when, while sound plays (also
@@ -704,7 +719,7 @@ impl<L: Link> Receiving<L> {
                 return;
             }
         };
-        let queue = AudioQueue::new(self.audio_delay, Arc::clone(&self.shared.muted));
+        let queue = AudioQueue::new(self.audio_delay, Arc::clone(&self.shared.volume));
         *lock(&self.shared.audio_queue) = Some(Arc::clone(&queue));
         let shared = Arc::clone(&self.shared);
         tokio::task::spawn_blocking(move || {
@@ -1227,6 +1242,9 @@ mod tests {
         );
         viewer.set_audio_muted(true);
         assert!(viewer.stats().audio_muted);
+        assert_eq!(viewer.audio_gain(), 1.0);
+        viewer.set_audio_gain(0.25);
+        assert_eq!(viewer.audio_gain(), 0.25);
         let report = viewer.stop().unwrap();
         assert_eq!(report.stats.audio.packets, 20);
     }

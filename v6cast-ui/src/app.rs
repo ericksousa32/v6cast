@@ -1,6 +1,10 @@
 //! The application's state and its interface, independent of the window: the
 //! navigation rail, the sidebar and the main area.
 
+mod watch_view;
+
+use std::time::Instant;
+
 use egui::{
     vec2, Align, Align2, CentralPanel, Color32, CornerRadius, FontId, Frame, Layout, Margin, Panel,
     RichText, Sense, Stroke, Ui,
@@ -10,6 +14,8 @@ use crate::i18n::{Lang, Strings};
 use crate::icons::{self, Icon};
 use crate::prefs::Store;
 use crate::theme;
+use crate::watch::{Controls, Notify, Watch};
+use v6cast_runtime::Picture;
 
 /// The screen shown in the main area.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,16 +33,55 @@ pub struct App {
     system_lang: Lang,
     /// The name when the user has not set one.
     login_name: String,
+    watch: Watch,
+    /// When the controls over the picture hide.
+    controls: Controls,
+    /// The volume slider shows next to the mute button.
+    volume_open: bool,
+    /// The pointer rests on the control bar: it stays.
+    bar_held: bool,
 }
 
 impl App {
-    pub fn new(prefs: Store, system_lang: Lang, login_name: String) -> Self {
+    /// `notify` wakes the window from the threads of a session.
+    pub fn new(prefs: Store, system_lang: Lang, login_name: String, notify: Notify) -> Self {
+        let name = prefs
+            .get()
+            .name
+            .clone()
+            .unwrap_or_else(|| login_name.clone());
         Self {
             screen: Screen::Home,
             prefs,
             system_lang,
             login_name,
+            watch: Watch::new(name, notify),
+            controls: Controls::new(Instant::now()),
+            volume_open: false,
+            bar_held: false,
         }
+    }
+
+    /// Takes a picture of session number `generation`: `true` when it
+    /// belongs to the session being watched and must be drawn.
+    pub fn on_picture(&mut self, generation: u64, picture: &Picture) -> bool {
+        self.watch.on_picture(generation, picture)
+    }
+
+    /// Whether the picture on the GPU belongs to a session that is over and
+    /// must be forgotten. Asked once per frame.
+    pub fn take_video_reset(&mut self) -> bool {
+        self.watch.take_video_reset()
+    }
+
+    /// Ends what runs as the window closes: the session being watched.
+    pub fn shutdown(&mut self) {
+        self.watch.shutdown();
+    }
+
+    /// Whether a session is being watched.
+    pub fn is_watching(&self) -> bool {
+        self.watch.watching().is_some()
     }
 
     pub fn screen(&self) -> Screen {
@@ -73,6 +118,20 @@ impl App {
     /// Draws the whole interface for one frame.
     pub fn ui(&mut self, ui: &mut Ui) {
         let t = self.lang().strings();
+        self.watch.poll();
+        let fullscreen = watch_view::is_fullscreen(ui.ctx());
+        if fullscreen && self.is_watching() {
+            // The picture alone, over the whole screen.
+            CentralPanel::default()
+                .frame(Frame::NONE.fill(Color32::BLACK))
+                .show(ui, |ui| self.watch_screen(ui, t));
+            return;
+        }
+        if fullscreen {
+            // The session ended in full screen.
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        }
         Panel::left("rail")
             .exact_size(theme::RAIL_WIDTH)
             .resizable(false)
@@ -94,7 +153,7 @@ impl App {
             .show(ui, |ui| match self.screen {
                 Screen::Home => self.home(ui, t),
                 Screen::Share => not_ready(ui, t.share, t.share_not_ready),
-                Screen::Watch => not_ready(ui, t.watch, t.watch_not_ready),
+                Screen::Watch => self.watch_screen(ui, t),
             });
     }
 
@@ -166,13 +225,15 @@ impl App {
             .show(ui, |ui| {
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     let name = self.user_name().to_owned();
-                    avatar(ui, &name);
+                    let watching = self.is_watching();
+                    avatar(ui, &name, watching);
                     ui.add_space(10.0);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         ui.add_space(10.0);
                         ui.label(RichText::new(&name).font(theme::semibold(13.0)));
-                        ui.label(RichText::new(t.idle).size(12.0).color(theme::MUTED));
+                        let status = if watching { t.watching } else { t.idle };
+                        ui.label(RichText::new(status).size(12.0).color(theme::MUTED));
                     });
                 });
             });
@@ -323,7 +384,7 @@ fn action_card(
 }
 
 /// The user's initial in a circle.
-fn avatar(ui: &mut Ui, name: &str) {
+fn avatar(ui: &mut Ui, name: &str, watching: bool) {
     let (rect, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
     let initial: String = name
         .chars()
@@ -340,7 +401,12 @@ fn avatar(ui: &mut Ui, name: &str) {
     );
     let dot = rect.right_bottom() - vec2(4.0, 4.0);
     ui.painter().circle_filled(dot, 7.0, theme::USER_PANEL);
-    ui.painter().circle_filled(dot, 4.5, theme::IDLE_DOT);
+    let color = if watching {
+        theme::LIVE
+    } else {
+        theme::IDLE_DOT
+    };
+    ui.painter().circle_filled(dot, 4.5, color);
 }
 
 #[cfg(test)]
@@ -353,7 +419,11 @@ mod tests {
             lang,
             ..Prefs::default()
         };
-        App::new(Store::in_memory(prefs), Lang::En, login.into())
+        App::new(Store::in_memory(prefs), Lang::En, login.into(), quiet())
+    }
+
+    fn quiet() -> Notify {
+        std::sync::Arc::new(|_| {})
     }
 
     #[test]
@@ -362,7 +432,7 @@ mod tests {
             name: Some("Ana".into()),
             ..Prefs::default()
         };
-        let app = App::new(Store::in_memory(prefs), Lang::En, "alex".into());
+        let app = App::new(Store::in_memory(prefs), Lang::En, "alex".into(), quiet());
         assert_eq!(app.user_name(), "Ana");
         assert_eq!(super::tests::app(None, "alex").user_name(), "alex");
     }
