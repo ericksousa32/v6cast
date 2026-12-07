@@ -54,6 +54,8 @@ pub enum Notice {
     Rejected,
     /// Nothing answered on this port.
     NoAnswer(u16),
+    /// This computer has no route to the host's address.
+    NoRoute,
     /// The host could not be reached; the detail is the network's error.
     Unreachable(String),
     NoDecoder(String),
@@ -215,9 +217,9 @@ fn connect(
 fn notice_for(error: &RuntimeError, port: u16) -> Notice {
     match error {
         RuntimeError::Net(NetError::AuthRejected) => Notice::Rejected,
-        RuntimeError::ConnectTimeout(_) | RuntimeError::Net(NetError::AuthTimeout) => {
-            Notice::NoAnswer(port)
-        }
+        RuntimeError::ConnectTimeout(_) => Notice::NoAnswer(port),
+        RuntimeError::Net(e) if e.is_timeout() => Notice::NoAnswer(port),
+        RuntimeError::Net(e) if e.is_no_route() => Notice::NoRoute,
         RuntimeError::Net(
             e @ (NetError::Io(_) | NetError::Connect(_) | NetError::Connection(_)),
         ) => Notice::Unreachable(e.to_string()),
@@ -711,9 +713,23 @@ mod tests {
             notice_for(&RuntimeError::Net(NetError::AuthTimeout), 47600),
             Notice::NoAnswer(47600)
         );
-        assert!(matches!(
+        assert_eq!(
+            notice_for(
+                &RuntimeError::Net(NetError::Io(std::io::ErrorKind::TimedOut.into())),
+                47600
+            ),
+            Notice::NoAnswer(47600)
+        );
+        assert_eq!(
             notice_for(
                 &RuntimeError::Net(NetError::Io(std::io::ErrorKind::NetworkUnreachable.into())),
+                47600
+            ),
+            Notice::NoRoute
+        );
+        assert!(matches!(
+            notice_for(
+                &RuntimeError::Net(NetError::Io(std::io::ErrorKind::ConnectionReset.into())),
                 47600
             ),
             Notice::Unreachable(_)

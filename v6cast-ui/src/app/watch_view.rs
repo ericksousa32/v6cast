@@ -22,6 +22,8 @@ use crate::watch::{AudioState, Figures, Loudness, Notice, Phase, Watching};
 
 /// The overlays on the picture: dark and slightly see-through.
 const OVERLAY: Color32 = Color32::from_rgba_premultiplied(16, 17, 19, 230);
+/// The height of a row of buttons under a form.
+const BUTTON_ROW: f32 = 36.0;
 pub(super) const LEAVE: Color32 = Color32::from_rgb(0xc4, 0x32, 0x3b);
 pub(super) const ERROR_FILL: Color32 = Color32::from_rgb(0x3d, 0x22, 0x26);
 pub(super) const ERROR_BORDER: Color32 = Color32::from_rgb(0x7a, 0x33, 0x3b);
@@ -60,7 +62,13 @@ impl App {
 
     fn watch_form(&mut self, ui: &mut Ui, t: &Strings) {
         let width = 480.0;
-        ui.add_space(((ui.available_height() - 420.0) / 2.0).max(24.0));
+        // About the card's height, to centre it.
+        let height = if matches!(self.watch.phase, Phase::Connecting(_)) {
+            170.0
+        } else {
+            420.0
+        };
+        ui.add_space(((ui.available_height() - height) / 2.0).max(24.0));
         ui.vertical_centered(|ui| {
             Frame::NONE
                 .fill(theme::CARD)
@@ -92,11 +100,15 @@ impl App {
             ui.label(format!("{} {addr}", t.connecting));
         });
         ui.add_space(12.0);
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if secondary_button(ui, t.cancel).clicked() {
-                self.watch.leave();
-            }
-        });
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width(), BUTTON_ROW),
+            Layout::right_to_left(Align::Center),
+            |ui| {
+                if secondary_button(ui, t.cancel).clicked() {
+                    self.watch.leave();
+                }
+            },
+        );
     }
 
     fn form_fields(&mut self, ui: &mut Ui, t: &Strings) {
@@ -121,20 +133,24 @@ impl App {
         }
         ui.add_space(12.0);
         let mut toggle = false;
-        ui.horizontal(|ui| {
-            let switch = if form.manual {
-                t.manual_off
-            } else {
-                t.manual_on
-            };
-            toggle = ui
-                .add(egui::Label::new(RichText::new(switch).color(LINK)).sense(Sense::click()))
-                .on_hover_cursor(CursorIcon::PointingHand)
-                .clicked();
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                submit |= primary_button(ui, t.connect, theme::ACCENT).clicked();
-            });
-        });
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width(), BUTTON_ROW),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                let switch = if form.manual {
+                    t.manual_off
+                } else {
+                    t.manual_on
+                };
+                toggle = ui
+                    .add(egui::Label::new(RichText::new(switch).color(LINK)).sense(Sense::click()))
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .clicked();
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    submit |= primary_button(ui, t.connect, theme::ACCENT).clicked();
+                });
+            },
+        );
         if toggle {
             form.manual = !form.manual;
             form.notice = None;
@@ -510,9 +526,12 @@ pub(super) fn notice_text(t: &Strings, notice: &Notice) -> (String, Option<Strin
         Notice::NoAnswer(port) => {
             return (t.err_no_answer.replace("{port}", &port.to_string()), None);
         }
-        Notice::Unreachable(detail) => return (t.err_unreachable.into(), Some(detail.clone())),
-        Notice::NoDecoder(detail) => return (t.err_no_decoder.into(), Some(detail.clone())),
-        Notice::Failed(detail) => return (t.err_failed.into(), Some(detail.clone())),
+        Notice::NoRoute => t.err_no_route,
+        Notice::Unreachable(detail) => {
+            return (t.err_unreachable.into(), Some(technical(t, detail)))
+        }
+        Notice::NoDecoder(detail) => return (t.err_no_decoder.into(), Some(technical(t, detail))),
+        Notice::Failed(detail) => return (t.err_failed.into(), Some(technical(t, detail))),
         Notice::Ended(reason) => match reason {
             EndReason::HostClosed | EndReason::Stopped => t.ended_host,
             EndReason::Disconnected => t.ended_lost,
@@ -521,6 +540,11 @@ pub(super) fn notice_text(t: &Strings, notice: &Notice) -> (String, Option<Strin
         },
     };
     (text.into(), None)
+}
+
+/// The system's own (English) text of an error, labelled as such.
+pub(super) fn technical(t: &Strings, detail: &str) -> String {
+    t.technical_detail.replace("{detail}", detail)
 }
 
 /// A square button with an icon and a tooltip; `on` keeps it lit.
