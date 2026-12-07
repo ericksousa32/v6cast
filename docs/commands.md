@@ -5,6 +5,7 @@ README explains what each one prints and how to read it; this page is the quick 
 
 | Program | What it does | Linux | Windows |
 |---|---|---|---|
+| `v6cast` | The graphical application (window and navigation so far; sharing and watching come next) | Yes | Yes |
 | `host` | Shares a monitor or a window with viewers | Yes (Wayland, `pipewire` feature) | Yes |
 | `view` | Shows a host's stream in a window | Yes | Yes |
 | `codec_check` | Measures the H.264 encoders, decoders, screen capture and audio capture of the machine; writes a log | openh264 only | Everything (Media Foundation, DXVA, capture, audio) |
@@ -15,13 +16,14 @@ README explains what each one prints and how to read it; this page is the quick 
 
 | | Linux | Windows |
 |---|---|---|
-| Download (no Rust needed) | Artifact `v6cast-linux` of the latest CI run (GitHub, Actions tab), then `tar -xzf v6cast-linux.tar.gz`. Needs glibc 2.39+ (Fedora 40+) | Artifacts `v6cast-host-windows`, `v6cast-view-windows` and `v6cast-codec-check-windows` of the latest CI run |
+| Download (no Rust needed) | Artifact `v6cast-linux` of the latest CI run (GitHub, Actions tab), then `tar -xzf v6cast-linux.tar.gz` (`v6cast`, `host`, `view`). Needs glibc 2.39+ (Fedora 40+) | Artifacts `v6cast-app-windows`, `v6cast-host-windows`, `v6cast-view-windows` and `v6cast-codec-check-windows` of the latest CI run |
 | Build in the dev container | `dev/build-manual-tests.sh` (writes `target/manual/host`, `view`, `capture_portal`, `host_pipeline`) | - |
 | Build with cargo | `cargo build --release -p v6cast-runtime --features vaapi,pipewire --example host --example view` | `cargo build --release -p v6cast-runtime --example host --example view` |
+| Build the application | `cargo build --release -p v6cast-ui` | `cargo build --release -p v6cast-ui` |
 | Build `codec_check` | `cargo build --release -p v6cast-media --example codec_check` | `cargo build --release -p v6cast-media --example codec_check` |
-| First run of a downloaded program | - | `Unblock-File .\host.exe` (and the same for `view.exe`, `codec_check.exe`), so SmartScreen does not stop it |
+| First run of a downloaded program | - | `Unblock-File .\host.exe` (and the same for `v6cast.exe`, `view.exe`, `codec_check.exe`), so SmartScreen does not stop it |
 
-Programs built with cargo are in `target/release/examples/`.
+Programs built with cargo are in `target/release/examples/`; the application is `target/release/v6cast`.
 
 ## Quick start
 
@@ -36,6 +38,17 @@ Programs built with cargo are in `target/release/examples/`.
 The token can also be passed with `--token`, but the environment variable keeps it out of the
 shell history. It stays set only in that terminal. The viewer needs no firewall rule: it opens
 the connection. For a test on one machine, connect to `'[::1]:47600'`.
+
+## `v6cast`
+
+```
+v6cast
+```
+
+The graphical application. It has no options. It starts in the system's language (Portuguese
+for a `pt` locale, English otherwise); the `EN`/`PT` button at the bottom of the left rail
+switches it. Sharing and watching from the window come in the next versions; until then use
+`host` and `view`.
 
 ## `host`
 

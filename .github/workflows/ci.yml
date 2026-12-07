@@ -61,6 +61,20 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      # The v6cast application (no console window in a release build).
+      - name: Build the Windows application
+        if: runner.os == 'Windows'
+        run: cargo build --release -p v6cast-ui
+
+      - name: Upload the Windows application
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: v6cast-app-windows
+          path: target/release/v6cast.exe
+          if-no-files-found: error
+          retention-days: 14
+
       # codec_check measures the Media Foundation encoders and decoders of a
       # Windows machine and writes one log (see the README).
       - name: Build codec_check
@@ -125,16 +139,18 @@ jobs:
       - name: Test (vaapi, pipewire)
         run: cargo test -p v6cast-media -p v6cast-runtime --features vaapi,pipewire
 
-      # The host and view programs for Linux, so testing does not need a Rust
-      # toolchain. Built on Ubuntu: they need glibc 2.39 or newer (Fedora 40+)
-      # and the libpipewire, libva, libgbm and libdrm of a normal desktop.
-      - name: Build the Linux host and view programs
+      # The application and the host and view programs for Linux, so testing
+      # does not need a Rust toolchain. Built on Ubuntu: they need glibc 2.39
+      # or newer (Fedora 40+) and the libpipewire, libva, libgbm and libdrm of
+      # a normal desktop.
+      - name: Build the Linux application and the host and view programs
         run: |
           cargo build --release -p v6cast-runtime --features vaapi,pipewire --example host --example view
+          cargo build --release -p v6cast-ui
           # A tarball keeps the executable bits, which artifacts drop.
-          tar -czf v6cast-linux.tar.gz -C target/release/examples host view
+          tar -czf v6cast-linux.tar.gz -C target/release v6cast -C examples host view
 
-      - name: Upload the Linux host and view programs
+      - name: Upload the Linux application and the host and view programs
         uses: actions/upload-artifact@v4
         with:
           name: v6cast-linux

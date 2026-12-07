@@ -38,7 +38,33 @@ you may use either one.
 
 Other crates in the dependency tree (transitive) are not listed one by one here. Their
 licenses can be read with `cargo metadata` or `cargo tree`. The project's audit found that
-all of them are permissive (MIT, Apache-2.0, BSD, ISC, Zlib or Unlicense).
+all of them are permissive (MIT, Apache-2.0, BSD, ISC, Zlib, BSL-1.0, Unicode-3.0 or
+Unlicense).
+
+## Direct dependencies of `v6cast-ui`
+
+| Crate | Version | License |
+|-------|---------|---------|
+| egui | 0.38.0 | MIT OR Apache-2.0 |
+| egui-wgpu | 0.38.0 | MIT OR Apache-2.0 |
+| egui-winit | 0.38.0 | MIT OR Apache-2.0 |
+| pollster | 1.0.3 | MIT OR Apache-2.0 |
+| sys-locale | 0.3.2 | MIT OR Apache-2.0 |
+| wgpu | 30.0.2 | MIT OR Apache-2.0 |
+| winit | 0.30.13 | Apache-2.0 |
+
+On Windows the clipboard goes through `clipboard-win` and `error-code` (BSL-1.0).
+
+## Fonts
+
+The application embeds these fonts in its binary:
+
+| Font | Files | License | Copyright |
+|------|-------|---------|-----------|
+| Inter 4.1 | `v6cast-ui/assets/fonts/Inter-Regular.ttf`, `Inter-SemiBold.ttf` | SIL Open Font License 1.1 ([text](v6cast-ui/assets/fonts/Inter-LICENSE.txt)) | The Inter Project Authors |
+| Ubuntu Light, Hack, Noto Emoji, emoji-icon-font | through `epaint_default_fonts` 0.38.0 (egui's fallback and monospace fonts) | Ubuntu Font Licence 1.0, MIT and Bitstream Vera (Hack), SIL OFL 1.1, MIT; the texts ship in that crate's `fonts/` folder | their authors |
+
+A binary distribution must include these license texts.
 
 ## libopus
 

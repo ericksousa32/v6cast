@@ -1,0 +1,378 @@
+//! The application's state and its interface, independent of the window: the
+//! navigation rail, the sidebar and the main area.
+
+use egui::{
+    vec2, Align, Align2, CentralPanel, Color32, CornerRadius, FontId, Frame, Layout, Margin, Panel,
+    RichText, Sense, Stroke, Ui,
+};
+
+use crate::i18n::{Lang, Strings};
+use crate::icons::{self, Icon};
+use crate::theme;
+
+/// The screen shown in the main area.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Screen {
+    Home,
+    Share,
+    Watch,
+}
+
+/// The application: what is shown and in which language.
+pub struct App {
+    screen: Screen,
+    lang: Lang,
+    user_name: String,
+}
+
+impl App {
+    pub fn new(lang: Lang, user_name: String) -> Self {
+        Self {
+            screen: Screen::Home,
+            lang,
+            user_name,
+        }
+    }
+
+    pub fn screen(&self) -> Screen {
+        self.screen
+    }
+
+    pub fn lang(&self) -> Lang {
+        self.lang
+    }
+
+    pub fn show(&mut self, screen: Screen) {
+        self.screen = screen;
+    }
+
+    pub fn switch_lang(&mut self) {
+        self.lang = self.lang.other();
+    }
+
+    /// Draws the whole interface for one frame.
+    pub fn ui(&mut self, ui: &mut Ui) {
+        let t = self.lang.strings();
+        Panel::left("rail")
+            .exact_size(theme::RAIL_WIDTH)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(
+                Frame::NONE
+                    .fill(theme::RAIL)
+                    .inner_margin(Margin::symmetric(12, 14)),
+            )
+            .show(ui, |ui| self.rail(ui, t));
+        Panel::left("sidebar")
+            .exact_size(theme::SIDEBAR_WIDTH)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(Frame::NONE.fill(theme::SIDEBAR))
+            .show(ui, |ui| self.sidebar(ui, t));
+        CentralPanel::default()
+            .frame(Frame::NONE.fill(theme::MAIN))
+            .show(ui, |ui| match self.screen {
+                Screen::Home => self.home(ui, t),
+                Screen::Share => not_ready(ui, t.share, t.share_not_ready),
+                Screen::Watch => not_ready(ui, t.watch, t.watch_not_ready),
+            });
+    }
+
+    fn rail(&mut self, ui: &mut Ui, t: &Strings) {
+        ui.spacing_mut().item_spacing = vec2(0.0, 10.0);
+        ui.with_layout(Layout::top_down(Align::Center), |ui| {
+            logo(ui);
+            let (line, _) = ui.allocate_exact_size(vec2(32.0, 2.0), Sense::hover());
+            ui.painter().rect_filled(line, 1.0, theme::CARD);
+            for (screen, icon, label) in [
+                (Screen::Home, Icon::Home, t.home),
+                (Screen::Share, Icon::Share, t.share),
+                (Screen::Watch, Icon::Watch, t.watch),
+            ] {
+                if rail_button(ui, icon, label, self.screen == screen).clicked() {
+                    self.screen = screen;
+                }
+            }
+        });
+        ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
+            let (rect, response) = ui.allocate_exact_size(vec2(48.0, 32.0), Sense::click());
+            let fill = if response.hovered() {
+                theme::HOVER
+            } else {
+                theme::RAIL_BUTTON
+            };
+            ui.painter().rect_filled(rect, 10.0, fill);
+            ui.painter().text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                self.lang.short(),
+                FontId::proportional(12.0),
+                theme::TEXT,
+            );
+            if response.on_hover_text(t.language).clicked() {
+                self.switch_lang();
+            }
+        });
+    }
+
+    fn sidebar(&mut self, ui: &mut Ui, t: &Strings) {
+        let title = match self.screen {
+            Screen::Share => t.source,
+            Screen::Home | Screen::Watch => t.recent,
+        };
+        Panel::top("sidebar_title")
+            .exact_size(theme::HEADER_HEIGHT)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(
+                Frame::NONE
+                    .inner_margin(Margin::symmetric(16, 0))
+                    .stroke(Stroke::NONE),
+            )
+            .show(ui, |ui| {
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.label(RichText::new(title).font(theme::semibold(15.0)));
+                });
+            });
+        Panel::bottom("user_panel")
+            .exact_size(theme::HEADER_HEIGHT)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(
+                Frame::NONE
+                    .fill(theme::USER_PANEL)
+                    .inner_margin(Margin::symmetric(10, 0)),
+            )
+            .show(ui, |ui| {
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    avatar(ui, &self.user_name);
+                    ui.add_space(10.0);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.add_space(10.0);
+                        ui.label(RichText::new(&self.user_name).font(theme::semibold(13.0)));
+                        ui.label(RichText::new(t.idle).size(12.0).color(theme::MUTED));
+                    });
+                });
+            });
+        CentralPanel::default()
+            .frame(Frame::NONE.inner_margin(Margin::symmetric(16, 12)))
+            .show(ui, |ui| {
+                ui.label(RichText::new(t.nothing_yet).size(13.0).color(theme::MUTED));
+            });
+    }
+
+    fn home(&mut self, ui: &mut Ui, t: &Strings) {
+        let card_width = 300.0;
+        let gap = 16.0;
+        let content_height = 260.0;
+        ui.add_space(((ui.available_height() - content_height) / 2.0).max(24.0));
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new(t.welcome).font(theme::semibold(30.0)));
+            ui.add_space(6.0);
+            ui.label(RichText::new(t.welcome_sub).size(15.0).color(theme::MUTED));
+            ui.add_space(28.0);
+            let row = 2.0 * card_width + gap;
+            let left = ((ui.available_width() - row) / 2.0).max(0.0);
+            ui.horizontal(|ui| {
+                ui.add_space(left);
+                ui.spacing_mut().item_spacing.x = gap;
+                let cards = [
+                    (
+                        Screen::Share,
+                        Icon::Share,
+                        theme::ACCENT,
+                        t.share_card,
+                        t.share_card_sub,
+                    ),
+                    (
+                        Screen::Watch,
+                        Icon::Watch,
+                        theme::GREEN,
+                        t.watch_card,
+                        t.watch_card_sub,
+                    ),
+                ];
+                for (screen, icon, color, title, sub) in cards {
+                    if action_card(ui, card_width, icon, color, title, sub).clicked() {
+                        self.screen = screen;
+                    }
+                }
+            });
+        });
+    }
+}
+
+/// The main area of a screen that is not built yet: its title bar and a note.
+fn not_ready(ui: &mut Ui, title: &str, note: &str) {
+    header(ui, title);
+    ui.add_space(((ui.available_height() - 40.0) / 2.0).max(24.0));
+    ui.vertical_centered(|ui| {
+        ui.set_max_width(460.0);
+        ui.label(RichText::new(note).size(15.0).color(theme::MUTED));
+    });
+}
+
+/// The title bar at the top of the main area.
+fn header(ui: &mut Ui, title: &str) {
+    let (rect, _) = ui.allocate_exact_size(
+        vec2(ui.available_width(), theme::HEADER_HEIGHT),
+        Sense::hover(),
+    );
+    ui.painter().text(
+        rect.left_center() + vec2(24.0, 0.0),
+        Align2::LEFT_CENTER,
+        title,
+        theme::semibold(15.0),
+        theme::TEXT,
+    );
+    ui.painter().hline(
+        rect.x_range(),
+        rect.bottom() - 0.5,
+        Stroke::new(1.0, theme::SIDEBAR),
+    );
+}
+
+fn logo(ui: &mut Ui) {
+    let (rect, _) = ui.allocate_exact_size(vec2(48.0, 48.0), Sense::hover());
+    ui.painter().rect_filled(rect, 16.0, theme::ACCENT);
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        "v6",
+        theme::semibold(17.0),
+        Color32::WHITE,
+    );
+}
+
+/// A square button of the rail, with its label as a tooltip.
+fn rail_button(ui: &mut Ui, icon: Icon, label: &str, selected: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(48.0, 48.0), Sense::click());
+    let fill = if selected {
+        theme::ACCENT
+    } else if response.hovered() {
+        theme::HOVER
+    } else {
+        theme::RAIL_BUTTON
+    };
+    ui.painter().rect_filled(rect, 16.0, fill);
+    icons::paint(ui.painter(), rect, 22.0, icon, theme::TEXT);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, label));
+    response.on_hover_text(label)
+}
+
+/// A large clickable card: icon, title and a line under it.
+fn action_card(
+    ui: &mut Ui,
+    width: f32,
+    icon: Icon,
+    color: Color32,
+    title: &str,
+    sub: &str,
+) -> egui::Response {
+    let response = Frame::NONE
+        .fill(theme::CARD)
+        .stroke(Stroke::new(1.0, theme::BORDER))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::same(24))
+        .show(ui, |ui| {
+            ui.set_width(width - 48.0);
+            ui.set_min_height(140.0);
+            ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                let (rect, _) = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::hover());
+                ui.painter().rect_filled(rect, 12.0, color);
+                icons::paint(ui.painter(), rect, 22.0, icon, Color32::WHITE);
+                ui.add_space(10.0);
+                ui.label(RichText::new(title).font(theme::semibold(17.0)));
+                ui.add_space(4.0);
+                ui.label(RichText::new(sub).color(theme::MUTED));
+            });
+        })
+        .response;
+    let response = response.interact(Sense::click());
+    if response.hovered() {
+        ui.painter().rect_stroke(
+            response.rect,
+            12.0,
+            Stroke::new(1.0, theme::MUTED),
+            egui::StrokeKind::Inside,
+        );
+    }
+    response
+}
+
+/// The user's initial in a circle.
+fn avatar(ui: &mut Ui, name: &str) {
+    let (rect, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
+    let initial: String = name
+        .chars()
+        .next()
+        .map_or("?".into(), |c| c.to_uppercase().collect());
+    ui.painter()
+        .circle_filled(rect.center(), 16.0, theme::AVATAR);
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        initial,
+        theme::semibold(14.0),
+        Color32::WHITE,
+    );
+    let dot = rect.right_bottom() - vec2(4.0, 4.0);
+    ui.painter().circle_filled(dot, 7.0, theme::USER_PANEL);
+    ui.painter().circle_filled(dot, 4.5, theme::IDLE_DOT);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs `frames` frames of the interface on a 1100 x 700 window.
+    fn run(app: &mut App, frames: usize) -> egui::FullOutput {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut out = None;
+        for _ in 0..frames {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(1100.0, 700.0),
+                )),
+                ..Default::default()
+            };
+            let mut frame = ctx.run_ui(input, |ui| app.ui(ui));
+            // No GPU here: the textures are not uploaded.
+            frame.textures_delta.clear();
+            out = Some(frame);
+        }
+        out.unwrap()
+    }
+
+    #[test]
+    fn every_screen_draws_in_both_languages() {
+        for lang in [Lang::En, Lang::Pt] {
+            for screen in [Screen::Home, Screen::Share, Screen::Watch] {
+                let mut app = App::new(lang, "alex".into());
+                app.show(screen);
+                let out = run(&mut app, 2);
+                assert!(!out.shapes.is_empty(), "{lang:?} {screen:?} drew nothing");
+                assert_eq!(app.screen(), screen, "drawing changed the screen");
+            }
+        }
+    }
+
+    #[test]
+    fn the_language_button_switches_the_language() {
+        let mut app = App::new(Lang::En, "alex".into());
+        app.switch_lang();
+        assert_eq!(app.lang(), Lang::Pt);
+        app.switch_lang();
+        assert_eq!(app.lang(), Lang::En);
+    }
+
+    #[test]
+    fn an_empty_name_still_draws() {
+        let mut app = App::new(Lang::En, String::new());
+        let out = run(&mut app, 1);
+        assert!(!out.shapes.is_empty());
+    }
+}
