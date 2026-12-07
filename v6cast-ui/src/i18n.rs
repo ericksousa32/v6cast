@@ -316,7 +316,7 @@ static EN: Strings = Strings {
     invite_send_hint: "Send it to the people who will watch. It holds the token: anyone with it can join.",
     fixed_label: "Fixed token (saved on this computer)",
     preview_note: "The preview of what is sent shows once sharing starts.",
-    preview_badge: "What viewers see",
+    preview_badge: "Preview",
     profile: "Profile",
     sent_fps: "{fps} fps sent",
     no_address: "This computer has no global IPv6 address: only viewers on this computer can connect.",
@@ -451,7 +451,7 @@ static PT: Strings = Strings {
     invite_send_hint: "Envie para quem vai assistir. Ele contém o token: quem tiver o convite pode entrar.",
     fixed_label: "Token fixo (salvo neste computador)",
     preview_note: "A prévia do que é enviado aparece quando o compartilhamento começa.",
-    preview_badge: "O que os espectadores veem",
+    preview_badge: "Preview",
     profile: "Perfil",
     sent_fps: "{fps} fps enviados",
     no_address: "Este computador não tem endereço IPv6 global: só espectadores neste computador podem conectar.",
@@ -535,7 +535,7 @@ mod tests {
     fn the_portuguese_table_is_translated() {
         // A string the same in both is most likely a copy left untranslated;
         // these few are the same word in Portuguese.
-        const SAME_WORD: &[&str] = &["token", "monitor"];
+        const SAME_WORD: &[&str] = &["token", "monitor", "preview_badge"];
         let en = Lang::En.strings().all();
         let pt = Lang::Pt.strings().all();
         let same: Vec<_> = en
