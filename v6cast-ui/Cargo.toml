@@ -12,6 +12,8 @@ name = "v6cast"
 path = "src/main.rs"
 
 [dependencies]
+v6cast-protocol = { path = "../v6cast-protocol" }
+v6cast-net = { path = "../v6cast-net" }
 egui = { version = "0.38.0", features = ["default_fonts"] }
 egui-winit = { version = "0.38.0", default-features = false, features = ["clipboard", "links", "wayland", "x11"] }
 egui-wgpu = "0.38.0"
@@ -19,3 +21,7 @@ winit = "0.30.13"
 wgpu = "30.0.2"
 pollster = "1.0.3"
 sys-locale = "0.3"
+# Preferences file (TOML) and token generation.
+serde = { version = "1.0.229", features = ["derive"] }
+toml = "1.2.3"
+getrandom = "0.4.3"

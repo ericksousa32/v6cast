@@ -16,13 +16,15 @@ use winit::window::{Window, WindowId};
 
 use crate::app::App;
 use crate::i18n::Lang;
+use crate::prefs::{self, Store};
 use crate::theme;
 
 /// Opens the window and runs until it is closed.
 pub fn run() -> Result<(), String> {
     let event_loop = EventLoop::new().map_err(|e| format!("cannot open a window: {e}"))?;
     event_loop.set_control_flow(ControlFlow::Wait);
-    let mut shell = Shell::new(App::new(Lang::system(), default_name()));
+    let prefs = Store::open(prefs::default_path());
+    let mut shell = Shell::new(App::new(prefs, Lang::system(), default_name()));
     event_loop
         .run_app(&mut shell)
         .map_err(|e| format!("the window stopped: {e}"))?;
@@ -97,6 +99,7 @@ impl Shell {
         let app = &mut self.app;
         let mut output = self.ctx.run_ui(input, |ui| app.ui(ui));
         egui.handle_platform_output(window, output.platform_output);
+        self.app.save_prefs();
         let primitives = self.ctx.tessellate(output.shapes, output.pixels_per_point);
         gpu.paint(
             &primitives,

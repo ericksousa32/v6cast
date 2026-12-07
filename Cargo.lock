@@ -3869,8 +3869,13 @@ dependencies = [
  "egui",
  "egui-wgpu",
  "egui-winit",
+ "getrandom 0.4.3",
  "pollster",
+ "serde",
  "sys-locale",
+ "toml",
+ "v6cast-net",
+ "v6cast-protocol",
  "wgpu",
  "winit",
 ]
