@@ -377,6 +377,13 @@ Options: `--bitrate MBIT` starts with a fixed bitrate, `--baseline` codes Constr
 instead of Main on VA-API (if a viewer cannot decode Main), `--keyframe-interval SECONDS` sets
 the periodic IDR (2 s by default, 1 to 10 s), `--software` uses openh264 only.
 
+**A slow encoder lowers the profile.** When the encoder takes longer than a frame period on
+average over 5 seconds (openh264 at 1080p60 and above), the host lowers the preset one step,
+keeping the frame rate (native and 1440p to 1080p, then 720p), and at the smallest size goes
+from 60 to 30 fps. It prints each step with the encode time and the command to go back
+(`1080p 60`); it never raises the profile again by itself, and at 720p 30 it only reports that
+the encoder does not keep up. `--fixed-profile` keeps the preset and frame rate chosen.
+
 **Audio.** The host sends audio with the video, encoded with Opus at 128 kbit/s in 10 ms frames;
 the video's bitrate ceiling is lowered by as much. A monitor sends the whole system's audio
 (what the default output device plays). A window sends only its application's audio, and on
@@ -595,8 +602,9 @@ the connection.
   between pictures was 55 to 70 ms against 17 ms on average): a slight hitch every 2 s, the
   keyframe period, rarely visible. `--keyframe-interval 4` on the host makes it half as
   frequent.
-- **The bitrate adapts, the size does not.** When the encoder cannot keep the frame rate
-  (openh264 at large sizes), the host says so but does not lower the preset itself.
+- **A lowered profile stays lowered.** When the encoder cannot keep the frame rate, the host
+  lowers the preset (then the frame rate) but does not raise it again when the encoder would
+  have room; the host types the profile to go back.
 
 ## Development
 

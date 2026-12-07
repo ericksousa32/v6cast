@@ -30,6 +30,11 @@
 //! * `k`: send a keyframe now;
 //! * `q` (or end of input): stop.
 //!
+//! When the encoder cannot keep up with the frame rate (openh264 at large
+//! sizes), the host lowers the preset one step, then the frame rate at the
+//! smallest size, and says so; it does not raise them again by itself (type
+//! the profile to go back). `--fixed-profile` keeps the profile chosen.
+//!
 //! Audio goes with the video, encoded with Opus: the whole system's audio
 //! for a monitor; for a window, only its application's audio where that can
 //! be taken (Windows 11; on Linux the application named with `--audio-app`),
@@ -84,6 +89,8 @@ struct Args {
     bitrate: Option<u32>,
     baseline: bool,
     keyframe_interval: Option<Duration>,
+    /// `--fixed-profile`: never lower the preset or frame rate by itself.
+    fixed_profile: bool,
     /// `--no-audio`: send no audio.
     no_audio: bool,
     /// `--system-audio`: the whole system's audio, even for a window.
@@ -94,7 +101,7 @@ struct Args {
 
 const USAGE: &str = "usage: host [--port N] [--token T] [--name NAME] [--monitor|--window] \
     [--source NUMBER|TITLE] [--list-sources] [--preset 720p|1080p|1440p|native] [--fps 30|60] \
-    [--software] [--bitrate MBIT] [--baseline] [--keyframe-interval SECONDS] \
+    [--software] [--bitrate MBIT] [--baseline] [--keyframe-interval SECONDS] [--fixed-profile] \
     [--no-audio|--system-audio|--audio-app NAME]\n\
     The group token can also come from V6CAST_TOKEN.\n\
     --list-sources (Windows) lists the monitors and windows; --source picks one by its number \
@@ -103,6 +110,8 @@ const USAGE: &str = "usage: host [--port N] [--token T] [--name NAME] [--monitor
     --bitrate fixes the bitrate (Mbit/s); without it the bitrate adapts to the viewers.\n\
     --baseline codes H.264 Constrained Baseline instead of Main (CABAC) on a hardware encoder.\n\
     --keyframe-interval sets the periodic IDR (default 2 s, 1 to 10 s).\n\
+    --fixed-profile keeps the preset and frame rate when the encoder cannot keep up; by \
+    default the host lowers the preset, then the frame rate, one step at a time.\n\
     Audio: a monitor sends the whole system's audio; a window only its application's, where \
     it can be taken (Windows 11; on Linux name the application with --audio-app, e.g. \
     firefox), else none. --system-audio sends the whole system's audio for a window too; \
@@ -133,6 +142,7 @@ fn parse_args() -> Result<Args, String> {
         bitrate: None,
         baseline: false,
         keyframe_interval: None,
+        fixed_profile: false,
         no_audio: false,
         system_audio: false,
         audio_app: None,
@@ -167,6 +177,7 @@ fn parse_args() -> Result<Args, String> {
                 }
                 args.keyframe_interval = Some(Duration::from_secs_f64(secs));
             }
+            "--fixed-profile" => args.fixed_profile = true,
             "--no-audio" => args.no_audio = true,
             "--system-audio" => args.system_audio = true,
             "--audio-app" => args.audio_app = Some(value()?),
@@ -454,7 +465,13 @@ fn fps_of((num, denom): (u32, u32)) -> String {
     }
 }
 
-fn print_viewers(host: &HostSession, counters: &CaptureCounters, method: &str, last: &mut Last) {
+fn print_viewers(
+    host: &HostSession,
+    counters: &CaptureCounters,
+    method: &str,
+    auto_lower: bool,
+    last: &mut Last,
+) {
     let stats = host.stats();
     let now = Instant::now();
     let secs = (now - last.at).as_secs_f64();
@@ -550,8 +567,12 @@ fn print_viewers(host: &HostSession, counters: &CaptureCounters, method: &str, l
     }
     if let Some(target) = target.filter(|&t| frames > 0 && fps < f64::from(t) * 0.9) {
         println!(
-            "  the encoder does not keep up with {target} fps: try a smaller preset or 30 fps \
-             ('720p 30'){}",
+            "  the encoder does not keep up with {target} fps{}{}",
+            if auto_lower {
+                ""
+            } else {
+                ": try a smaller preset or 30 fps ('720p 30')"
+            },
             if stats.encoder == Some(Backend::Software) {
                 "; software encoding (openh264) is slow at large sizes, see the README \
                  (Hardware encode on Fedora)"
@@ -617,6 +638,7 @@ fn main() -> ExitCode {
     if let Some(interval) = args.keyframe_interval {
         config.keyframe_interval = interval;
     }
+    config.auto_lower = !args.fixed_profile;
     if let Err(e) = config.validate() {
         eprintln!("{e}");
         return ExitCode::from(2);
@@ -744,6 +766,22 @@ fn main() -> ExitCode {
                     BitrateReason::Headroom => "the paths are clean",
                 }
             ),
+            Ok(HostEvent::ProfileLowered {
+                from,
+                to,
+                encode_time,
+                frame_period,
+            }) => println!(
+                "the encoder took {:.1} ms a frame, over the {:.1} ms of {} fps: lowered to {} {} fps \
+                 (type '{} {}' to go back, or start with --fixed-profile to keep it)",
+                encode_time.as_secs_f64() * 1000.0,
+                frame_period.as_secs_f64() * 1000.0,
+                common::fps(from.1),
+                common::preset_name(to.0),
+                common::fps(to.1),
+                common::preset_name(from.0),
+                common::fps(from.1),
+            ),
             Ok(HostEvent::VideoEnded { error }) => {
                 eprintln!(
                     "the capture ended: {}",
@@ -755,7 +793,7 @@ fn main() -> ExitCode {
         }
         if last_report.elapsed() >= REPORT_EVERY {
             last_report = Instant::now();
-            print_viewers(&host, &counters, method, &mut last);
+            print_viewers(&host, &counters, method, !args.fixed_profile, &mut last);
         }
         if last_address_check.elapsed() >= REPORT_EVERY {
             last_address_check = Instant::now();

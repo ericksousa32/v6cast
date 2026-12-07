@@ -34,13 +34,20 @@
 //!   IDR, so the caller should not change it often;
 //! * per-buffer capture errors and single encode errors are counted and the
 //!   stream goes on; an encoder that cannot be opened for a size drops the
-//!   frames of that size until the size changes.
+//!   frames of that size until the size changes;
+//! * when the encoder takes longer than the frame period on average
+//!   ([`crate::encoder_load`], unless [`HostConfig::auto_lower`] is off), a
+//!   [`VideoEvent::ProfileLowered`] says which profile comes next, and the
+//!   caller applies it: [`HostVideo::take_lowering`], then
+//!   [`HostVideo::set_profile`] with its source.
 //!
 //! It has no clock and no thread of its own: the caller passes the time of
 //! each tick, which makes it testable with a [`ManualClock`](crate::ManualClock)
-//! or plain instants.
+//! or plain instants. Encode times are read from the system clock (a test
+//! can time them on another, [`HostVideo::time_encodes_with`]).
 
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use v6cast_media::capture::{CaptureError, CapturedFrame, MediaEpoch};
 use v6cast_media::codec::{bitrate_range, BackendPreference, H264Profile};
@@ -50,7 +57,9 @@ use v6cast_media::{
 };
 use v6cast_protocol::{Codec, StreamConfig};
 
+use crate::clock::{SharedClock, SystemClock};
 use crate::config::HostConfig;
+use crate::encoder_load::{self, EncoderLoad, Overload};
 use crate::keyframe::{KeyframeScheduler, KeyframeStats};
 use crate::pacer::{FramePacer, PacerStats};
 use crate::source::{is_transient, output_for, VideoSource};
@@ -106,6 +115,16 @@ pub enum VideoEvent {
         size: Resolution,
         error: CodecError,
     },
+    /// The encoder did not keep up with the frame rate: the profile goes
+    /// down from `from` to `to` (see [`HostVideo::take_lowering`]).
+    ProfileLowered {
+        from: (Preset, FrameRate),
+        to: (Preset, FrameRate),
+        /// Average time the encoder took per frame.
+        encode_time: Duration,
+        /// The frame period it had to fit in.
+        frame_period: Duration,
+    },
 }
 
 /// Counters since the pipeline started.
@@ -121,6 +140,8 @@ pub struct HostVideoStats {
     /// Bitrate changes applied to a running encoder.
     pub bitrate_changes: u64,
     pub bitrate_errors: u64,
+    /// Profiles lowered because the encoder did not keep up.
+    pub profiles_lowered: u64,
 }
 
 /// What an encoder was opened for.
@@ -162,6 +183,14 @@ pub struct HostVideo {
     bitrate: Option<u32>,
     h264_profile: H264Profile,
     stats: HostVideoStats,
+    /// Encode times; `None` when the profile is not lowered automatically.
+    load: Option<EncoderLoad>,
+    /// Times the encodes.
+    stopwatch: SharedClock,
+    /// Size of the last frame's capture, before scaling.
+    source_size: Option<Resolution>,
+    /// A lower profile decided at a tick, for the caller to apply.
+    lower_to: Option<(Preset, FrameRate)>,
 }
 
 impl HostVideo {
@@ -188,7 +217,24 @@ impl HostVideo {
             bitrate: None,
             h264_profile: config.h264_profile,
             stats: HostVideoStats::default(),
+            load: config
+                .auto_lower
+                .then(|| EncoderLoad::new(config.frame_rate)),
+            stopwatch: Arc::new(SystemClock),
+            source_size: None,
+            lower_to: None,
         }
+    }
+
+    /// Times the encodes on `clock` instead of the system clock.
+    pub fn time_encodes_with(&mut self, clock: SharedClock) {
+        self.stopwatch = clock;
+    }
+
+    /// The lower profile decided when the encoder did not keep up, once:
+    /// the caller applies it with [`HostVideo::set_profile`].
+    pub fn take_lowering(&mut self) -> Option<(Preset, FrameRate)> {
+        self.lower_to.take()
     }
 
     /// The bitrate the next encoder gets, and the running one should have.
@@ -265,6 +311,11 @@ impl HostVideo {
         if (preset, rate) != (self.preset, self.frame_rate) {
             // A bitrate asked for the old profile does not fit the new one.
             self.bitrate = None;
+            // The new profile's encoder is judged on its own.
+            if let Some(load) = self.load.as_mut() {
+                load.restart(rate);
+            }
+            self.lower_to = None;
         }
         if preset != self.preset {
             source.set_output(output_for(preset));
@@ -306,6 +357,7 @@ impl HostVideo {
             return events;
         };
         self.last_tick = Some(tick.at);
+        self.source_size = Some(tick.frame.source_size);
         let size = tick.frame.frame.resolution();
         let wanted = Profile {
             size,
@@ -365,7 +417,10 @@ impl HostVideo {
         if self.scheduler.should_request(tick.at) {
             open.encoder.request_keyframe();
         }
-        match open.encoder.encode(&tick.frame.frame, tick.timestamp_us) {
+        let started = self.stopwatch.now();
+        let encoded = open.encoder.encode(&tick.frame.frame, tick.timestamp_us);
+        let took = self.stopwatch.now().saturating_duration_since(started);
+        match encoded {
             Ok(Some(out)) => {
                 self.scheduler.on_encoded(out.keyframe, tick.at);
                 self.stats.frames += 1;
@@ -386,7 +441,40 @@ impl HostVideo {
                 events.push(VideoEvent::EncodeFailed(error));
             }
         }
+        if let Some(over) = self.load.as_mut().and_then(|l| l.record(tick.at, took)) {
+            self.on_overload(over, size, &mut events);
+        }
         events
+    }
+
+    /// The encoder of `size` frames did not keep up over a window.
+    fn on_overload(&mut self, over: Overload, size: Resolution, events: &mut Vec<VideoEvent>) {
+        let from = (self.preset, self.frame_rate);
+        let source = self.source_size.unwrap_or(size);
+        let Some(to) = encoder_load::lower(self.preset, self.frame_rate, source, size) else {
+            tracing::debug!(
+                "the encoder takes {:?} a frame of {:?}; nothing left to lower",
+                over.average,
+                over.period
+            );
+            return;
+        };
+        if self.lower_to.is_some() {
+            return;
+        }
+        tracing::info!(
+            "the encoder takes {:?} a frame of {:?}: lowering {from:?} to {to:?}",
+            over.average,
+            over.period
+        );
+        self.lower_to = Some(to);
+        self.stats.profiles_lowered += 1;
+        events.push(VideoEvent::ProfileLowered {
+            from,
+            to,
+            encode_time: over.average,
+            frame_period: over.period,
+        });
     }
 
     /// The stream being sent, for a viewer that joins.
@@ -454,6 +542,8 @@ pub(crate) mod tests {
         count: u64,
         fail: Vec<u64>,
         retuned: Arc<Mutex<Vec<u32>>>,
+        /// Time each encode spends on the clock.
+        cost: Option<(ManualClock, Duration)>,
     }
 
     impl VideoEncoder for FakeEncoder {
@@ -469,6 +559,9 @@ pub(crate) mod tests {
             timestamp_us: u64,
         ) -> Result<Option<EncodedFrame>, CodecError> {
             assert_eq!(frame.resolution(), self.config.resolution);
+            if let Some((clock, cost)) = &self.cost {
+                clock.advance(*cost);
+            }
             self.count += 1;
             if self.fail.contains(&self.count) {
                 return Err(CodecError::Backend {
@@ -498,13 +591,16 @@ pub(crate) mod tests {
 
     /// Opens fake encoders and records their configs and bitrate changes;
     /// sizes listed in `refuse` fail to open, and `fail` goes to every
-    /// encoder.
+    /// encoder. An encoder of a size listed in `costs` advances `clock` by
+    /// that much at each encode.
     #[derive(Clone, Default)]
     pub(crate) struct FakeEncoders {
         pub opened: Arc<Mutex<Vec<EncoderConfig>>>,
         pub retuned: Arc<Mutex<Vec<u32>>>,
         pub refuse: Vec<Resolution>,
         pub fail: Vec<u64>,
+        pub clock: Option<ManualClock>,
+        pub costs: Vec<(Resolution, Duration)>,
     }
 
     impl EncoderFactory for FakeEncoders {
@@ -519,6 +615,12 @@ pub(crate) mod tests {
                 count: 0,
                 fail: self.fail.clone(),
                 retuned: Arc::clone(&self.retuned),
+                cost: self.clock.clone().zip(
+                    self.costs
+                        .iter()
+                        .find(|(size, _)| *size == config.resolution)
+                        .map(|&(_, cost)| cost),
+                ),
             }))
         }
     }
@@ -554,12 +656,26 @@ pub(crate) mod tests {
             script: Vec<Segment>,
             factory: Box<dyn EncoderFactory>,
         ) -> Self {
-            let clock = ManualClock::new();
+            Self::with_config(
+                &host_config(preset, rate),
+                ManualClock::new(),
+                script,
+                factory,
+            )
+        }
+
+        /// A rig for `config` on `clock`; encodes are timed on it too.
+        pub(crate) fn with_config(
+            config: &HostConfig,
+            clock: ManualClock,
+            script: Vec<Segment>,
+            factory: Box<dyn EncoderFactory>,
+        ) -> Self {
             let shared: SharedClock = Arc::new(clock.clone());
             let epoch = clock.epoch_now();
-            let config = host_config(preset, rate);
-            let video = HostVideo::new(&config, epoch, factory, clock.now());
-            let source = SyntheticSource::new(shared, epoch, script, output_for(preset));
+            let mut video = HostVideo::new(config, epoch, factory, clock.now());
+            video.time_encodes_with(Arc::clone(&shared));
+            let source = SyntheticSource::new(shared, epoch, script, output_for(config.preset));
             Self {
                 clock,
                 video,
@@ -581,6 +697,10 @@ pub(crate) mod tests {
                     .advance(at.saturating_duration_since(self.clock.now()));
                 self.video.poll_source(&mut self.source).unwrap();
                 events.extend(self.video.tick(self.clock.now()));
+                if let Some((preset, rate)) = self.video.take_lowering() {
+                    let now = self.clock.now();
+                    self.video.set_profile(preset, rate, &mut self.source, now);
+                }
             }
             self.clock
                 .advance(end.saturating_duration_since(self.clock.now()));
@@ -938,6 +1058,123 @@ pub(crate) mod tests {
             .unwrap();
         assert!(matches!(&events[config_at + 1], VideoEvent::Frame(f) if f.keyframe));
         assert_eq!(rig.video.profile(), (Preset::P720, FrameRate::Fps30));
+    }
+
+    /// A rig whose encoders take `costs` of the clock per frame.
+    fn slow_rig(auto_lower: bool, costs: Vec<(Resolution, Duration)>) -> (Rig, FakeEncoders) {
+        let clock = ManualClock::new();
+        let log = FakeEncoders {
+            clock: Some(clock.clone()),
+            costs,
+            ..FakeEncoders::default()
+        };
+        let mut config = host_config(Preset::P1080, FrameRate::Fps60);
+        config.auto_lower = auto_lower;
+        let script = vec![Segment::moving(Duration::ZERO, r(1920, 1080), 60)];
+        let rig = Rig::with_config(&config, clock, script, Box::new(log.clone()));
+        (rig, log)
+    }
+
+    fn lowered(events: &[VideoEvent]) -> Vec<((Preset, FrameRate), (Preset, FrameRate))> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                VideoEvent::ProfileLowered { from, to, .. } => Some((*from, *to)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_slow_encoder_lowers_the_size_and_keeps_the_rate() {
+        // 20 ms a frame at 1080p (over 16.7 ms), 6 ms at 720p.
+        let (mut rig, log) = slow_rig(
+            true,
+            vec![
+                (r(1920, 1080), Duration::from_millis(20)),
+                (r(1280, 720), Duration::from_millis(6)),
+            ],
+        );
+        let events = rig.run(Duration::from_secs(20));
+        assert_eq!(
+            lowered(&events),
+            vec![(
+                (Preset::P1080, FrameRate::Fps60),
+                (Preset::P720, FrameRate::Fps60)
+            )]
+        );
+        let event = events
+            .iter()
+            .find(|e| matches!(e, VideoEvent::ProfileLowered { .. }))
+            .unwrap();
+        assert!(matches!(
+            event,
+            VideoEvent::ProfileLowered { encode_time, frame_period, .. }
+                if *encode_time == Duration::from_millis(20)
+                    && *frame_period == encoder_load::period_of(FrameRate::Fps60)
+        ));
+        let opened: Vec<_> = log
+            .opened
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|c| c.resolution)
+            .collect();
+        assert_eq!(opened, vec![r(1920, 1080), r(1280, 720)]);
+        assert_eq!(rig.video.profile(), (Preset::P720, FrameRate::Fps60));
+        assert_eq!(rig.video.stats().profiles_lowered, 1);
+        assert_increasing(&events);
+    }
+
+    #[test]
+    fn an_encoder_too_slow_at_720p_goes_to_30_fps_then_stays() {
+        // 25 ms a frame at any size: too slow for 60 fps, fine for 30.
+        let (mut rig, _) = slow_rig(
+            true,
+            vec![
+                (r(1920, 1080), Duration::from_millis(25)),
+                (r(1280, 720), Duration::from_millis(25)),
+            ],
+        );
+        let events = rig.run(Duration::from_secs(30));
+        assert_eq!(
+            lowered(&events),
+            vec![
+                (
+                    (Preset::P1080, FrameRate::Fps60),
+                    (Preset::P720, FrameRate::Fps60)
+                ),
+                (
+                    (Preset::P720, FrameRate::Fps60),
+                    (Preset::P720, FrameRate::Fps30)
+                ),
+            ]
+        );
+        assert_eq!(rig.video.profile(), (Preset::P720, FrameRate::Fps30));
+    }
+
+    #[test]
+    fn nothing_is_lowered_below_720p_30() {
+        // 50 ms a frame: too slow even for 30 fps.
+        let (mut rig, _) = slow_rig(
+            true,
+            vec![
+                (r(1920, 1080), Duration::from_millis(50)),
+                (r(1280, 720), Duration::from_millis(50)),
+            ],
+        );
+        let events = rig.run(Duration::from_secs(40));
+        assert_eq!(lowered(&events).len(), 2);
+        assert_eq!(rig.video.profile(), (Preset::P720, FrameRate::Fps30));
+        assert_eq!(rig.video.stats().profiles_lowered, 2);
+    }
+
+    #[test]
+    fn a_fixed_profile_is_never_lowered() {
+        let (mut rig, _) = slow_rig(false, vec![(r(1920, 1080), Duration::from_millis(25))]);
+        let events = rig.run(Duration::from_secs(20));
+        assert!(lowered(&events).is_empty());
+        assert_eq!(rig.video.profile(), (Preset::P1080, FrameRate::Fps60));
     }
 
     #[test]
