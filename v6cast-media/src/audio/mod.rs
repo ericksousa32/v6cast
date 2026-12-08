@@ -11,6 +11,12 @@
 //!   plan says why, not an error. [`AudioCapture::start_system`] sends the
 //!   whole system's audio instead, for a user who asks for it.
 //!
+//! [`AudioCapture::start_auto`] chooses by itself: a monitor sends the
+//! system's audio; a window its application's own where that can be taken
+//! apart, else the system's ([`SilentReason::falls_back_to_system`]). An
+//! application that is merely quiet stays quiet: the system's sound would
+//! not be that window's.
+//!
 //! On Linux (PipeWire, with the `pipewire` feature), [`plan_audio`] makes that
 //! decision from plain data (the window's identity and the PipeWire audio
 //! nodes), so it is tested without hardware. The ScreenCast portal does not
@@ -109,6 +115,16 @@ pub enum SilentReason {
     NeedsNewerWindows,
     /// Windows audio (WASAPI) refused the stream.
     Wasapi(String),
+}
+
+impl SilentReason {
+    /// Whether a window whose own audio is silent for this reason should
+    /// send the system's instead ([`AudioCapture::start_auto`]): yes when
+    /// its audio cannot be taken apart (unknown owner, an older Windows, a
+    /// refused process loopback); no when the application is only quiet.
+    pub fn falls_back_to_system(&self) -> bool {
+        !matches!(self, Self::ApplicationIsQuiet)
+    }
 }
 
 impl std::fmt::Display for SilentReason {
@@ -232,6 +248,21 @@ pub fn plan_audio_windows(
     }
 }
 
+/// Whether a window's own audio can be taken apart from the rest here:
+/// Windows with process loopback ([`PROCESS_LOOPBACK_MIN_BUILD`]; an
+/// unknown build is tried). Elsewhere a shared window's application is not
+/// known ([`window_identity`] gives none), so no.
+pub fn window_audio_supported() -> bool {
+    #[cfg(windows)]
+    {
+        crate::mf::system::build_number().is_none_or(|b| b >= PROCESS_LOOPBACK_MIN_BUILD)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// The application behind a window of [`crate::capture::list_sources`], for
 /// [`AudioCapture::start`]. Windows only; `None` elsewhere, or when the
 /// window is gone.
@@ -346,6 +377,28 @@ impl AudioCapture {
         }
     }
 
+    /// The audio that goes with `source`, chosen by itself: the system's for
+    /// a monitor; for a window, its application's own where it can be taken
+    /// apart, else the system's. Timestamps count from `epoch`.
+    pub fn start_auto(
+        source: CaptureSource,
+        window: Option<&WindowIdentity>,
+        epoch: MediaEpoch,
+    ) -> Self {
+        let own = Self::start_with_epoch(source, window, epoch);
+        match own.plan() {
+            AudioPlan::Silent(reason)
+                if source == CaptureSource::Window && reason.falls_back_to_system() =>
+            {
+                tracing::info!(
+                    "the window's own audio cannot be sent ({reason}): sending the system's"
+                );
+                Self::start_system(epoch)
+            }
+            _ => own,
+        }
+    }
+
     /// The whole system's audio (everything the default output device
     /// plays), whatever is shared: for a user who wants a window's sound
     /// where it cannot be taken alone. Timestamps count from `epoch`.
@@ -409,6 +462,30 @@ impl AudioCapture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_falls_back_to_the_system_only_when_its_audio_cannot_be_taken_apart() {
+        for reason in [
+            SilentReason::UnknownWindowOwner,
+            SilentReason::NeedsNewerWindows,
+            SilentReason::Wasapi("refused".into()),
+            SilentReason::PipeWire("gone".into()),
+        ] {
+            assert!(reason.falls_back_to_system(), "{reason}");
+        }
+        assert!(!SilentReason::ApplicationIsQuiet.falls_back_to_system());
+    }
+
+    #[test]
+    fn auto_audio_is_silent_where_there_is_no_capture() {
+        // Without a backend (this build), both the window's own and the
+        // system's are unsupported: the fallback still ends silent.
+        if cfg!(any(windows, feature = "pipewire")) {
+            return;
+        }
+        let audio = AudioCapture::start_auto(CaptureSource::Window, None, MediaEpoch::now());
+        assert_eq!(audio.plan(), &AudioPlan::Silent(SilentReason::Unsupported));
+    }
 
     fn sink(id: u32) -> AudioNode {
         AudioNode {

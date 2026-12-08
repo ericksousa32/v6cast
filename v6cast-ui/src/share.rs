@@ -28,7 +28,9 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use v6cast_media::audio::{window_identity, AudioCapture, AudioPlan};
+use v6cast_media::audio::{
+    window_audio_supported, window_identity, AudioCapture, AudioChunk, AudioPlan, WindowIdentity,
+};
 use v6cast_media::capture::{
     list_sources, thumbnail, CaptureError, CaptureRequest, CaptureSource, CapturedFrame,
     MediaEpoch, OutputSize, ScreenCapture, SourceEntry, SourceId, Thumbnail,
@@ -41,8 +43,8 @@ use v6cast_protocol::{AudioOff, FrameRate, Preset, StreamConfig};
 use v6cast_runtime::host_session::SESSION_STOP_TIMEOUT;
 use v6cast_runtime::source::output_for;
 use v6cast_runtime::{
-    AudioSetup, AutoEncoders, HostConfig, HostEvent, HostSession, HostVideo, LeaveReason,
-    RuntimeError, SessionSettings, SharedClock, SystemClock, VideoSource, ViewerId,
+    AudioInput, AudioSetup, AutoEncoders, HostAudio, HostConfig, HostEvent, HostSession, HostVideo,
+    LeaveReason, RuntimeError, SessionSettings, SharedClock, SystemClock, VideoSource, ViewerId,
 };
 
 use crate::invite::Invite;
@@ -384,6 +386,79 @@ struct Switcher {
     /// The session's media timeline: a new capture's frames go on it.
     epoch: MediaEpoch,
     swap: Sender<Box<dyn VideoSource>>,
+    /// The audio's switch, when audio is sent.
+    audio: Option<Sender<NewAudio>>,
+}
+
+/// An audio capture for the source that takes over: its input, whether it
+/// is silent, and what it sends.
+pub struct NewAudio {
+    input: Box<dyn AudioInput>,
+    silent: bool,
+    plan: AudioPlan,
+}
+
+impl NewAudio {
+    fn of(capture: AudioCapture) -> Self {
+        Self {
+            silent: capture.is_silent(),
+            plan: capture.plan().clone(),
+            input: Box::new(capture),
+        }
+    }
+}
+
+/// The session's audio input: the capture that goes with the shared
+/// source, replaced when the source changes (see [`Switcher`]).
+struct AudioSwitch {
+    inner: Box<dyn AudioInput>,
+    /// The capture sends nothing: wait instead of asking it.
+    silent: bool,
+    swap: Receiver<NewAudio>,
+}
+
+impl AudioInput for AudioSwitch {
+    fn recv_timeout(&mut self, timeout: Duration) -> Option<AudioChunk> {
+        if let Some(new) = self.swap.try_iter().last() {
+            let old = std::mem::replace(&mut self.inner, new.input);
+            self.silent = new.silent;
+            // Closing a capture can take a moment: not on the audio thread.
+            let _ = std::thread::Builder::new()
+                .name("v6cast-old-audio".into())
+                .spawn(move || drop(old));
+        }
+        if self.silent {
+            std::thread::sleep(timeout);
+            return None;
+        }
+        self.inner.recv_timeout(timeout)
+    }
+}
+
+/// The application behind a shared window (Windows), for its audio.
+fn window_of(kind: CaptureSource, id: Option<SourceId>) -> Option<WindowIdentity> {
+    match kind {
+        CaptureSource::Window => id.and_then(window_identity),
+        CaptureSource::Monitor => None,
+    }
+}
+
+/// Whether `current` is already the audio a source of `kind` (and
+/// `window`) gets: then a source change keeps it. `own`: a window's own
+/// audio can be taken apart here ([`window_audio_supported`]).
+fn same_audio(
+    kind: CaptureSource,
+    window: Option<&WindowIdentity>,
+    current: &AudioPlan,
+    own: bool,
+) -> bool {
+    let process = window.and_then(|w| w.process_id).filter(|_| own);
+    match (kind, current) {
+        (CaptureSource::Monitor, AudioPlan::SystemLoopback) => true,
+        (CaptureSource::Window, AudioPlan::Process { process_id }) => process == Some(*process_id),
+        (CaptureSource::Window, AudioPlan::SystemLoopback) => process.is_none(),
+        _ => false,
+    }
 }
 
 struct Started {
@@ -467,10 +542,9 @@ fn start(plan: &Plan, generation: u64, notify: Notify) -> Result<Started, Option
 
     let audio = match plan.audio {
         AudioChoice::Off => None,
-        AudioChoice::System => Some(AudioCapture::start_system(epoch)),
-        AudioChoice::App => {
-            let window = plan.choice.id.and_then(window_identity);
-            Some(AudioCapture::start_with_epoch(
+        AudioChoice::On => {
+            let window = window_of(shared.kind, plan.choice.id);
+            Some(AudioCapture::start_auto(
                 shared.kind,
                 window.as_ref(),
                 epoch,
@@ -478,10 +552,21 @@ fn start(plan: &Plan, generation: u64, notify: Notify) -> Result<Started, Option
         }
     };
     let audio_plan = audio.as_ref().map(|a| a.plan().clone());
-    let audio = audio.map_or(
-        AudioSetup::Off(AudioOff::Disabled),
-        AudioSetup::from_capture,
-    );
+    // Audio that is on goes through a switch, so it can follow the source;
+    // a silent start (no device, no audio here) stays off for the session.
+    let (audio, audio_swap) = match audio {
+        Some(capture) if !capture.is_silent() => {
+            let (tx, swap) = mpsc::channel();
+            let input = AudioSwitch {
+                inner: Box::new(capture),
+                silent: false,
+                swap,
+            };
+            (AudioSetup::On(HostAudio::new(Box::new(input))), Some(tx))
+        }
+        Some(capture) => (AudioSetup::from_capture(capture), None),
+        None => (AudioSetup::Off(AudioOff::Disabled), None),
+    };
 
     let wanted = Arc::new(AtomicBool::new(true));
     let (swap_tx, swap) = mpsc::channel();
@@ -518,6 +603,7 @@ fn start(plan: &Plan, generation: u64, notify: Notify) -> Result<Started, Option
         switcher: Switcher {
             epoch,
             swap: swap_tx,
+            audio: audio_swap,
         },
     })
 }
@@ -767,7 +853,15 @@ pub struct Sharing {
 
 /// A source opened to replace the shared one, with what it is; `Err(None)`
 /// when the user closed the desktop's dialog.
-type Opened = Result<(Box<dyn VideoSource>, Shared), Option<ShareNotice>>;
+/// A source that opened to take over: its video and what it is, and its
+/// audio when that changes with it.
+pub struct OpenedSource {
+    video: Box<dyn VideoSource>,
+    shared: Shared,
+    audio: Option<NewAudio>,
+}
+
+type Opened = Result<OpenedSource, Option<ShareNotice>>;
 
 /// Another source opening on its own thread, while the old one is sent.
 pub struct Switching {
@@ -776,16 +870,38 @@ pub struct Switching {
 }
 
 impl Switching {
-    fn start(choice: Choice, mut request: CaptureRequest, notify: Notify) -> Self {
+    /// `audio`: the audio sent now, when it should follow the source.
+    fn start(
+        choice: Choice,
+        mut request: CaptureRequest,
+        audio: Option<AudioPlan>,
+        notify: Notify,
+    ) -> Self {
         let (tx, result) = mpsc::sync_channel(1);
         request.source_id = choice.id;
+        let epoch = request.epoch.unwrap_or_else(MediaEpoch::now);
         std::thread::Builder::new()
             .name("v6cast-switch".into())
             .spawn(move || {
                 let opened = ScreenCapture::start(request)
                     .map(|capture| {
                         let shared = Shared::of(&capture);
-                        (Box::new(capture) as Box<dyn VideoSource>, shared)
+                        let audio = audio.and_then(|current| {
+                            let window = window_of(shared.kind, choice.id);
+                            let own = window_audio_supported();
+                            (!same_audio(shared.kind, window.as_ref(), &current, own)).then(|| {
+                                NewAudio::of(AudioCapture::start_auto(
+                                    shared.kind,
+                                    window.as_ref(),
+                                    epoch,
+                                ))
+                            })
+                        });
+                        OpenedSource {
+                            video: Box::new(capture),
+                            shared,
+                            audio,
+                        }
                     })
                     .map_err(|e| capture_notice(&e));
                 // Gone when the user cancelled or stopped: the capture is
@@ -844,11 +960,9 @@ impl Sharing {
         }
     }
 
-    /// Whether the source can be changed now: not while one is opening,
-    /// and not with the window's application audio, which belongs to the
-    /// window shared first.
+    /// Whether the source can be changed now: not while one is opening.
     pub fn can_switch(&self) -> bool {
-        self.switching.is_none() && self.plan.audio != AudioChoice::App
+        self.switching.is_none()
     }
 
     /// Opens `choice` to replace what is shared.
@@ -858,14 +972,25 @@ impl Sharing {
         };
         let mut request = CaptureRequest::new(choice.kind, output_for(self.feed.profile.0));
         request.epoch = Some(switcher.epoch);
-        self.switching = Some(Switching::start(choice, request, notify));
+        // The audio follows only where it goes through the switch.
+        let audio = switcher.audio.as_ref().and(self.audio.clone());
+        self.switching = Some(Switching::start(choice, request, audio, notify));
     }
 
     /// Puts the opened source under the encoder, and says so in the
     /// activity.
-    fn take_source(&mut self, choice: Choice, source: Box<dyn VideoSource>, shared: Shared) {
+    fn take_source(&mut self, choice: Choice, opened: OpenedSource) {
+        let OpenedSource {
+            video,
+            shared,
+            audio,
+        } = opened;
         if let Some(switcher) = &self.switcher {
-            let _ = switcher.swap.send(source);
+            let _ = switcher.swap.send(video);
+            if let (Some(audio), Some(swap)) = (audio, &switcher.audio) {
+                self.audio = Some(audio.plan.clone());
+                let _ = swap.send(audio);
+            }
         }
         self.feed.note(
             Instant::now(),
@@ -1345,8 +1470,8 @@ impl Share {
                 if let Some(opened) = opened {
                     let choice = sharing.switching.take().map(|s| s.choice);
                     match (opened, choice) {
-                        (Ok((source, shared)), Some(choice)) => {
-                            sharing.take_source(choice, source, shared);
+                        (Ok(opened), Some(choice)) => {
+                            sharing.take_source(choice, opened);
                             self.choice = choice;
                         }
                         (Err(notice), _) => self.notice = notice,
@@ -1401,7 +1526,9 @@ impl Share {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+    use v6cast_media::audio::SilentReason;
     use v6cast_media::YuvFrame;
+    use v6cast_runtime::ScriptedAudio;
 
     #[test]
     fn the_host_name_fits_the_protocol() {
@@ -1819,7 +1946,7 @@ mod tests {
     #[test]
     fn the_source_changes_while_sharing() {
         let mut share = Share::new(quiet());
-        share.phase = Phase::Sharing(Box::new(sharing(AudioChoice::System)));
+        share.phase = Phase::Sharing(Box::new(sharing(AudioChoice::On)));
         let window = Choice {
             kind: CaptureSource::Window,
             id: Some(SourceId(9)),
@@ -1830,9 +1957,12 @@ mod tests {
             size: Some(Resolution::new(800, 600)),
             border: true,
         };
-        let opened: Box<dyn VideoSource> = Box::new(Frames);
-        share.sharing_mut().unwrap().switching =
-            Some(switched(window, Ok((opened, shared.clone()))));
+        let opened = OpenedSource {
+            video: Box::new(Frames),
+            shared: shared.clone(),
+            audio: None,
+        };
+        share.sharing_mut().unwrap().switching = Some(switched(window, Ok(opened)));
         assert!(!share.sharing().unwrap().can_switch(), "one at a time");
         share.poll();
         let live = share.sharing().unwrap();
@@ -1873,7 +2003,7 @@ mod tests {
     #[test]
     fn a_monitor_after_a_window_is_asked_first() {
         let mut share = Share::new(quiet());
-        let mut live = sharing(AudioChoice::System);
+        let mut live = sharing(AudioChoice::On);
         live.shared.kind = CaptureSource::Window;
         share.phase = Phase::Sharing(Box::new(live));
         let monitor = Choice {
@@ -1898,7 +2028,7 @@ mod tests {
     #[test]
     fn other_changes_are_not_asked() {
         let mut share = Share::new(quiet());
-        share.phase = Phase::Sharing(Box::new(sharing(AudioChoice::System)));
+        share.phase = Phase::Sharing(Box::new(sharing(AudioChoice::On)));
         for kind in [CaptureSource::Monitor, CaptureSource::Window] {
             share.pick_while_sharing(Choice {
                 kind,
@@ -1906,7 +2036,7 @@ mod tests {
             });
             assert_eq!(share.confirm, None, "from a monitor to {kind:?}");
         }
-        let mut live = sharing(AudioChoice::System);
+        let mut live = sharing(AudioChoice::On);
         live.shared.kind = CaptureSource::Window;
         share.phase = Phase::Sharing(Box::new(live));
         share.pick_while_sharing(Choice {
@@ -1916,17 +2046,115 @@ mod tests {
         assert_eq!(share.confirm, None, "from a window to another");
     }
 
+    fn chunk(at: u64) -> AudioChunk {
+        AudioChunk {
+            source: 0,
+            samples: vec![0.25; 4],
+            timestamp_us: at,
+        }
+    }
+
+    fn new_audio(chunks: Vec<AudioChunk>, plan: AudioPlan) -> NewAudio {
+        NewAudio {
+            silent: matches!(plan, AudioPlan::Silent(_)),
+            input: Box::new(ScriptedAudio::new(chunks)),
+            plan,
+        }
+    }
+
     #[test]
-    fn the_window_s_application_audio_keeps_the_source() {
+    fn the_audio_follows_the_source() {
         let mut share = Share::new(quiet());
-        share.phase = Phase::Sharing(Box::new(sharing(AudioChoice::App)));
-        assert!(!share.sharing().unwrap().can_switch());
-        share.switch(Choice::default());
-        assert!(share.sharing().unwrap().switching.is_none());
-        share.pick_while_sharing(Choice::default());
-        assert_eq!(share.confirm, None);
-        assert!(sharing(AudioChoice::System).can_switch());
-        assert!(sharing(AudioChoice::Off).can_switch());
+        let mut live = sharing(AudioChoice::On);
+        live.audio = Some(AudioPlan::SystemLoopback);
+        let (video_swap, _video) = mpsc::channel();
+        let (audio_swap, audio) = mpsc::channel();
+        live.switcher = Some(Switcher {
+            epoch: MediaEpoch::now(),
+            swap: video_swap,
+            audio: Some(audio_swap),
+        });
+        share.phase = Phase::Sharing(Box::new(live));
+        let window = Choice {
+            kind: CaptureSource::Window,
+            id: Some(SourceId(9)),
+        };
+        let opened = OpenedSource {
+            video: Box::new(Frames),
+            shared: Shared {
+                kind: CaptureSource::Window,
+                name: None,
+                size: None,
+                border: false,
+            },
+            audio: Some(new_audio(Vec::new(), AudioPlan::Process { process_id: 42 })),
+        };
+        share.sharing_mut().unwrap().switching = Some(switched(window, Ok(opened)));
+        share.poll();
+        let live = share.sharing().unwrap();
+        assert_eq!(live.audio, Some(AudioPlan::Process { process_id: 42 }));
+        assert!(
+            audio.try_recv().is_ok(),
+            "the new audio goes to the session"
+        );
+    }
+
+    #[test]
+    fn the_session_s_audio_takes_the_new_capture() {
+        let (swap_tx, swap) = mpsc::channel();
+        let mut input = AudioSwitch {
+            inner: Box::new(ScriptedAudio::new([chunk(10_000)])),
+            silent: false,
+            swap,
+        };
+        let wait = Duration::from_millis(1);
+        assert_eq!(input.recv_timeout(wait).unwrap().timestamp_us, 10_000);
+        swap_tx
+            .send(new_audio(vec![chunk(20_000)], AudioPlan::SystemLoopback))
+            .unwrap();
+        assert_eq!(input.recv_timeout(wait).unwrap().timestamp_us, 20_000);
+        swap_tx
+            .send(new_audio(
+                vec![chunk(30_000)],
+                AudioPlan::Silent(SilentReason::NoSink),
+            ))
+            .unwrap();
+        assert!(input.recv_timeout(wait).is_none(), "a silent capture waits");
+    }
+
+    #[test]
+    fn the_audio_is_kept_when_it_would_be_the_same() {
+        let window = |pid| WindowIdentity {
+            process_id: Some(pid),
+            app_id: None,
+        };
+        let system = AudioPlan::SystemLoopback;
+        let app = AudioPlan::Process { process_id: 7 };
+        let (monitor, win) = (CaptureSource::Monitor, CaptureSource::Window);
+        assert!(same_audio(monitor, None, &system, true));
+        assert!(
+            !same_audio(monitor, None, &app, true),
+            "a window to a monitor"
+        );
+        assert!(
+            same_audio(win, Some(&window(7)), &app, true),
+            "same application"
+        );
+        assert!(
+            !same_audio(win, Some(&window(8)), &app, true),
+            "another one"
+        );
+        assert!(
+            !same_audio(win, Some(&window(8)), &system, true),
+            "a monitor to a window"
+        );
+        assert!(
+            same_audio(win, Some(&window(8)), &system, false),
+            "no window audio here"
+        );
+        assert!(same_audio(win, None, &system, true), "an unknown owner");
+        let silent = AudioPlan::Silent(SilentReason::NoSink);
+        assert!(!same_audio(monitor, None, &silent, true), "tried again");
     }
 
     #[test]

@@ -23,13 +23,12 @@ use crate::token::Secret;
 
 const FILE_NAME: &str = "config.toml";
 
-/// What a shared window or monitor sends as audio.
+/// Whether the shared source sends audio. What it sends is chosen by
+/// itself: the system's for a monitor; for a window, its application's own
+/// where the system allows it, else the system's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AudioChoice {
-    /// The whole system's sound.
-    System,
-    /// Only the shared window's application, where the system allows it.
-    App,
+    On,
     Off,
 }
 
@@ -68,7 +67,7 @@ impl Default for Prefs {
             name: None,
             preset: Preset::P1080,
             frame_rate: FrameRate::Fps60,
-            audio: AudioChoice::System,
+            audio: AudioChoice::On,
             token_mode: TokenMode::Auto,
             fixed_token: None,
             volume: 80,
@@ -157,8 +156,9 @@ impl Prefs {
                 _ => d.frame_rate,
             },
             audio: match file.share.audio.as_deref() {
-                Some("system") => AudioChoice::System,
-                Some("app") => AudioChoice::App,
+                // "system" and "app" were saved before the choice was only
+                // on or off.
+                Some("on" | "system" | "app") => AudioChoice::On,
                 Some("off") => AudioChoice::Off,
                 _ => d.audio,
             },
@@ -197,8 +197,7 @@ impl Prefs {
                 fps: Some(u32::from(self.frame_rate.fps())),
                 audio: Some(
                     match self.audio {
-                        AudioChoice::System => "system",
-                        AudioChoice::App => "app",
+                        AudioChoice::On => "on",
                         AudioChoice::Off => "off",
                     }
                     .into(),
@@ -384,7 +383,7 @@ mod tests {
             name: Some("Ana".into()),
             preset: Preset::P720,
             frame_rate: FrameRate::Fps30,
-            audio: AudioChoice::App,
+            audio: AudioChoice::Off,
             token_mode: TokenMode::Fixed,
             fixed_token: Some(Secret::new("correct horse \"battery\" staple").unwrap()),
             volume: 35,
@@ -431,6 +430,19 @@ mod tests {
     fn native_from_an_older_file_becomes_1440p() {
         let p = Prefs::from_toml("[share]\nquality = \"native\"\n").unwrap();
         assert_eq!(p.preset, Preset::P1440);
+    }
+
+    #[test]
+    fn an_older_audio_choice_means_on() {
+        for (saved, choice) in [
+            ("system", AudioChoice::On),
+            ("app", AudioChoice::On),
+            ("on", AudioChoice::On),
+            ("off", AudioChoice::Off),
+        ] {
+            let p = Prefs::from_toml(&format!("[share]\naudio = \"{saved}\"\n")).unwrap();
+            assert_eq!(p.audio, choice, "{saved}");
+        }
     }
 
     #[test]
