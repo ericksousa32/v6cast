@@ -19,6 +19,7 @@ pub mod i18n;
 pub mod icons;
 pub mod invite;
 pub mod prefs;
+pub mod setup_preview;
 pub mod share;
 pub mod shell;
 pub mod theme;

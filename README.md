@@ -361,7 +361,12 @@ Windows, or none) and the invite card: the token is a new one for each session, 
 before the start, masked, with Show and Copy, so it can be sent ahead; it holds the address
 viewers connect to (the stable global IPv6 address of the active interface). Next to Start
 sharing is the UDP port to open, 47600. On Linux the preview shows only once sharing starts:
-the desktop's dialog picks the source then. Start sharing opens the capture, the audio, the
+the desktop's dialog picks the source then. On Windows the picked source is previewed before
+the start with a real capture, small (720p box) and slow (10 pictures a second), opened 250 ms
+after the pick settles and closed when the screen is left, the window is minimized or sharing
+starts (the session's capture waits for it to close). It shows what viewers will get, cursor
+included; for a window, Windows 10 draws its yellow border meanwhile. A capture that cannot open
+is tried again after 2 seconds, with the drawing shown in between. Start sharing opens the capture, the audio, the
 encoder and the network in the background; an error (the dialog closed, the window gone, a
 port in use) shows on the screen. While sharing, the header shows the time on air, Copy invite
 and Stop, and the screen shows:

@@ -270,9 +270,12 @@ impl App {
                     ui.set_width(width);
                     ui.spacing_mut().item_spacing.y = 6.0;
                     let kind = self.share.choice.kind;
+                    let live = self.share.setup_previewing();
+                    // Linux: the desktop's dialog picks the source at the start.
+                    let note = matches!(self.share.sources, Some(Sources::Dialog));
                     if width >= SETUP_PREVIEW.x + 24.0 + 280.0 {
                         ui.horizontal_top(|ui| {
-                            setup_preview(ui, t, kind, &name, SETUP_PREVIEW.x);
+                            setup_preview(ui, t, kind, &name, SETUP_PREVIEW.x, live, note);
                             ui.add_space(24.0);
                             let rest = ui.available_width();
                             ui.vertical(|ui| {
@@ -281,7 +284,7 @@ impl App {
                             });
                         });
                     } else {
-                        setup_preview(ui, t, kind, &name, width);
+                        setup_preview(ui, t, kind, &name, width, live, note);
                         ui.add_space(14.0);
                         self.setup_choices(ui, t, enabled);
                     }
@@ -1100,14 +1103,39 @@ fn thumbnail(ui: &Ui, rect: Rect, texture: &egui::TextureHandle) {
 
 /// The preview's frame before the start: a drawing of the source, its name,
 /// and a note under it. `width` wide, 16:9.
-fn setup_preview(ui: &mut Ui, t: &Strings, kind: CaptureSource, name: &str, width: f32) {
+///
+/// `live`: the preview capture has a picture (Windows), drawn in place of
+/// the drawing. `with_note`: say the preview comes with the start (Linux).
+fn setup_preview(
+    ui: &mut Ui,
+    t: &Strings,
+    kind: CaptureSource,
+    name: &str,
+    width: f32,
+    live: bool,
+    with_note: bool,
+) {
     ui.vertical(|ui| {
         ui.set_width(width);
         let size = vec2(width, width * 9.0 / 16.0);
         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-        screen_drawing(ui.painter(), rect, kind);
+        if live {
+            ui.painter().rect_filled(rect, 10.0, Color32::BLACK);
+            ui.painter()
+                .add(video::shape(rect.shrink(1.0), Layer::Preview));
+            ui.painter().rect_stroke(
+                rect,
+                10.0,
+                Stroke::new(1.0, theme::BORDER),
+                egui::StrokeKind::Inside,
+            );
+        } else {
+            screen_drawing(ui.painter(), rect, kind);
+        }
         badge(ui, rect.min + vec2(10.0, 10.0), name, rect.width() - 20.0);
-        note(ui, t.preview_note);
+        if with_note {
+            note(ui, t.preview_note);
+        }
     });
 }
 
