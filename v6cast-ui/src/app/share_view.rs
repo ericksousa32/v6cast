@@ -28,6 +28,7 @@ use crate::invite::{Invite, DEFAULT_PORT};
 use crate::prefs::{AudioChoice, TokenMode};
 use crate::share::{
     Choice, Happened, Phase, Plan, ShareFigures, ShareNotice, Sharing, Signal, Sources, ViewerRow,
+    SOURCES_EVERY,
 };
 use crate::theme;
 use crate::token::{Secret, TokenError};
@@ -104,14 +105,23 @@ impl App {
         self.screen == Screen::Share && !fullscreen
     }
 
-    /// The sources in the sidebar.
+    /// The sources in the sidebar. Before the start a click picks one;
+    /// while sharing it changes what is shared.
     pub(super) fn share_sources(&mut self, ui: &mut Ui, t: &Strings) {
-        if self.share.sources.is_none() {
-            self.share.load_sources();
+        if self.share.refresh_sources(Instant::now()) {
+            ui.ctx().request_repaint_after(SOURCES_EVERY);
         }
-        let locked = !matches!(self.share.phase, Phase::Setup);
+        let live = self.share.sharing();
+        let can_switch = live.is_some_and(Sharing::can_switch);
+        let app_audio = live.is_some_and(|s| s.plan.audio == AudioChoice::App);
+        let enabled = match &self.share.phase {
+            Phase::Setup => true,
+            Phase::Starting(_) => false,
+            Phase::Sharing(_) => can_switch,
+        };
+        // While sharing through the desktop's dialog, the kind shared.
+        let kind = live.map_or(self.share.choice.kind, |s| s.shared.kind);
         let mut picked = None;
-        let mut reload = false;
         ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -119,42 +129,51 @@ impl App {
                 match self.share.sources.as_ref() {
                     None => {}
                     Some(Sources::Dialog) => {
-                        for (kind, label, title) in [
+                        for (row_kind, label, title) in [
                             (CaptureSource::Monitor, t.monitor, t.monitors),
                             (CaptureSource::Window, t.window, t.windows),
                         ] {
                             section(ui, title);
-                            let selected = self.share.choice.kind == kind;
-                            if source_row(ui, kind, label, None, selected, !locked).clicked() {
-                                picked = Some(Choice { kind, id: None });
+                            let selected = kind == row_kind;
+                            if source_row(ui, row_kind, label, None, selected, enabled).clicked() {
+                                picked = Some(Choice {
+                                    kind: row_kind,
+                                    id: None,
+                                });
                             }
                         }
                         ui.add_space(12.0);
-                        note(ui, t.dialog_note);
+                        let text = if live.is_some() {
+                            t.switch_dialog_note
+                        } else {
+                            t.dialog_note
+                        };
+                        note(ui, text);
                     }
                     Some(Sources::Listed(list)) => {
                         let choice = self.share.choice;
-                        for (kind, title) in [
+                        for (row_kind, title) in [
                             (CaptureSource::Monitor, t.monitors),
                             (CaptureSource::Window, t.windows),
                         ] {
                             let entries: Vec<&SourceEntry> =
-                                list.iter().filter(|e| e.kind == kind).collect();
+                                list.iter().filter(|e| e.kind == row_kind).collect();
                             if entries.is_empty() {
                                 continue;
                             }
                             section(ui, title);
                             for entry in entries {
                                 let sub = entry_detail(t, entry);
+                                let selected = choice.is(entry);
                                 let response = source_row(
                                     ui,
                                     entry.kind,
                                     &entry.name,
                                     sub.as_deref(),
-                                    choice.is(entry),
-                                    !locked,
+                                    selected,
+                                    enabled,
                                 );
-                                if response.clicked() {
+                                if response.clicked() && !selected {
                                     picked = Some(Choice {
                                         kind: entry.kind,
                                         id: Some(entry.id),
@@ -162,22 +181,21 @@ impl App {
                                 }
                             }
                         }
-                        ui.add_space(12.0);
-                        reload = refresh_button(ui, t, !locked);
                     }
-                    Some(Sources::Failed) => {
-                        message_box(ui, t.sources_failed, true);
-                        ui.add_space(8.0);
-                        reload = refresh_button(ui, t, !locked);
-                    }
+                    Some(Sources::Failed) => message_box(ui, t.sources_failed, true),
+                }
+                if app_audio {
+                    ui.add_space(12.0);
+                    note(ui, t.switch_app_audio);
                 }
             });
         if let Some(choice) = picked {
-            self.share.choice = choice;
-            self.share.notice = None;
-        }
-        if reload {
-            self.share.load_sources();
+            if self.share.sharing().is_some() {
+                self.share.switch(choice);
+            } else {
+                self.share.choice = choice;
+                self.share.notice = None;
+            }
         }
     }
 
@@ -567,6 +585,31 @@ impl App {
         if no_address {
             warning(ui, t.no_address, None);
         }
+        if sharing.switching.is_some() {
+            let dialog = matches!(self.share.sources, Some(Sources::Dialog));
+            let mut cancel = false;
+            ui.add_space(4.0);
+            row(ui, 36.0, |ui| {
+                ui.add(egui::Spinner::new().size(16.0).color(theme::MUTED));
+                ui.label(if dialog {
+                    t.switching_dialog
+                } else {
+                    t.switching
+                });
+                ui.add_space(8.0);
+                cancel = secondary_button(ui, t.cancel).clicked();
+            });
+            if cancel {
+                self.share.cancel_switch();
+            }
+        }
+        if let Some(notice) = &self.share.notice {
+            ui.add_space(4.0);
+            message_box(ui, &share_notice_text(t, notice), true);
+        }
+        let Some(sharing) = self.share.sharing() else {
+            return;
+        };
         ui.add_space(10.0);
         figure_tiles(ui, t, figures, sharing);
         ui.add_space(12.0);
@@ -831,17 +874,6 @@ fn warning_icon(painter: &Painter, rect: Rect) {
     ));
     painter.line_segment([p(12.0, 10.0), p(12.0, 14.0)], stroke);
     painter.circle_filled(p(12.0, 17.0), 1.2 * rect.width() / 24.0, WARN_ICON);
-}
-
-fn refresh_button(ui: &mut Ui, t: &Strings, enabled: bool) -> bool {
-    ui.add_enabled(
-        enabled,
-        egui::Button::new(RichText::new(t.refresh).size(13.0))
-            .fill(theme::CARD)
-            .corner_radius(CornerRadius::same(8))
-            .min_size(vec2(ui.available_width(), 30.0)),
-    )
-    .clicked()
 }
 
 /// The line under a listed monitor or window.
@@ -1260,6 +1292,13 @@ pub(super) fn activity_text(t: &Strings, what: &Happened) -> String {
             .replace("{profile}", &profile_text((*preset, *rate))),
         Happened::Lowered { to, .. } => t.lowered.replace("{to}", &profile_text(*to)),
         Happened::NoEncoder(size) => t.no_encoder.replace("{size}", &size_text(*size)),
+        Happened::Switched(kind, name) => {
+            let source = name.as_deref().unwrap_or(match kind {
+                CaptureSource::Monitor => t.monitor,
+                CaptureSource::Window => t.window,
+            });
+            t.switched.replace("{source}", source)
+        }
     }
 }
 
