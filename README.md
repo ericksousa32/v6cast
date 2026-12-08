@@ -371,12 +371,15 @@ and Stop, and the screen shows:
 The source can be changed while sharing, from the sidebar: on Windows a click on another
 monitor or window, on Linux a click opens the desktop's dialog again (the old source is sent
 until the new one is picked; closing the dialog keeps it). The viewers stay connected and get
-a new stream, as when a shared window is resized. With the shared window's application audio
-(Windows) the source cannot be changed: that audio belongs to the first window.
+a new stream, as when a shared window is resized. Going from a window to a whole monitor asks
+first, since the viewers then see everything on it. With the shared window's application audio
+(Windows) the sources stay greyed out: that audio belongs to the first window.
 
 Stop sharing tells the viewers and ends the session; closing the window does the same and waits
-for it. If the capture ends by itself (the shared window closes, the desktop stops the sharing),
-the screen says so.
+for it. When the capture ends by itself the session ends too and the screen says so: the shared
+window closed (Windows Graphics Capture reports it; on Linux the PipeWire stream errors or
+disconnects), or the desktop ended the portal session (for instance from its own sharing
+indicator).
 
 **Watching.** The Watch screen takes the host's invite (or its address and token typed apart)
 and the name the host will see. Connecting runs in the background; when it fails, the form says

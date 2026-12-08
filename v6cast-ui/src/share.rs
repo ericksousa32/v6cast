@@ -936,6 +936,8 @@ pub struct Share {
     /// A listing of the sources on its way.
     listing: Option<Receiver<Sources>>,
     listed_at: Option<Instant>,
+    /// A monitor picked while a window is shared, waiting for a yes.
+    pub confirm: Option<Choice>,
 }
 
 impl Share {
@@ -953,6 +955,7 @@ impl Share {
             preview_stale: false,
             listing: None,
             listed_at: None,
+            confirm: None,
         }
     }
 
@@ -1041,6 +1044,30 @@ impl Share {
         sharing.switch_to(choice, notify);
     }
 
+    /// A source picked while sharing. From a window to a monitor the
+    /// screen asks first: the whole monitor shows more than the window did.
+    pub fn pick_while_sharing(&mut self, choice: Choice) {
+        let Some(sharing) = self.sharing() else {
+            return;
+        };
+        if !sharing.can_switch() {
+            return;
+        }
+        if sharing.shared.kind == CaptureSource::Window && choice.kind == CaptureSource::Monitor {
+            self.confirm = Some(choice);
+        } else {
+            self.confirm = None;
+            self.switch(choice);
+        }
+    }
+
+    /// The person said yes to sharing the monitor.
+    pub fn confirm_switch(&mut self) {
+        if let Some(choice) = self.confirm.take() {
+            self.switch(choice);
+        }
+    }
+
     /// Gives up opening another source: the current one goes on.
     pub fn cancel_switch(&mut self) {
         if let Phase::Sharing(sharing) = &mut self.phase {
@@ -1056,6 +1083,7 @@ impl Share {
             self.next_token = Secret::generate();
             // A notice about changing the source is over too.
             self.notice = None;
+            self.confirm = None;
         }
         // Dropping a Sharing stops its session in the background.
         self.phase = Phase::Setup;
@@ -1464,12 +1492,60 @@ mod tests {
     }
 
     #[test]
+    fn a_monitor_after_a_window_is_asked_first() {
+        let mut share = Share::new(quiet());
+        let mut live = sharing(AudioChoice::System);
+        live.shared.kind = CaptureSource::Window;
+        share.phase = Phase::Sharing(Box::new(live));
+        let monitor = Choice {
+            kind: CaptureSource::Monitor,
+            id: Some(SourceId(1)),
+        };
+        share.pick_while_sharing(monitor);
+        assert_eq!(share.confirm, Some(monitor), "asked, not switched yet");
+        share.confirm = None;
+        assert_eq!(share.confirm, None, "a no leaves the window");
+        share.pick_while_sharing(monitor);
+        share.confirm_switch();
+        assert_eq!(share.confirm, None, "a yes switches");
+        share.pick_while_sharing(monitor);
+        share.stop();
+        assert_eq!(
+            share.confirm, None,
+            "the end of the session drops the question"
+        );
+    }
+
+    #[test]
+    fn other_changes_are_not_asked() {
+        let mut share = Share::new(quiet());
+        share.phase = Phase::Sharing(Box::new(sharing(AudioChoice::System)));
+        for kind in [CaptureSource::Monitor, CaptureSource::Window] {
+            share.pick_while_sharing(Choice {
+                kind,
+                id: Some(SourceId(2)),
+            });
+            assert_eq!(share.confirm, None, "from a monitor to {kind:?}");
+        }
+        let mut live = sharing(AudioChoice::System);
+        live.shared.kind = CaptureSource::Window;
+        share.phase = Phase::Sharing(Box::new(live));
+        share.pick_while_sharing(Choice {
+            kind: CaptureSource::Window,
+            id: Some(SourceId(3)),
+        });
+        assert_eq!(share.confirm, None, "from a window to another");
+    }
+
+    #[test]
     fn the_window_s_application_audio_keeps_the_source() {
         let mut share = Share::new(quiet());
         share.phase = Phase::Sharing(Box::new(sharing(AudioChoice::App)));
         assert!(!share.sharing().unwrap().can_switch());
         share.switch(Choice::default());
         assert!(share.sharing().unwrap().switching.is_none());
+        share.pick_while_sharing(Choice::default());
+        assert_eq!(share.confirm, None);
         assert!(sharing(AudioChoice::System).can_switch());
         assert!(sharing(AudioChoice::Off).can_switch());
     }

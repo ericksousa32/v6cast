@@ -50,6 +50,8 @@ const SETUP_PREVIEW: egui::Vec2 = vec2(400.0, 225.0);
 const LIVE_PREVIEW_HEIGHT: f32 = 300.0;
 /// The viewers and activity panel while sharing.
 const PANEL_WIDTH: f32 = 240.0;
+/// Width of the question asked before sharing a whole monitor.
+const CONFIRM_WIDTH: f32 = 340.0;
 /// The width the preset and frame rate pickers need side by side.
 const SIDE_BY_SIDE: f32 = 360.0;
 /// A sidebar thumbnail.
@@ -113,7 +115,6 @@ impl App {
         }
         let live = self.share.sharing();
         let can_switch = live.is_some_and(Sharing::can_switch);
-        let app_audio = live.is_some_and(|s| s.plan.audio == AudioChoice::App);
         let enabled = match &self.share.phase {
             Phase::Setup => true,
             Phase::Starting(_) => false,
@@ -142,13 +143,10 @@ impl App {
                                 });
                             }
                         }
-                        ui.add_space(12.0);
-                        let text = if live.is_some() {
-                            t.switch_dialog_note
-                        } else {
-                            t.dialog_note
-                        };
-                        note(ui, text);
+                        if live.is_none() {
+                            ui.add_space(12.0);
+                            note(ui, t.dialog_note);
+                        }
                     }
                     Some(Sources::Listed(list)) => {
                         let choice = self.share.choice;
@@ -184,14 +182,10 @@ impl App {
                     }
                     Some(Sources::Failed) => message_box(ui, t.sources_failed, true),
                 }
-                if app_audio {
-                    ui.add_space(12.0);
-                    note(ui, t.switch_app_audio);
-                }
             });
         if let Some(choice) = picked {
             if self.share.sharing().is_some() {
-                self.share.switch(choice);
+                self.share.pick_while_sharing(choice);
             } else {
                 self.share.choice = choice;
                 self.share.notice = None;
@@ -529,6 +523,49 @@ impl App {
                 });
         });
         ui.allocate_rect(area, Sense::hover());
+        self.confirm_monitor(ui, t);
+    }
+
+    /// Asks before a shared window gives way to a whole monitor.
+    fn confirm_monitor(&mut self, ui: &mut Ui, t: &Strings) {
+        if self.share.confirm.is_none() {
+            return;
+        }
+        let mut answer = None;
+        let modal = egui::Modal::new(egui::Id::unique("confirm_monitor"))
+            .frame(
+                Frame::NONE
+                    .fill(theme::CARD)
+                    .stroke(Stroke::new(1.0, theme::BORDER))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::same(22)),
+            )
+            .show(ui.ctx(), |ui| {
+                ui.set_width(CONFIRM_WIDTH);
+                ui.spacing_mut().item_spacing.y = 8.0;
+                ui.label(RichText::new(t.confirm_monitor_title).font(theme::semibold(16.0)));
+                ui.add(
+                    egui::Label::new(RichText::new(t.confirm_monitor_text).color(theme::MUTED))
+                        .wrap(),
+                );
+                ui.add_space(10.0);
+                right_row(ui, 36.0, |ui| {
+                    if primary_button(ui, t.confirm_monitor, theme::ACCENT).clicked() {
+                        answer = Some(true);
+                    }
+                    if secondary_button(ui, t.cancel).clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+        if modal.should_close() && answer.is_none() {
+            answer = Some(false);
+        }
+        match answer {
+            Some(true) => self.share.confirm_switch(),
+            Some(false) => self.share.confirm = None,
+            None => {}
+        }
     }
 
     fn live_header(&mut self, ui: &mut Ui, t: &Strings) {

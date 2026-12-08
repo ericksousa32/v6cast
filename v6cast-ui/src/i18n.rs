@@ -154,10 +154,10 @@ strings! {
     windows,
     /// Under the two kinds, on Linux.
     dialog_note,
-    /// While sharing on Linux: a click asks the desktop's dialog again.
-    switch_dialog_note,
-    /// Why the source cannot be changed while sharing.
-    switch_app_audio,
+    /// Asked before a shared window gives way to a whole monitor.
+    confirm_monitor_title,
+    confirm_monitor_text,
+    confirm_monitor,
     switching,
     switching_dialog,
     /// `{source}` is the monitor or window now shared.
@@ -303,8 +303,9 @@ static EN: Strings = Strings {
     monitors: "Monitors",
     windows: "Windows",
     dialog_note: "Your desktop asks which one when you start.",
-    switch_dialog_note: "Click one to pick another source in the system's dialog: viewers stay connected.",
-    switch_app_audio: "To change the window while sharing, send the system's audio or none.",
+    confirm_monitor_title: "Share the whole monitor?",
+    confirm_monitor_text: "Viewers will see everything on the monitor, not only the window.",
+    confirm_monitor: "Share the monitor",
     switching: "Changing the source…",
     switching_dialog: "Pick the new source in the system's dialog.",
     switched: "Now sharing {source}",
@@ -442,8 +443,9 @@ static PT: Strings = Strings {
     monitors: "Monitores",
     windows: "Janelas",
     dialog_note: "O sistema pergunta qual quando você começar.",
-    switch_dialog_note: "Clique em um para escolher outra fonte na janela do sistema: os espectadores continuam conectados.",
-    switch_app_audio: "Para trocar de janela durante a transmissão, use o áudio do sistema ou desligue o áudio.",
+    confirm_monitor_title: "Compartilhar o monitor inteiro?",
+    confirm_monitor_text: "Os espectadores passarão a ver tudo o que estiver no monitor, não só a janela.",
+    confirm_monitor: "Compartilhar monitor",
     switching: "Trocando a fonte…",
     switching_dialog: "Escolha a nova fonte na janela do sistema.",
     switched: "Agora compartilhando {source}",
