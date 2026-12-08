@@ -47,6 +47,7 @@ use v6cast_runtime::{
 
 use crate::invite::Invite;
 use crate::prefs::AudioChoice;
+use crate::setup_preview::{self, Closing, SetupPreview, Step};
 use crate::token::Secret;
 use crate::watch::{Bitrate, Notify, Wake};
 
@@ -404,12 +405,17 @@ pub struct Starting {
 impl Starting {
     /// Starts sharing as `plan` says. `notify` wakes the window when the
     /// session starts or fails, and brings it the preview after that.
-    pub fn start(plan: Plan, generation: u64, notify: Notify) -> Self {
+    /// `after`: the preview's capture, closing; the session's opens once it
+    /// is closed.
+    pub fn start(plan: Plan, generation: u64, notify: Notify, after: Option<Closing>) -> Self {
         let (tx, result) = mpsc::sync_channel(1);
         let thread_plan = plan.clone();
         std::thread::Builder::new()
             .name("v6cast-share".into())
             .spawn(move || {
+                if let Some(after) = after {
+                    let _ = after.join();
+                }
                 let started = start(&thread_plan, generation, Arc::clone(&notify));
                 // Gone when the user cancelled: the session is dropped here,
                 // which stops it.
@@ -1025,6 +1031,12 @@ pub struct Share {
     thumbs_made: u64,
     /// A monitor picked while a window is shared, waiting for a yes.
     pub confirm: Option<Choice>,
+    /// The preview before the start (Windows).
+    pub setup_preview: Option<SetupPreview>,
+    /// The last preview's thread, closing its capture.
+    preview_closing: Option<Closing>,
+    /// The source the preview should show, and since when.
+    preview_target: Option<(Choice, Instant)>,
 }
 
 impl Share {
@@ -1045,6 +1057,9 @@ impl Share {
             thumbs: HashMap::new(),
             thumbs_made: 0,
             confirm: None,
+            setup_preview: None,
+            preview_closing: None,
+            preview_target: None,
         }
     }
 
@@ -1148,9 +1163,90 @@ impl Share {
         }
         self.notice = None;
         self.reveal = false;
+        // The session's capture opens once the preview's is closed.
+        self.close_setup_preview();
+        self.preview_target = None;
+        let after = self.preview_closing.take();
         let generation = self.next_generation;
         self.next_generation += 1;
-        self.phase = Phase::Starting(Starting::start(plan, generation, Arc::clone(&self.notify)));
+        self.phase = Phase::Starting(Starting::start(
+            plan,
+            generation,
+            Arc::clone(&self.notify),
+            after,
+        ));
+    }
+
+    /// Keeps the preview before the start in step with the screen
+    /// (`on_view`: the share screen shows and the window is not
+    /// minimized). Returns when to look again, while a pick settles or a
+    /// failed preview waits to be tried again.
+    pub fn keep_setup_preview(&mut self, on_view: bool, now: Instant) -> Option<Duration> {
+        let picked = match &self.sources {
+            Some(Sources::Listed(list)) => list.iter().find(|e| self.choice.is(e)),
+            _ => None,
+        };
+        let setup = matches!(self.phase, Phase::Setup);
+        let target = setup_preview::wanted(on_view, setup, picked).then_some(self.choice);
+        let mut again = None;
+        if let Some(preview) = &self.setup_preview {
+            let age = now.saturating_duration_since(preview.opened_at);
+            if Some(preview.choice) != target {
+                self.close_setup_preview();
+            } else if preview.ended() {
+                if age >= setup_preview::RETRY {
+                    self.close_setup_preview();
+                } else {
+                    again = Some(setup_preview::RETRY - age);
+                }
+            }
+        }
+        let Some(choice) = target else {
+            self.preview_target = None;
+            return None;
+        };
+        let since = match self.preview_target {
+            Some((c, at)) if c == choice => at,
+            _ => {
+                self.preview_target = Some((choice, now));
+                now
+            }
+        };
+        let running = self.setup_preview.as_ref().map(|p| p.choice);
+        match setup_preview::step(running, target, since, now) {
+            Step::Keep | Step::Close => again,
+            Step::Wait(after) => Some(after),
+            Step::Open => {
+                let generation = self.next_generation;
+                self.next_generation += 1;
+                self.setup_preview = Some(SetupPreview::start(
+                    choice,
+                    generation,
+                    Arc::clone(&self.notify),
+                    self.preview_closing.take(),
+                ));
+                None
+            }
+        }
+    }
+
+    /// Stops the preview before the start; its picture goes.
+    fn close_setup_preview(&mut self) {
+        if let Some(preview) = self.setup_preview.take() {
+            if preview.showing {
+                self.preview_stale = true;
+            }
+            if let Some(closing) = preview.stop() {
+                self.preview_closing = Some(closing);
+            }
+        }
+    }
+
+    /// The preview before the start has a picture on view.
+    pub fn setup_previewing(&self) -> bool {
+        self.setup_preview
+            .as_ref()
+            .is_some_and(|p| p.showing && !p.ended())
     }
 
     /// Changes what is shared to `choice`, when the session allows it.
@@ -1266,7 +1362,14 @@ impl Share {
     pub fn on_preview(&mut self, generation: u64) -> bool {
         match &mut self.phase {
             Phase::Sharing(s) => s.on_preview(generation),
-            _ => false,
+            Phase::Setup => match &mut self.setup_preview {
+                Some(preview) if preview.generation == generation => {
+                    preview.showing = true;
+                    true
+                }
+                _ => false,
+            },
+            Phase::Starting(_) => false,
         }
     }
 
@@ -1507,6 +1610,79 @@ mod tests {
         );
         assert_eq!(ids(&now.clone().in_order_of(None)), vec![13, 12, 10, 1]);
         assert_eq!(Sources::Dialog.in_order_of(Some(&before)), Sources::Dialog);
+    }
+
+    fn listed_share() -> Share {
+        let mut share = Share::new(quiet());
+        let mut minimized = entry(3, CaptureSource::Window, false);
+        minimized.minimized = true;
+        share.take_sources(
+            Sources::Listed(vec![
+                entry(1, CaptureSource::Monitor, true),
+                entry(2, CaptureSource::Window, false),
+                minimized,
+            ]),
+            Instant::now(),
+        );
+        share
+    }
+
+    #[test]
+    fn the_preview_waits_for_the_pick_to_settle() {
+        let mut share = listed_share();
+        let now = Instant::now();
+        assert_eq!(
+            share.keep_setup_preview(true, now),
+            Some(setup_preview::SETTLE)
+        );
+        assert!(share.setup_preview.is_none(), "not yet");
+        assert_eq!(share.keep_setup_preview(false, now), None, "another screen");
+        assert!(share.setup_preview.is_none());
+        share.choice = Choice {
+            kind: CaptureSource::Window,
+            id: Some(SourceId(3)),
+        };
+        assert_eq!(share.keep_setup_preview(true, now), None, "minimized");
+        assert!(share.setup_preview.is_none());
+    }
+
+    #[test]
+    fn the_preview_shows_its_own_pictures_and_follows_the_pick() {
+        let mut share = listed_share();
+        let now = Instant::now();
+        let monitor = share.choice;
+        share.setup_preview = Some(SetupPreview::idle(monitor, 5, false, now));
+        assert!(!share.on_preview(4), "an older preview's picture");
+        assert!(share.on_preview(5));
+        assert!(share.setup_previewing());
+        assert_eq!(share.keep_setup_preview(true, now), None, "kept");
+        assert!(share.setup_preview.is_some());
+        share.choice = Choice {
+            kind: CaptureSource::Window,
+            id: Some(SourceId(2)),
+        };
+        assert_eq!(
+            share.keep_setup_preview(true, now),
+            Some(setup_preview::SETTLE)
+        );
+        assert!(share.setup_preview.is_none(), "the old one closes at once");
+        assert!(share.take_preview_reset(), "and its picture goes");
+    }
+
+    #[test]
+    fn a_preview_that_ended_is_tried_again_later() {
+        let mut share = listed_share();
+        let now = Instant::now();
+        let monitor = share.choice;
+        share.setup_preview = Some(SetupPreview::idle(monitor, 5, true, now));
+        assert!(!share.setup_previewing());
+        assert_eq!(
+            share.keep_setup_preview(true, now + Duration::from_millis(500)),
+            Some(setup_preview::RETRY - Duration::from_millis(500))
+        );
+        assert!(share.setup_preview.is_some(), "waits before the retry");
+        assert_eq!(share.keep_setup_preview(false, now), None);
+        assert!(share.setup_preview.is_none(), "off screen: closed");
     }
 
     #[test]

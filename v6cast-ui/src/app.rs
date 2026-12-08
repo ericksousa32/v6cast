@@ -158,6 +158,13 @@ impl App {
         self.share.poll();
         let fullscreen = watch_view::is_fullscreen(ui.ctx());
         let on_view = self.share_on_view(fullscreen);
+        let minimized = ui.ctx().input(|i| i.viewport().minimized == Some(true));
+        if let Some(after) = self
+            .share
+            .keep_setup_preview(on_view && !minimized, Instant::now())
+        {
+            ui.ctx().request_repaint_after(after);
+        }
         if let Some(sharing) = self.share.sharing() {
             sharing.want_preview(on_view);
             // The figures and the viewers' list move on by themselves.
