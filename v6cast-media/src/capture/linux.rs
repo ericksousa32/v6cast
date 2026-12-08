@@ -5,10 +5,15 @@
 //! one Tokio runtime kept for the whole process ([`portal_runtime`]). Frames leave through a bounded channel; when the
 //! consumer is slow, new frames are dropped and counted rather than queued.
 //!
+//! When the shared window closes, or the desktop ends the portal session,
+//! the stream ends with [`CaptureError::NoSource`] and the consumer stops.
+//!
 //! Only shared-memory buffers in 4-byte RGB formats are negotiated, which every
 //! portal backend (GNOME, KDE, wlroots) supports.
 
+use std::cell::Cell;
 use std::os::fd::OwnedFd;
+use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
@@ -16,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
 use ashpd::desktop::PersistMode;
+use futures_util::StreamExt;
 use pipewire as pw;
 use pw::properties::properties;
 use pw::spa;
@@ -29,6 +35,9 @@ use crate::scale::Resolution;
 
 /// Frames buffered between the capture thread and the consumer.
 const QUEUE: usize = 4;
+
+/// What the consumer sees when the shared window or monitor goes away.
+const GONE: &str = "the shared window or monitor is gone";
 
 pub(super) struct Session {
     info: CaptureInfo,
@@ -224,12 +233,43 @@ fn capture_thread(
             return;
         }
     };
-    if let Err(e) = stream_frames(request, output, info, fd, &ready, frames, counters) {
+    // The desktop may end the session itself (the shared window closed, or
+    // the person stopped sharing from the desktop's own indicator).
+    let (gone_tx, gone_rx) = pw::channel::channel::<()>();
+    let session = Arc::new(session);
+    let watched = Arc::clone(&session);
+    let watch = runtime.spawn(async move {
+        match watched.receive_closed().await {
+            Ok(closed) => {
+                let mut closed = std::pin::pin!(closed);
+                if closed.next().await.is_some() {
+                    let _ = gone_tx.send(());
+                }
+            }
+            Err(e) => tracing::debug!("cannot watch the portal session: {e}"),
+        }
+    });
+    let opened = Opened {
+        info,
+        fd,
+        gone: gone_rx,
+    };
+    let streamed = stream_frames(request, output, opened, &ready, frames, counters);
+    watch.abort();
+    if let Err(e) = streamed {
         // Before `ready` was answered this reaches the caller; later errors end
         // the stream and the consumer sees `Closed`.
         let _ = ready.send(Err(e));
     }
     let _ = runtime.block_on(session.close());
+}
+
+/// What the portal handed over for one stream.
+struct Opened {
+    info: CaptureInfo,
+    fd: OwnedFd,
+    /// Says the desktop ended the portal session.
+    gone: pw::channel::Receiver<()>,
 }
 
 struct StreamState {
@@ -265,12 +305,12 @@ fn layout_for(format: VideoFormat) -> Option<PixelLayout> {
 fn stream_frames(
     request: CaptureRequest,
     output: Arc<Mutex<OutputSize>>,
-    info: CaptureInfo,
-    fd: OwnedFd,
+    opened: Opened,
     ready: &mpsc::Sender<Ready>,
     frames: SyncSender<Result<CapturedFrame, CaptureError>>,
     counters: Arc<CaptureCounters>,
 ) -> Result<(), CaptureError> {
+    let Opened { info, fd, gone } = opened;
     let pw_err = |e: pw::Error| CaptureError::PipeWire(e.to_string());
     pw::init();
     let mainloop = pw::main_loop::MainLoopRc::new(None).map_err(pw_err)?;
@@ -287,6 +327,8 @@ fn stream_frames(
     )
     .map_err(pw_err)?;
 
+    let ended = Rc::new(Cell::new(false));
+    let to_consumer = frames.clone();
     let state = StreamState {
         format: VideoInfoRaw::default(),
         layout: None,
@@ -298,8 +340,29 @@ fn stream_frames(
         frames,
         counters,
     };
+    let quit = mainloop.clone();
+    let ended_in_listener = Rc::clone(&ended);
     let _listener = stream
         .add_local_listener_with_user_data(state)
+        .state_changed(move |_, _, old, new| {
+            // The node goes away when the shared window closes: the stream
+            // errors, or drops back to unconnected after it had run.
+            let gone = match &new {
+                pw::stream::StreamState::Error(e) => {
+                    tracing::info!("capture stream error: {e}");
+                    true
+                }
+                pw::stream::StreamState::Unconnected => matches!(
+                    old,
+                    pw::stream::StreamState::Paused | pw::stream::StreamState::Streaming
+                ),
+                _ => false,
+            };
+            if gone {
+                ended_in_listener.set(true);
+                quit.quit();
+            }
+        })
         .param_changed(|_, state, id, param| {
             let Some(param) = param else { return };
             if id != spa::param::ParamType::Format.as_raw() {
@@ -406,11 +469,37 @@ fn stream_frames(
     let (stop_tx, stop_rx) = pw::channel::channel::<()>();
     let quit = mainloop.clone();
     let _stop = stop_rx.attach(mainloop.loop_(), move |()| quit.quit());
+    let quit = mainloop.clone();
+    let ended_by_desktop = Rc::clone(&ended);
+    let _gone = gone.attach(mainloop.loop_(), move |()| {
+        ended_by_desktop.set(true);
+        quit.quit();
+    });
     ready
         .send(Ok((info, stop_tx)))
         .map_err(|_| CaptureError::Closed)?;
     mainloop.run();
+    if ended.get() {
+        tracing::info!("the shared source is gone; ending the capture");
+        say_gone(&to_consumer);
+    }
     Ok(())
+}
+
+/// Tells the consumer that the source is gone. A full queue is waited on
+/// briefly; a consumer that is stopping (and so not reading) still sees the
+/// stream close.
+fn say_gone(frames: &SyncSender<Result<CapturedFrame, CaptureError>>) {
+    let mut message = Err(CaptureError::NoSource(GONE.into()));
+    for _ in 0..50 {
+        match frames.try_send(message) {
+            Ok(()) | Err(TrySendError::Disconnected(_)) => return,
+            Err(TrySendError::Full(back)) => {
+                message = back;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
 }
 
 /// EnumFormat parameter: raw video in BGRx, BGRA, RGBx or RGBA, any size up
