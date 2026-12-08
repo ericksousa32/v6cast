@@ -16,6 +16,8 @@ use crate::token::{Secret, TokenError};
 /// The port of `host` and `view` when none is given.
 pub const DEFAULT_PORT: u16 = 47600;
 const SCHEME: &str = "v6cast://";
+/// How many dots stand for the hidden part of an invite, whatever its length.
+const MASKED_LENGTH: usize = 40;
 
 /// An invite to a host. `Debug` never shows the token.
 #[derive(Clone, PartialEq, Eq)]
@@ -50,9 +52,10 @@ impl Invite {
         format!("{}#{}", self.address_part(), encode(self.token.expose()))
     }
 
-    /// The invite with the token hidden, to show on screen.
+    /// The invite hidden but for its scheme, to show on screen: neither
+    /// the address nor the token, nor their lengths, can be read from it.
     pub fn to_masked_text(&self) -> String {
-        format!("{}#{}", self.address_part(), self.token.masked())
+        format!("{SCHEME}{}", "•".repeat(MASKED_LENGTH))
     }
 
     fn address_part(&self) -> String {
@@ -184,17 +187,19 @@ mod tests {
     }
 
     #[test]
-    fn the_masked_invite_hides_the_token() {
-        let invite = Invite::new(
+    fn the_masked_invite_hides_the_address_and_the_token() {
+        let short = Invite::new(
             addr("[2001:db8::1]:47600"),
             secret("Abcd-2345-Efgh-6789-Jkmn"),
         );
-        let masked = invite.to_masked_text();
-        assert_eq!(
-            masked,
-            "v6cast://[2001:db8::1]:47600#••••-••••-••••-••••-••••"
+        let long = Invite::new(
+            addr("[2001:db8:aaaa:bbbb:cccc:dddd:eeee:ffff]:5000"),
+            secret(&"x".repeat(64)),
         );
-        assert!(!format!("{invite:?}").contains("Abcd"));
+        let masked = short.to_masked_text();
+        assert_eq!(masked, format!("v6cast://{}", "•".repeat(40)));
+        assert_eq!(long.to_masked_text(), masked);
+        assert!(!format!("{short:?}").contains("Abcd"));
     }
 
     #[test]

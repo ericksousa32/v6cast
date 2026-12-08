@@ -36,14 +36,6 @@ impl Secret {
     pub fn expose(&self) -> &str {
         &self.0
     }
-
-    /// The token with every character hidden, keeping the dashes.
-    pub fn masked(&self) -> String {
-        self.0
-            .chars()
-            .map(|c| if c == '-' { '-' } else { '•' })
-            .collect()
-    }
 }
 
 impl fmt::Debug for Secret {
@@ -143,9 +135,5 @@ mod tests {
     fn the_secret_never_shows_in_debug() {
         let t = Secret::new("a very secret token").unwrap();
         assert_eq!(format!("{t:?}"), "Secret(..)");
-        assert_eq!(
-            Secret::new("abcd-efgh-ijkl-mnop").unwrap().masked(),
-            "••••-••••-••••-••••"
-        );
     }
 }

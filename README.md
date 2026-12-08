@@ -362,7 +362,8 @@ and a window its application's, or the system's where that cannot be taken apart
 and on Windows 10 before build 20348; a window whose application plays nothing stays silent)
 and the invite card: the token is a new one for each session, or a fixed one
 (typed, or made and saved on this computer) so an invite can be used again. The invite is ready
-before the start, masked, with Show and Copy, so it can be sent ahead; it holds the address
+before the start, masked (only `v6cast://` shows: neither the address nor the token), with Show
+and Copy, so it can be sent ahead; it holds the address
 viewers connect to (the stable global IPv6 address of the active interface). Next to Start
 sharing is the UDP port to open, 47600. On Linux the preview shows only once sharing starts:
 the desktop's dialog picks the source then. On Windows the picked source is previewed before
