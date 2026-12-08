@@ -13,11 +13,17 @@
 //! it). A window that changes size gets the pool recreated at the new size;
 //! a minimized window sends nothing until it is restored, and the host
 //! repeats its last frame meanwhile.
+//!
+//! The capture ends when the window is gone. Windows says so with the
+//! item's `Closed` event, but not for every window, and an application
+//! closed to the tray (a chat or game launcher) only hides its window: so
+//! the window is also looked at on every turn, and the capture ends once it
+//! no longer exists or has been hidden for [`HIDDEN_FOR`].
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::core::{IInspectable, Interface, HSTRING};
 use windows::Foundation::Metadata::ApiInformation;
@@ -42,6 +48,7 @@ use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+use windows::Win32::UI::WindowsAndMessaging::{IsWindow, IsWindowVisible};
 
 use super::{bgra, read_mapped, win_error, Ready, Sink, Staging};
 use crate::capture::{CaptureError, CaptureInfo};
@@ -56,6 +63,45 @@ const FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
 pub(super) enum Target {
     Window(HWND),
     Monitor(HMONITOR),
+}
+
+/// How long a shared window may stay hidden before the capture ends: long
+/// enough for an application that hides a window for a moment while it
+/// redraws it, short enough that one closed to the tray ends the sharing.
+const HIDDEN_FOR: Duration = Duration::from_millis(1500);
+
+/// Watches a shared window: gone once it no longer exists, or once it has
+/// stayed hidden for [`HIDDEN_FOR`]. A minimized window is still visible.
+#[derive(Default)]
+struct WindowWatch {
+    hidden_since: Option<Instant>,
+}
+
+impl WindowWatch {
+    fn gone(&mut self, exists: bool, visible: bool, now: Instant) -> bool {
+        if !exists {
+            return true;
+        }
+        if visible {
+            self.hidden_since = None;
+            return false;
+        }
+        let since = *self.hidden_since.get_or_insert(now);
+        now.saturating_duration_since(since) >= HIDDEN_FOR
+    }
+
+    /// Looks at `window` now.
+    fn window_gone(&mut self, window: HWND) -> bool {
+        // SAFETY: plain queries on a window handle; a stale handle is
+        // answered with false, not an error.
+        let (exists, visible) = unsafe {
+            (
+                IsWindow(Some(window)).as_bool(),
+                IsWindowVisible(window).as_bool(),
+            )
+        };
+        self.gone(exists, visible, Instant::now())
+    }
 }
 
 fn item_for(target: &Target) -> Result<GraphicsCaptureItem, CaptureError> {
@@ -205,11 +251,17 @@ pub(super) fn run(
     let mut staging = Staging::default();
     // The newest frame, copied to the staging texture, until it is sent.
     let mut held: Option<Held> = None;
+    let window = match target {
+        Target::Window(window) => Some(window),
+        Target::Monitor(_) => None,
+    };
+    let mut watch = WindowWatch::default();
     let result = loop {
         if stop.load(Ordering::Relaxed) {
             break Ok(());
         }
-        if closed.load(Ordering::Relaxed) {
+        let window_gone = window.is_some_and(|w| watch.window_gone(w));
+        if closed.load(Ordering::Relaxed) || window_gone {
             break Err(CaptureError::NoSource(
                 "the captured window or monitor is gone".into(),
             ));
@@ -353,4 +405,26 @@ fn copy_frame(
     // each.
     unsafe { context.CopySubresourceRegion(&target, 0, 0, 0, 0, &texture, 0, Some(&region)) };
     Ok((content, Some((target, size))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_window_is_gone_once_destroyed_or_hidden_for_a_while() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut watch = WindowWatch::default();
+        assert!(!watch.gone(true, true, at(0)));
+        assert!(!watch.gone(true, false, at(100)), "hidden for a moment");
+        assert!(!watch.gone(true, true, at(200)), "shown again");
+        assert!(!watch.gone(true, false, at(300)));
+        assert!(!watch.gone(true, false, at(1700)));
+        assert!(watch.gone(true, false, at(1800)), "closed to the tray");
+        assert!(
+            WindowWatch::default().gone(false, false, at(0)),
+            "destroyed"
+        );
+    }
 }
