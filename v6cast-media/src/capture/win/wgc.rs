@@ -194,7 +194,8 @@ fn resolution(size: SizeInt32) -> Option<Resolution> {
 }
 
 /// Captures `target` until `stop` is set or the source is gone. Answers
-/// `ready` once the capture runs.
+/// `ready` once the capture runs; an error after that is handed to the
+/// consumer here, as the stream's last item.
 pub(super) fn run(
     target: Target,
     mut info: CaptureInfo,
@@ -264,7 +265,13 @@ pub(super) fn run(
             break Ok(());
         }
         let window_gone = window.is_some_and(|w| watch.window_gone(w));
-        if closed.load(Ordering::Relaxed) || window_gone {
+        let item_closed = closed.load(Ordering::Relaxed);
+        if item_closed || window_gone {
+            tracing::info!(
+                item_closed,
+                window_gone,
+                "the captured window or monitor is gone"
+            );
             break Err(CaptureError::NoSource(
                 "the captured window or monitor is gone".into(),
             ));
@@ -325,6 +332,15 @@ pub(super) fn run(
                 }
             }
         }
+    };
+    // The consumer learns why the capture ends before the session is
+    // closed, which waits on Windows: the sharing ends at once.
+    let result = match result {
+        Err(e) => {
+            sink.fail(e);
+            Ok(())
+        }
+        ok => ok,
     };
     if let Some(h) = held {
         let _ = h.frame.Close();
