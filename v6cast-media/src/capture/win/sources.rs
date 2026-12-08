@@ -64,6 +64,25 @@ pub(super) fn hwnd(id: SourceId) -> HWND {
     HWND(id.0 as usize as *mut c_void)
 }
 
+/// Whether the desktop window manager keeps `window` out of sight while it
+/// exists and is "visible": on another virtual desktop, a suspended Store
+/// app, or a window its application keeps for later (File Explorer's,
+/// once closed).
+pub(super) fn is_cloaked(window: HWND) -> bool {
+    let mut cloaked = 0u32;
+    // SAFETY: `cloaked` is a u32 the size passed; a stale handle is an
+    // error, not a fault.
+    let read = unsafe {
+        DwmGetWindowAttribute(
+            window,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut c_void,
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+    read.is_ok() && cloaked != 0
+}
+
 fn wide_to_string(raw: &[u16]) -> String {
     let end = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
     String::from_utf16_lossy(&raw[..end])
@@ -243,16 +262,7 @@ fn windows() -> Vec<SourceEntry> {
                 if GetWindowLongW(window, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0 {
                     return None;
                 }
-                let mut cloaked = 0u32;
-                if DwmGetWindowAttribute(
-                    window,
-                    DWMWA_CLOAKED,
-                    &mut cloaked as *mut u32 as *mut c_void,
-                    std::mem::size_of::<u32>() as u32,
-                )
-                .is_ok()
-                    && cloaked != 0
-                {
+                if is_cloaked(window) {
                     return None;
                 }
                 let mut title = vec![0u16; GetWindowTextLengthW(window) as usize + 1];

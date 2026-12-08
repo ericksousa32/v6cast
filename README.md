@@ -546,7 +546,8 @@ screen; a window with Windows Graphics Capture, around which Windows 10 draws a 
 open, falls back to Windows Graphics Capture, and the host says so. The picture is black while
 Windows shows a UAC prompt or the lock screen, and for video protected against copying; a
 minimized window sends nothing until it is restored. A shared window that closes, or that its
-application hides for more than 1.5 seconds (closed to the tray), ends the sharing. Windows
+application hides for more than 1.5 seconds (closed to the tray; File Explorer keeps closed
+windows, cloaked), ends the sharing. Windows
 sends a frame for every screen
 update and pointer move, often over 200 a second; the host reads and converts only the newest
 image when a frame is due, so the capture costs CPU for the frames it sends. The host encodes

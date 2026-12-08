@@ -15,10 +15,11 @@
 //! repeats its last frame meanwhile.
 //!
 //! The capture ends when the window is gone. Windows says so with the
-//! item's `Closed` event, but not for every window, and an application
-//! closed to the tray (a chat or game launcher) only hides its window: so
-//! the window is also looked at on every turn, and the capture ends once it
-//! no longer exists or has been hidden for [`HIDDEN_FOR`].
+//! item's `Closed` event, but not for every window: an application closed
+//! to the tray (a chat or game launcher) only hides its window, and File
+//! Explorer keeps a closed window, cloaked, to use again. So the window is
+//! also looked at on every turn, and the capture ends once it no longer
+//! exists or has been hidden or cloaked for [`HIDDEN_FOR`].
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -65,24 +66,25 @@ pub(super) enum Target {
     Monitor(HMONITOR),
 }
 
-/// How long a shared window may stay hidden before the capture ends: long
+/// How long a shared window may stay out of sight before the capture ends: long
 /// enough for an application that hides a window for a moment while it
 /// redraws it, short enough that one closed to the tray ends the sharing.
 const HIDDEN_FOR: Duration = Duration::from_millis(1500);
 
 /// Watches a shared window: gone once it no longer exists, or once it has
-/// stayed hidden for [`HIDDEN_FOR`]. A minimized window is still visible.
+/// stayed out of sight (hidden or cloaked) for [`HIDDEN_FOR`]. A minimized
+/// window is still in sight.
 #[derive(Default)]
 struct WindowWatch {
     hidden_since: Option<Instant>,
 }
 
 impl WindowWatch {
-    fn gone(&mut self, exists: bool, visible: bool, now: Instant) -> bool {
+    fn gone(&mut self, exists: bool, in_sight: bool, now: Instant) -> bool {
         if !exists {
             return true;
         }
-        if visible {
+        if in_sight {
             self.hidden_since = None;
             return false;
         }
@@ -100,7 +102,8 @@ impl WindowWatch {
                 IsWindowVisible(window).as_bool(),
             )
         };
-        self.gone(exists, visible, Instant::now())
+        let in_sight = visible && !super::sources::is_cloaked(window);
+        self.gone(exists, in_sight, Instant::now())
     }
 }
 
