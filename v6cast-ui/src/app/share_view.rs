@@ -38,9 +38,6 @@ use crate::video::{self, Layer};
 const COPIED_FOR: Duration = Duration::from_secs(2);
 /// How often the figures are drawn again while sharing.
 pub(super) const FIGURES_EVERY: Duration = Duration::from_millis(500);
-/// Whether a shared window can send its application's audio alone: on
-/// Linux a window is not tied to its application, so the system's is sent.
-const APP_AUDIO: bool = !cfg!(target_os = "linux");
 /// The widest the screen before the start gets.
 const SETUP_WIDTH: f32 = 900.0;
 /// The preview's frame before the start.
@@ -315,16 +312,6 @@ impl App {
                 self.prefs.get_mut().audio = choice;
             }
         });
-        if audio == AudioChoice::On {
-            note(
-                ui,
-                if APP_AUDIO {
-                    t.audio_note
-                } else {
-                    t.audio_note_system
-                },
-            );
-        }
     }
 
     /// The token of the next session and the invite that carries it, or
@@ -1119,6 +1106,7 @@ fn setup_preview(
             ui.painter().rect_filled(rect, 10.0, Color32::BLACK);
             ui.painter()
                 .add(video::shape(rect.shrink(1.0), Layer::Preview));
+            round_corners(ui.painter(), rect, 10.0, theme::MAIN);
             ui.painter().rect_stroke(
                 rect,
                 10.0,
@@ -1133,6 +1121,42 @@ fn setup_preview(
             note(ui, t.preview_note);
         }
     });
+}
+
+/// Paints `color` over the four corners of `rect` outside a rounding of
+/// `radius`: the video is drawn square by the GPU, so its corners would
+/// stick out of the rounded frame. The frame's stroke, drawn after, covers
+/// the seam.
+fn round_corners(painter: &egui::Painter, rect: Rect, radius: f32, color: Color32) {
+    const STEPS: usize = 8;
+    let mut mesh = egui::Mesh::default();
+    let corners = [
+        (rect.left_top(), vec2(radius, radius), std::f32::consts::PI),
+        (
+            rect.right_top(),
+            vec2(-radius, radius),
+            1.5 * std::f32::consts::PI,
+        ),
+        (rect.right_bottom(), vec2(-radius, -radius), 0.0),
+        (
+            rect.left_bottom(),
+            vec2(radius, -radius),
+            0.5 * std::f32::consts::PI,
+        ),
+    ];
+    for (corner, to_centre, start) in corners {
+        let centre = corner + to_centre;
+        let tip = mesh.vertices.len() as u32;
+        mesh.colored_vertex(corner, color);
+        for step in 0..=STEPS {
+            let angle = start + std::f32::consts::FRAC_PI_2 * step as f32 / STEPS as f32;
+            mesh.colored_vertex(centre + radius * vec2(angle.cos(), angle.sin()), color);
+        }
+        for step in 0..STEPS as u32 {
+            mesh.add_triangle(tip, tip + 1 + step, tip + 2 + step);
+        }
+    }
+    painter.add(mesh);
 }
 
 /// A dark label over a picture, at `at`, at most `max` wide.
@@ -1182,6 +1206,7 @@ fn live_preview(ui: &mut Ui, t: &Strings, previewing: bool) {
             theme::MUTED,
         );
     }
+    round_corners(ui.painter(), rect, 10.0, theme::MAIN);
     ui.painter().rect_stroke(
         rect,
         10.0,
