@@ -13,7 +13,10 @@
 //!
 //! On Windows the monitors and windows are listed again every
 //! [`SOURCES_EVERY`] on a thread of their own, keeping the order they
-//! appeared in. While sharing, the source can be changed: the new capture
+//! appeared in. The same thread makes their thumbnails within
+//! [`THUMBS_BUDGET`] a round: the picked source and the monitors each time,
+//! the other windows every [`THUMBS_EVERY`] ([`thumbs_due`]). The pictures
+//! stay in memory only. While sharing, the source can be changed: the new capture
 //! opens on a thread (on Linux the desktop's dialog asks again, while the
 //! old one goes on) and then replaces the old one under the encoder, which
 //! starts a new stream as for a resized window. The viewers stay connected.
@@ -27,8 +30,8 @@ use std::time::{Duration, Instant};
 
 use v6cast_media::audio::{window_identity, AudioCapture, AudioPlan};
 use v6cast_media::capture::{
-    list_sources, CaptureError, CaptureRequest, CaptureSource, CapturedFrame, MediaEpoch,
-    OutputSize, ScreenCapture, SourceEntry, SourceId,
+    list_sources, thumbnail, CaptureError, CaptureRequest, CaptureSource, CapturedFrame,
+    MediaEpoch, OutputSize, ScreenCapture, SourceEntry, SourceId, Thumbnail,
 };
 use v6cast_media::codec::BackendPreference;
 use v6cast_media::{Backend, Resolution};
@@ -53,6 +56,14 @@ pub const PREVIEW_EVERY: Duration = Duration::from_millis(100);
 pub const ACTIVITY_LINES: usize = 50;
 /// How often the monitors and windows are listed again (Windows).
 pub const SOURCES_EVERY: Duration = Duration::from_secs(2);
+/// The size thumbnails are made at: twice the list's, sharp on a HiDPI
+/// screen.
+pub const THUMB_SIZE: Resolution = Resolution::new(112, 68);
+/// How often a window that is not picked gets a new thumbnail.
+pub const THUMBS_EVERY: Duration = Duration::from_secs(6);
+/// The time one listing round may spend on thumbnails; the rest waits for
+/// the next round.
+pub const THUMBS_BUDGET: Duration = Duration::from_millis(150);
 /// How often the address viewers connect to is looked up again.
 const ADDRESS_EVERY: Duration = Duration::from_secs(5);
 /// The host's name when the user has none.
@@ -101,6 +112,26 @@ impl Sources {
         Sources::Listed(list)
     }
 
+    /// Lists the sources and makes the thumbnails due (see [`thumbs_due`]),
+    /// on the listing thread.
+    fn load_with_thumbs(made: &HashMap<ThumbKey, Instant>, picked: Choice) -> Listing {
+        let sources = Self::load();
+        let mut thumbs = Vec::new();
+        if let Sources::Listed(list) = &sources {
+            let started = Instant::now();
+            for entry in thumbs_due(list, made, picked, started) {
+                if started.elapsed() >= THUMBS_BUDGET {
+                    break;
+                }
+                // A failure (the source just closed) leaves the drawing, and
+                // the next try waits as for a picture.
+                let picture = thumbnail(entry, THUMB_SIZE).unwrap_or(None);
+                thumbs.push((key_of(entry), picture));
+            }
+        }
+        Listing { sources, thumbs }
+    }
+
     /// Asks the system.
     pub fn load() -> Self {
         match list_sources() {
@@ -112,6 +143,58 @@ impl Sources {
             }
         }
     }
+}
+
+/// A listed source, for its thumbnail.
+pub type ThumbKey = (CaptureSource, SourceId);
+
+fn key_of(entry: &SourceEntry) -> ThumbKey {
+    (entry.kind, entry.id)
+}
+
+/// A source's last thumbnail.
+#[derive(Clone, Debug)]
+pub struct Thumb {
+    /// `None`: nothing to show (a minimized window, an all-black picture).
+    pub picture: Option<Arc<Thumbnail>>,
+    /// Changes with each new picture, for the window's textures.
+    pub version: u64,
+    made: Instant,
+}
+
+/// What a listing round brings back.
+struct Listing {
+    sources: Sources,
+    thumbs: Vec<(ThumbKey, Option<Thumbnail>)>,
+}
+
+/// The sources to make a thumbnail of, in order: the picked one, the
+/// monitors, those that have none yet, then the windows whose picture is
+/// older than [`THUMBS_EVERY`], oldest first.
+pub fn thumbs_due<'a>(
+    list: &'a [SourceEntry],
+    made: &HashMap<ThumbKey, Instant>,
+    picked: Choice,
+    now: Instant,
+) -> Vec<&'a SourceEntry> {
+    let age = |e: &SourceEntry| {
+        made.get(&key_of(e))
+            .map(|at| now.saturating_duration_since(*at))
+    };
+    let rank = |e: &SourceEntry| match age(e) {
+        _ if picked.is(e) => Some((0, Duration::ZERO)),
+        _ if e.kind == CaptureSource::Monitor => Some((1, Duration::ZERO)),
+        None => Some((2, Duration::ZERO)),
+        Some(age) if age >= THUMBS_EVERY => Some((3, Duration::MAX - age)),
+        Some(_) => None,
+    };
+    let mut due: Vec<(&SourceEntry, (u8, Duration))> = list
+        .iter()
+        .filter_map(|e| rank(e).map(|r| (e, r)))
+        .collect();
+    // Stable: equal ranks keep the list's order.
+    due.sort_by_key(|(_, r)| *r);
+    due.into_iter().map(|(e, _)| e).collect()
 }
 
 /// What the user picked to share.
@@ -935,8 +1018,11 @@ pub struct Share {
     /// The preview on the GPU belongs to a session that is over.
     preview_stale: bool,
     /// A listing of the sources on its way.
-    listing: Option<Receiver<Sources>>,
+    listing: Option<Receiver<Listing>>,
     listed_at: Option<Instant>,
+    /// The listed sources' thumbnails (Windows).
+    pub thumbs: HashMap<ThumbKey, Thumb>,
+    thumbs_made: u64,
     /// A monitor picked while a window is shared, waiting for a yes.
     pub confirm: Option<Choice>,
 }
@@ -956,6 +1042,8 @@ impl Share {
             preview_stale: false,
             listing: None,
             listed_at: None,
+            thumbs: HashMap::new(),
+            thumbs_made: 0,
             confirm: None,
         }
     }
@@ -972,12 +1060,15 @@ impl Share {
     pub fn refresh_sources(&mut self, now: Instant) -> bool {
         if self.sources.is_none() {
             self.load_sources();
+            // The thumbnails come with the next round: at once.
+            self.listed_at = None;
         }
         if let Some(listing) = &self.listing {
             match listing.try_recv() {
-                Ok(sources) => {
+                Ok(listing) => {
                     self.listing = None;
-                    self.take_sources(sources, now);
+                    self.take_sources(listing.sources, now);
+                    self.take_thumbs(listing.thumbs, now);
                 }
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => self.listing = None,
@@ -992,10 +1083,13 @@ impl Share {
         if due && self.listing.is_none() {
             let (tx, rx) = mpsc::sync_channel(1);
             let notify = Arc::clone(&self.notify);
+            let made: HashMap<ThumbKey, Instant> =
+                self.thumbs.iter().map(|(k, t)| (*k, t.made)).collect();
+            let picked = self.choice;
             let spawned = std::thread::Builder::new()
                 .name("v6cast-sources".into())
                 .spawn(move || {
-                    let _ = tx.send(Sources::load());
+                    let _ = tx.send(Sources::load_with_thumbs(&made, picked));
                     notify(Wake::Redraw);
                 });
             if spawned.is_ok() {
@@ -1016,8 +1110,35 @@ impl Share {
         if self.choice != before && matches!(self.phase, Phase::Setup) {
             self.notice = Some(ShareNotice::SourceGone);
         }
+        if let Sources::Listed(list) = &sources {
+            self.thumbs
+                .retain(|key, _| list.iter().any(|e| key_of(e) == *key));
+        } else {
+            self.thumbs.clear();
+        }
         self.sources = Some(sources);
         self.listed_at = Some(now);
+    }
+
+    /// Keeps the new thumbnails of a listing round.
+    fn take_thumbs(&mut self, thumbs: Vec<(ThumbKey, Option<Thumbnail>)>, now: Instant) {
+        let Some(Sources::Listed(list)) = &self.sources else {
+            return;
+        };
+        for (key, picture) in thumbs {
+            if !list.iter().any(|e| key_of(e) == key) {
+                continue;
+            }
+            self.thumbs_made += 1;
+            self.thumbs.insert(
+                key,
+                Thumb {
+                    picture: picture.map(Arc::new),
+                    version: self.thumbs_made,
+                    made: now,
+                },
+            );
+        }
     }
 
     /// Starts sharing; `plan.choice` is the screen's choice.
@@ -1386,6 +1507,86 @@ mod tests {
         );
         assert_eq!(ids(&now.clone().in_order_of(None)), vec![13, 12, 10, 1]);
         assert_eq!(Sources::Dialog.in_order_of(Some(&before)), Sources::Dialog);
+    }
+
+    #[test]
+    fn thumbnails_go_by_need_then_by_age() {
+        let now = Instant::now();
+        let window = |id| entry(id, CaptureSource::Window, false);
+        let list = vec![
+            entry(1, CaptureSource::Monitor, true),
+            entry(2, CaptureSource::Monitor, false),
+            window(10),
+            window(11),
+            window(12),
+            window(13),
+            window(14),
+        ];
+        let made: HashMap<ThumbKey, Instant> = [
+            (CaptureSource::Monitor, 1, Duration::ZERO),
+            (CaptureSource::Monitor, 2, Duration::ZERO),
+            (CaptureSource::Window, 10, Duration::from_secs(1)),
+            (CaptureSource::Window, 11, Duration::from_secs(7)),
+            (CaptureSource::Window, 12, Duration::from_secs(20)),
+            (CaptureSource::Window, 14, Duration::from_secs(1)),
+        ]
+        .into_iter()
+        .map(|(kind, id, age)| ((kind, SourceId(id)), now - age))
+        .collect();
+        let picked = Choice {
+            kind: CaptureSource::Window,
+            id: Some(SourceId(14)),
+        };
+        let ids: Vec<u64> = thumbs_due(&list, &made, picked, now)
+            .iter()
+            .map(|e| e.id.0)
+            .collect();
+        // The picked window, the monitors, the one without a picture, then
+        // the stale ones oldest first; 10 is fresh.
+        assert_eq!(ids, vec![14, 1, 2, 13, 12, 11]);
+    }
+
+    #[test]
+    fn thumbnails_follow_the_list() {
+        let mut share = Share::new(quiet());
+        let now = Instant::now();
+        let list = |ids: &[u64]| {
+            Sources::Listed(
+                ids.iter()
+                    .map(|&id| entry(id, CaptureSource::Window, false))
+                    .collect(),
+            )
+        };
+        let picture = || {
+            Some(Thumbnail {
+                size: Resolution::new(1, 1),
+                rgba: vec![1, 2, 3, 255],
+            })
+        };
+        let key = |id| (CaptureSource::Window, SourceId(id));
+        share.take_sources(list(&[10, 11]), now);
+        share.take_thumbs(
+            vec![(key(10), picture()), (key(11), None), (key(99), picture())],
+            now,
+        );
+        assert_eq!(share.thumbs.len(), 2, "not for a source that is not listed");
+        let first = share.thumbs[&key(10)].version;
+        share.take_thumbs(vec![(key(10), picture())], now);
+        assert!(
+            share.thumbs[&key(10)].version > first,
+            "a new picture shows"
+        );
+        assert!(
+            share.thumbs[&key(11)].picture.is_none(),
+            "no picture: the drawing"
+        );
+        share.take_sources(list(&[11]), now);
+        assert!(
+            !share.thumbs.contains_key(&key(10)),
+            "a closed window's goes"
+        );
+        share.take_sources(Sources::Failed, now);
+        assert!(share.thumbs.is_empty());
     }
 
     #[test]
