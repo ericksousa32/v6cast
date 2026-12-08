@@ -197,7 +197,9 @@ The `v6cast-media` crate (Linux and Windows) contains these modules:
   only its application's audio when that can be found; otherwise the stream goes on without
   audio and no error is raised. On Windows the window's process and its child processes are
   captured with process loopback, which needs Windows 11 or Windows 10 build 20348 or later
-  (not Windows 10 22H2). The whole system's audio can be asked for instead. Audio is encoded
+  (not Windows 10 22H2). The whole system's audio can be asked for instead, and
+  `AudioCapture::start_auto` chooses by itself: a window's own audio, or the system's where it
+  cannot be taken apart (an application that plays nothing stays silent). Audio is encoded
   with Opus (`audio::opus`) in 10 ms frames, and played on the default output device
   (`audio::playback`: a PipeWire stream on Linux, WASAPI shared mode on Windows).
 
@@ -355,8 +357,10 @@ screen, or the window drawn by `PrintWindow`): no capture session, so no yellow 
 picked source and the monitors get a new one each round, other windows every 6 seconds, within
 150 ms a round. A minimized window, or one that draws all black (protected content, some
 games), keeps the drawing. The pictures stay in memory. The main area holds the quality (720p, 1080p, 1440p), the frame
-rate (30 or 60 fps), the audio (the whole system's, the shared window's application only on
-Windows, or none) and the invite card: the token is a new one for each session, or a fixed one
+rate (30 or 60 fps), the audio (on or off: when on, a monitor sends the whole system's sound
+and a window its application's, or the system's where that cannot be taken apart, as on Linux
+and on Windows 10 before build 20348; a window whose application plays nothing stays silent)
+and the invite card: the token is a new one for each session, or a fixed one
 (typed, or made and saved on this computer) so an invite can be used again. The invite is ready
 before the start, masked, with Show and Copy, so it can be sent ahead; it holds the address
 viewers connect to (the stable global IPv6 address of the active interface). Next to Start
@@ -384,8 +388,9 @@ The source can be changed while sharing, from the sidebar: on Windows a click on
 monitor or window, on Linux a click opens the desktop's dialog again (the old source is sent
 until the new one is picked; closing the dialog keeps it). The viewers stay connected and get
 a new stream, as when a shared window is resized. Going from a window to a whole monitor asks
-first, since the viewers then see everything on it. With the shared window's application audio
-(Windows) the sources stay greyed out: that audio belongs to the first window.
+first, since the viewers then see everything on it. The audio follows the source: a new
+capture is opened for the new monitor or window (kept as it is when it would be the same, as
+from one monitor to another), and the viewers hear it without joining again.
 
 Stop sharing tells the viewers and ends the session; closing the window does the same and waits
 for it. When the capture ends by itself the session ends too and the screen says so: the shared
@@ -705,8 +710,8 @@ the connection.
   window are not yet tested by hand between two machines (the CI machines have no IPv6 between
   two programs). The Share screen's thumbnails are drawings, not pictures of the sources yet;
   it has no fixed bitrate and no keyframe button (the `host` program has them). On Linux it
-  sends the whole system's audio or none: a window is not tied to its application there
-  (`host --audio-app` names it by hand). On Windows a release build has no console, so an error at start (no GPU for the window) is not
+  sends the whole system's audio or none, for a window too: a window is not tied to its
+  application there (`host --audio-app` names it by hand). On Windows a release build has no console, so an error at start (no GPU for the window) is not
   shown. Audio captured on a Windows host is not yet tested by hand. A Windows viewer needs
   no inbound firewall rule; a Windows host does.
 - **A lost frame stops the picture for up to half a second.** After a gap in the video the

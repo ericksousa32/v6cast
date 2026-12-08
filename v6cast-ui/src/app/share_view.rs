@@ -38,9 +38,8 @@ use crate::video::{self, Layer};
 const COPIED_FOR: Duration = Duration::from_secs(2);
 /// How often the figures are drawn again while sharing.
 pub(super) const FIGURES_EVERY: Duration = Duration::from_millis(500);
-/// Whether the audio of the shared window's application alone can be
-/// sent: on Linux a window is not tied to its application, so only the
-/// whole system's audio is offered.
+/// Whether a shared window can send its application's audio alone: on
+/// Linux a window is not tied to its application, so the system's is sent.
 const APP_AUDIO: bool = !cfg!(target_os = "linux");
 /// The widest the screen before the start gets.
 const SETUP_WIDTH: f32 = 900.0;
@@ -83,15 +82,6 @@ const DESK_TITLE: Color32 = Color32::from_rgb(0x26, 0x34, 0x4a);
 const DESK_OTHER: Color32 = Color32::from_rgb(0x1a, 0x22, 0x30);
 const DESK_BAR: Color32 = Color32::from_rgb(0x11, 0x1a, 0x28);
 const DESK_TEXT: Color32 = Color32::from_rgb(0x3a, 0x4a, 0x63);
-
-/// The audio choice as offered here: a saved "window's app" is the whole
-/// system's where that is not offered.
-fn offered_audio(choice: AudioChoice) -> AudioChoice {
-    match choice {
-        AudioChoice::App if !APP_AUDIO => AudioChoice::System,
-        c => c,
-    }
-}
 
 impl App {
     /// The share screen in the main area.
@@ -304,7 +294,7 @@ impl App {
     fn setup_choices(&mut self, ui: &mut Ui, t: &Strings, enabled: bool) {
         let (preset, frame_rate, audio) = {
             let p = self.prefs.get();
-            (shown_preset(p.preset), p.frame_rate, offered_audio(p.audio))
+            (shown_preset(p.preset), p.frame_rate, p.audio)
         };
         field_label(ui, t.quality);
         let (p, r) = profile_choice(ui, (preset, frame_rate), enabled);
@@ -316,18 +306,24 @@ impl App {
         }
         ui.add_space(14.0);
         field_label(ui, t.stat_audio);
-        let mut options = vec![(AudioChoice::System, t.audio_system)];
-        if APP_AUDIO {
-            options.push((AudioChoice::App, t.audio_app));
-        }
-        options.push((AudioChoice::Off, t.audio_off));
+        let options = [
+            (AudioChoice::On, t.audio_on),
+            (AudioChoice::Off, t.audio_off),
+        ];
         ui.horizontal(|ui| {
             if let Some(choice) = segmented(ui, audio, &options, enabled) {
                 self.prefs.get_mut().audio = choice;
             }
         });
-        if audio == AudioChoice::App {
-            note(ui, t.audio_app_note);
+        if audio == AudioChoice::On {
+            note(
+                ui,
+                if APP_AUDIO {
+                    t.audio_note
+                } else {
+                    t.audio_note_system
+                },
+            );
         }
     }
 
@@ -533,7 +529,7 @@ impl App {
             choice: self.share.choice,
             preset: shown_preset(prefs.preset),
             frame_rate: prefs.frame_rate,
-            audio: offered_audio(prefs.audio),
+            audio: prefs.audio,
             token,
             name: self.user_name().to_owned(),
             port: DEFAULT_PORT,
@@ -1503,17 +1499,6 @@ mod tests {
         let t = Lang::Pt.strings();
         let text = share_notice_text(t, &ShareNotice::PortInUse(47600));
         assert!(text.contains("47600"), "{text}");
-    }
-
-    #[test]
-    fn the_app_audio_is_offered_where_it_works() {
-        let expected = if cfg!(target_os = "linux") {
-            AudioChoice::System
-        } else {
-            AudioChoice::App
-        };
-        assert_eq!(offered_audio(AudioChoice::App), expected);
-        assert_eq!(offered_audio(AudioChoice::Off), AudioChoice::Off);
     }
 
     #[test]

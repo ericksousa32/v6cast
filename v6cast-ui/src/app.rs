@@ -537,7 +537,7 @@ mod tests {
             choice: Choice::default(),
             preset: v6cast_protocol::Preset::P1080,
             frame_rate: v6cast_protocol::FrameRate::Fps60,
-            audio: crate::prefs::AudioChoice::App,
+            audio: crate::prefs::AudioChoice::On,
             token: crate::token::Secret::generate(),
             name: "Alex".into(),
             port: 47600,
@@ -569,7 +569,7 @@ mod tests {
             for live in [false, true] {
                 let prefs = Prefs {
                     lang: Some(lang),
-                    audio: AudioChoice::App,
+                    audio: AudioChoice::On,
                     token_mode: TokenMode::Fixed,
                     fixed_token: Some(crate::token::Secret::generate()),
                     ..Prefs::default()
