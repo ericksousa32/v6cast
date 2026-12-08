@@ -21,6 +21,7 @@
 
 mod dda;
 mod sources;
+mod thumbs;
 mod wgc;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -44,6 +45,7 @@ use super::{
 use crate::scale::Resolution;
 
 pub(crate) use sources::list_sources;
+pub(crate) use thumbs::thumbnail;
 
 /// Frames buffered between the capture thread and the consumer.
 const QUEUE: usize = 4;

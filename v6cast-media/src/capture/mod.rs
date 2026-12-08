@@ -24,6 +24,7 @@ mod linux;
 mod pointer;
 #[cfg(any(windows, test))]
 mod throttle;
+mod thumbnail;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod win;
@@ -40,6 +41,7 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 
 pub use convert::{to_i420, PixelLayout, RawImage};
+pub use thumbnail::{thumbnail, Thumbnail};
 
 use crate::frame::{FrameError, YuvFrame};
 use crate::scale::{fit_preset, Alignment, Preset, Resolution, ScaleError};
