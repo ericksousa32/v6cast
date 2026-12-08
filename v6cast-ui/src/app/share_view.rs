@@ -56,6 +56,8 @@ const CONFIRM_WIDTH: f32 = 340.0;
 const SIDE_BY_SIDE: f32 = 360.0;
 /// A sidebar thumbnail.
 const THUMB: egui::Vec2 = vec2(56.0, 34.0);
+/// The corners of a thumbnail picture.
+const THUMB_RADIUS: f32 = 3.0;
 
 const WARN_FILL: Color32 = Color32::from_rgb(0x3a, 0x30, 0x20);
 const WARN_BORDER: Color32 = Color32::from_rgb(0x6b, 0x54, 0x26);
@@ -113,6 +115,7 @@ impl App {
         if self.share.refresh_sources(Instant::now()) {
             ui.ctx().request_repaint_after(SOURCES_EVERY);
         }
+        self.sync_thumbs(ui.ctx());
         let live = self.share.sharing();
         let can_switch = live.is_some_and(Sharing::can_switch);
         let enabled = match &self.share.phase {
@@ -136,7 +139,9 @@ impl App {
                         ] {
                             section(ui, title);
                             let selected = kind == row_kind;
-                            if source_row(ui, row_kind, label, None, selected, enabled).clicked() {
+                            if source_row(ui, row_kind, None, label, None, selected, enabled)
+                                .clicked()
+                            {
                                 picked = Some(Choice {
                                     kind: row_kind,
                                     id: None,
@@ -163,9 +168,14 @@ impl App {
                             for entry in entries {
                                 let sub = entry_detail(t, entry);
                                 let selected = choice.is(entry);
+                                let thumb = self
+                                    .thumb_textures
+                                    .get(&(entry.kind, entry.id))
+                                    .map(|(_, texture)| texture);
                                 let response = source_row(
                                     ui,
                                     entry.kind,
+                                    thumb,
                                     entry.label(),
                                     sub.as_deref(),
                                     selected,
@@ -189,6 +199,41 @@ impl App {
             } else {
                 self.share.choice = choice;
                 self.share.notice = None;
+            }
+        }
+    }
+
+    /// Puts the new thumbnails on the GPU and lets go of those whose source
+    /// is gone or has no picture.
+    fn sync_thumbs(&mut self, ctx: &egui::Context) {
+        let share = &self.share;
+        self.thumb_textures.retain(|key, _| {
+            share
+                .thumbs
+                .get(key)
+                .is_some_and(|thumb| thumb.picture.is_some())
+        });
+        for (key, thumb) in &share.thumbs {
+            let Some(picture) = &thumb.picture else {
+                continue;
+            };
+            let image = || {
+                egui::ColorImage::from_rgba_unmultiplied(
+                    [picture.size.width as usize, picture.size.height as usize],
+                    &picture.rgba,
+                )
+            };
+            match self.thumb_textures.get_mut(key) {
+                Some((version, _)) if *version == thumb.version => {}
+                Some((version, texture)) => {
+                    texture.set(image(), egui::TextureOptions::LINEAR);
+                    *version = thumb.version;
+                }
+                None => {
+                    let texture =
+                        ctx.load_texture("thumbnail", image(), egui::TextureOptions::LINEAR);
+                    self.thumb_textures.insert(*key, (thumb.version, texture));
+                }
             }
         }
     }
@@ -978,6 +1023,7 @@ fn screen_drawing(painter: &Painter, rect: Rect, kind: CaptureSource) {
 fn source_row(
     ui: &mut Ui,
     kind: CaptureSource,
+    picture: Option<&egui::TextureHandle>,
     title: &str,
     sub: Option<&str>,
     selected: bool,
@@ -999,7 +1045,10 @@ fn source_row(
     };
     ui.painter().rect_filled(rect, 6.0, fill);
     let thumb = Rect::from_min_size(rect.min + vec2(8.0, 8.0), THUMB);
-    screen_drawing(ui.painter(), thumb, kind);
+    match picture {
+        Some(texture) => thumbnail(ui, thumb, texture),
+        None => screen_drawing(ui.painter(), thumb, kind),
+    }
     let color = if selected || enabled {
         theme::TEXT
     } else {
@@ -1036,6 +1085,17 @@ fn source_row(
     } else {
         response
     }
+}
+
+/// A source's picture in `rect`, its shape kept, on a dark ground.
+fn thumbnail(ui: &Ui, rect: Rect, texture: &egui::TextureHandle) {
+    ui.painter().rect_filled(rect, THUMB_RADIUS, DESK);
+    let size = texture.resolution_vec2();
+    let scale = (rect.width() / size.x).min(rect.height() / size.y);
+    let shown = Rect::from_center_size(rect.center(), size * scale);
+    egui::Image::new(texture)
+        .corner_radius(THUMB_RADIUS)
+        .paint_at(ui, shown);
 }
 
 /// The preview's frame before the start: a drawing of the source, its name,

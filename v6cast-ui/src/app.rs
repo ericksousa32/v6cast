@@ -4,6 +4,7 @@
 mod share_view;
 mod watch_view;
 
+use std::collections::HashMap;
 use std::time::Instant;
 
 use egui::{
@@ -14,7 +15,7 @@ use egui::{
 use crate::i18n::{Lang, Strings};
 use crate::icons::{self, Icon};
 use crate::prefs::Store;
-use crate::share::Share;
+use crate::share::{Share, ThumbKey};
 use crate::theme;
 use crate::watch::{Controls, Notify, Watch};
 use v6cast_runtime::Picture;
@@ -39,6 +40,9 @@ pub struct App {
     share: Share,
     /// When the invite was last copied, to say so for a moment.
     copied_at: Option<Instant>,
+    /// The source list's thumbnails on the GPU, with the version each
+    /// shows.
+    thumb_textures: HashMap<ThumbKey, (u64, egui::TextureHandle)>,
     /// The fixed token as typed, kept while it is not long enough.
     token_draft: Option<String>,
     /// When the controls over the picture hide.
@@ -65,6 +69,7 @@ impl App {
             watch: Watch::new(name, notify.clone()),
             share: Share::new(notify),
             copied_at: None,
+            thumb_textures: HashMap::new(),
             token_draft: None,
             controls: Controls::new(Instant::now()),
             volume_open: false,

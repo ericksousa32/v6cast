@@ -349,7 +349,12 @@ window, and the desktop's sharing dialog asks which one at the start; on Windows
 and window, primary monitor first, listed again every 2 seconds (new windows go to the end,
 the others keep their place; a minimized window sends nothing until it is restored). A
 monitor shows under its model name when it gives one (`AOC 24G2W1G4`; two of one model get
-their display number after it), otherwise under its device name (`\\.\DISPLAY1`). The main area holds the quality (720p, 1080p, 1440p), the frame
+their display number after it), otherwise under its device name (`\\.\DISPLAY1`). Each row shows a small
+still picture of the monitor or window, made on the listing thread with GDI (a copy of the
+screen, or the window drawn by `PrintWindow`): no capture session, so no yellow border. The
+picked source and the monitors get a new one each round, other windows every 6 seconds, within
+150 ms a round. A minimized window, or one that draws all black (protected content, some
+games), keeps the drawing. The pictures stay in memory. The main area holds the quality (720p, 1080p, 1440p), the frame
 rate (30 or 60 fps), the audio (the whole system's, the shared window's application only on
 Windows, or none) and the invite card: the token is a new one for each session, or a fixed one
 (typed, or made and saved on this computer) so an invite can be used again. The invite is ready
