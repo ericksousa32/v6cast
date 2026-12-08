@@ -10,18 +10,25 @@
 //! are copied, a few per second, and sent to the window as
 //! [`Wake::Preview`] events, tagged with the session's number like the
 //! pictures of a watched host.
+//!
+//! On Windows the monitors and windows are listed again every
+//! [`SOURCES_EVERY`] on a thread of their own, keeping the order they
+//! appeared in. While sharing, the source can be changed: the new capture
+//! opens on a thread (on Linux the desktop's dialog asks again, while the
+//! old one goes on) and then replaces the old one under the encoder, which
+//! starts a new stream as for a resized window. The viewers stay connected.
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{Ipv6Addr, SocketAddrV6};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use v6cast_media::audio::{window_identity, AudioCapture, AudioPlan};
 use v6cast_media::capture::{
-    list_sources, CaptureError, CaptureRequest, CaptureSource, CapturedFrame, OutputSize,
-    ScreenCapture, SourceEntry, SourceId,
+    list_sources, CaptureError, CaptureRequest, CaptureSource, CapturedFrame, MediaEpoch,
+    OutputSize, ScreenCapture, SourceEntry, SourceId,
 };
 use v6cast_media::codec::BackendPreference;
 use v6cast_media::{Backend, Resolution};
@@ -44,6 +51,8 @@ use crate::watch::{Bitrate, Notify, Wake};
 pub const PREVIEW_EVERY: Duration = Duration::from_millis(100);
 /// How many lines the activity list keeps.
 pub const ACTIVITY_LINES: usize = 50;
+/// How often the monitors and windows are listed again (Windows).
+pub const SOURCES_EVERY: Duration = Duration::from_secs(2);
 /// How often the address viewers connect to is looked up again.
 const ADDRESS_EVERY: Duration = Duration::from_secs(5);
 /// The host's name when the user has none.
@@ -62,6 +71,36 @@ pub enum Sources {
 }
 
 impl Sources {
+    /// A new listing, in the order the entries first appeared in `before`:
+    /// the monitors as the system gives them (primary first), then the
+    /// windows already listed, in their place, then the new ones. The
+    /// system lists windows from the front one back, which changes with
+    /// every click; the list should not move under the pointer.
+    fn in_order_of(self, before: Option<&Sources>) -> Self {
+        let (Sources::Listed(new), Some(Sources::Listed(old))) = (&self, before) else {
+            return self;
+        };
+        let window = |e: &&SourceEntry| e.kind == CaptureSource::Window;
+        let mut list: Vec<SourceEntry> = new
+            .iter()
+            .filter(|e| e.kind == CaptureSource::Monitor)
+            .cloned()
+            .collect();
+        list.extend(
+            old.iter()
+                .filter(window)
+                .filter_map(|o| new.iter().find(|n| n.id == o.id && n.kind == o.kind))
+                .cloned(),
+        );
+        list.extend(
+            new.iter()
+                .filter(window)
+                .filter(|n| !old.iter().any(|o| o.id == n.id && o.kind == n.kind))
+                .cloned(),
+        );
+        Sources::Listed(list)
+    }
+
     /// Asks the system.
     pub fn load() -> Self {
         match list_sources() {
@@ -160,6 +199,9 @@ pub fn host_name(name: &str) -> String {
 
 /// Copies a frame for the preview now and then, and passes every frame on
 /// to the encoder unchanged.
+///
+/// It also changes the source: a new one sent on `swap` replaces the old
+/// one at the next poll, at the size and rate the encoder last asked for.
 struct Tee {
     inner: Box<dyn VideoSource>,
     generation: u64,
@@ -167,6 +209,9 @@ struct Tee {
     /// The share screen is on view: copies are wanted.
     wanted: Arc<AtomicBool>,
     last: Option<Instant>,
+    swap: Receiver<Box<dyn VideoSource>>,
+    output: OutputSize,
+    rate: FrameRate,
 }
 
 impl Tee {
@@ -184,8 +229,27 @@ impl Tee {
     }
 }
 
+impl Tee {
+    /// Takes the newest source sent on `swap`, if any. The old one is
+    /// dropped on a thread of its own: closing a capture can take a moment
+    /// (the portal session, the capture thread), and this is the encoder's
+    /// thread.
+    fn take_swap(&mut self) {
+        let Some(mut source) = self.swap.try_iter().last() else {
+            return;
+        };
+        source.set_output(self.output);
+        source.set_frame_rate(self.rate);
+        let old = std::mem::replace(&mut self.inner, source);
+        let _ = std::thread::Builder::new()
+            .name("v6cast-old-capture".into())
+            .spawn(move || drop(old));
+    }
+}
+
 impl VideoSource for Tee {
     fn poll(&mut self) -> Result<Option<CapturedFrame>, CaptureError> {
+        self.take_swap();
         let frame = self.inner.poll()?;
         if let Some(captured) = &frame {
             if self.due(Instant::now()) {
@@ -196,10 +260,12 @@ impl VideoSource for Tee {
     }
 
     fn set_output(&mut self, output: OutputSize) {
+        self.output = output;
         self.inner.set_output(output);
     }
 
     fn set_frame_rate(&mut self, rate: FrameRate) {
+        self.rate = rate;
         self.inner.set_frame_rate(rate);
     }
 }
@@ -208,12 +274,32 @@ impl VideoSource for Tee {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Shared {
     pub kind: CaptureSource,
-    /// The monitor's device name or the window's title (Windows). Shown on
-    /// the screen only: a title can hold personal details.
+    /// The monitor's model (or device name) or the window's title
+    /// (Windows). Shown on the screen only: a title can hold personal
+    /// details.
     pub name: Option<String>,
     pub size: Option<Resolution>,
     /// Windows draws a yellow border around the window (Windows 10).
     pub border: bool,
+}
+
+impl Shared {
+    fn of(capture: &ScreenCapture) -> Self {
+        let info = capture.info();
+        Self {
+            kind: info.source,
+            name: info.name.clone(),
+            size: info.size,
+            border: info.border == Some(true),
+        }
+    }
+}
+
+/// What a running session needs to change its source.
+struct Switcher {
+    /// The session's media timeline: a new capture's frames go on it.
+    epoch: MediaEpoch,
+    swap: Sender<Box<dyn VideoSource>>,
 }
 
 struct Started {
@@ -222,6 +308,7 @@ struct Started {
     /// `None`: the user chose no audio.
     audio: Option<AudioPlan>,
     wanted: Arc<AtomicBool>,
+    switcher: Switcher,
 }
 
 /// A session starting on its own thread.
@@ -287,13 +374,7 @@ fn start(plan: &Plan, generation: u64, notify: Notify) -> Result<Started, Option
     request.epoch = Some(epoch);
     request.source_id = plan.choice.id;
     let capture = ScreenCapture::start(request).map_err(|e| capture_notice(&e))?;
-    let info = capture.info();
-    let shared = Shared {
-        kind: info.source,
-        name: info.name.clone(),
-        size: info.size,
-        border: info.border == Some(true),
-    };
+    let shared = Shared::of(&capture);
 
     let audio = match plan.audio {
         AudioChoice::Off => None,
@@ -314,12 +395,16 @@ fn start(plan: &Plan, generation: u64, notify: Notify) -> Result<Started, Option
     );
 
     let wanted = Arc::new(AtomicBool::new(true));
+    let (swap_tx, swap) = mpsc::channel();
     let source = Tee {
         inner: Box::new(capture),
         generation,
         notify,
         wanted: Arc::clone(&wanted),
         last: None,
+        swap,
+        output: output_for(plan.preset),
+        rate: plan.frame_rate,
     };
     let video = HostVideo::new(
         &config,
@@ -341,6 +426,10 @@ fn start(plan: &Plan, generation: u64, notify: Notify) -> Result<Started, Option
         shared,
         audio: audio_plan,
         wanted,
+        switcher: Switcher {
+            epoch,
+            swap: swap_tx,
+        },
     })
 }
 
@@ -386,6 +475,9 @@ pub enum Happened {
     },
     /// No encoder opens for this size: nothing is sent.
     NoEncoder(Resolution),
+    /// The user changed what is shared; the name of a monitor or window
+    /// (Windows) is for the screen only.
+    Switched(CaptureSource, Option<String>),
 }
 
 /// A line of the activity list, with when it happened.
@@ -579,6 +671,55 @@ pub struct Sharing {
     wanted: Arc<AtomicBool>,
     sent: FrameRateMeter,
     bitrate: Bitrate,
+    switcher: Option<Switcher>,
+    /// Another source is being opened.
+    pub switching: Option<Switching>,
+}
+
+/// A source opened to replace the shared one, with what it is; `Err(None)`
+/// when the user closed the desktop's dialog.
+type Opened = Result<(Box<dyn VideoSource>, Shared), Option<ShareNotice>>;
+
+/// Another source opening on its own thread, while the old one is sent.
+pub struct Switching {
+    pub choice: Choice,
+    result: Receiver<Opened>,
+}
+
+impl Switching {
+    fn start(choice: Choice, mut request: CaptureRequest, notify: Notify) -> Self {
+        let (tx, result) = mpsc::sync_channel(1);
+        request.source_id = choice.id;
+        std::thread::Builder::new()
+            .name("v6cast-switch".into())
+            .spawn(move || {
+                let opened = ScreenCapture::start(request)
+                    .map(|capture| {
+                        let shared = Shared::of(&capture);
+                        (Box::new(capture) as Box<dyn VideoSource>, shared)
+                    })
+                    .map_err(|e| capture_notice(&e));
+                // Gone when the user cancelled or stopped: the capture is
+                // dropped here.
+                let _ = tx.send(opened);
+                notify(Wake::Redraw);
+            })
+            .expect("cannot start a thread");
+        Self { choice, result }
+    }
+
+    /// The outcome, once there is one. `Err(None)`: the user closed the
+    /// desktop's dialog; nothing changes.
+    fn poll(&self) -> Option<Opened> {
+        match self.result.try_recv() {
+            Ok(result) => Some(result),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                crate::log_error("changing the source", &"the switch thread stopped");
+                Some(Err(Some(ShareNotice::CaptureFailed)))
+            }
+        }
+    }
 }
 
 impl Sharing {
@@ -586,6 +727,7 @@ impl Sharing {
         let mut sharing = Self::without_host(plan, started.shared, started.audio, generation);
         sharing.host = Some(started.host);
         sharing.wanted = started.wanted;
+        sharing.switcher = Some(started.switcher);
         sharing
     }
 
@@ -608,7 +750,40 @@ impl Sharing {
             wanted: Arc::new(AtomicBool::new(false)),
             sent: FrameRateMeter::default(),
             bitrate: Bitrate::default(),
+            switcher: None,
+            switching: None,
         }
+    }
+
+    /// Whether the source can be changed now: not while one is opening,
+    /// and not with the window's application audio, which belongs to the
+    /// window shared first.
+    pub fn can_switch(&self) -> bool {
+        self.switching.is_none() && self.plan.audio != AudioChoice::App
+    }
+
+    /// Opens `choice` to replace what is shared.
+    fn switch_to(&mut self, choice: Choice, notify: Notify) {
+        let Some(switcher) = &self.switcher else {
+            return;
+        };
+        let mut request = CaptureRequest::new(choice.kind, output_for(self.feed.profile.0));
+        request.epoch = Some(switcher.epoch);
+        self.switching = Some(Switching::start(choice, request, notify));
+    }
+
+    /// Puts the opened source under the encoder, and says so in the
+    /// activity.
+    fn take_source(&mut self, choice: Choice, source: Box<dyn VideoSource>, shared: Shared) {
+        if let Some(switcher) = &self.switcher {
+            let _ = switcher.swap.send(source);
+        }
+        self.feed.note(
+            Instant::now(),
+            Happened::Switched(shared.kind, shared.name.clone()),
+        );
+        self.plan.choice = choice;
+        self.shared = shared;
     }
 
     /// The invite for `addr`, the address viewers connect to.
@@ -759,6 +934,11 @@ pub struct Share {
     notify: Notify,
     /// The preview on the GPU belongs to a session that is over.
     preview_stale: bool,
+    /// A listing of the sources on its way.
+    listing: Option<Receiver<Sources>>,
+    listed_at: Option<Instant>,
+    /// A monitor picked while a window is shared, waiting for a yes.
+    pub confirm: Option<Choice>,
 }
 
 impl Share {
@@ -774,14 +954,70 @@ impl Share {
             next_generation: 1,
             notify,
             preview_stale: false,
+            listing: None,
+            listed_at: None,
+            confirm: None,
         }
     }
 
-    /// Lists the monitors and windows (again).
+    /// Lists the monitors and windows (again), now.
     pub fn load_sources(&mut self) {
-        let sources = Sources::load();
-        self.choice = self.choice.still_in(&sources);
+        self.take_sources(Sources::load(), Instant::now());
+    }
+
+    /// Keeps the list up to date: lists the monitors and windows at once
+    /// the first time, then every [`SOURCES_EVERY`] on a thread, except
+    /// while a session starts. `true` while it does (Windows): the window
+    /// should be drawn again by then.
+    pub fn refresh_sources(&mut self, now: Instant) -> bool {
+        if self.sources.is_none() {
+            self.load_sources();
+        }
+        if let Some(listing) = &self.listing {
+            match listing.try_recv() {
+                Ok(sources) => {
+                    self.listing = None;
+                    self.take_sources(sources, now);
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => self.listing = None,
+            }
+        }
+        if matches!(self.sources, Some(Sources::Dialog)) || self.starting() {
+            return false;
+        }
+        let due = self
+            .listed_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= SOURCES_EVERY);
+        if due && self.listing.is_none() {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let notify = Arc::clone(&self.notify);
+            let spawned = std::thread::Builder::new()
+                .name("v6cast-sources".into())
+                .spawn(move || {
+                    let _ = tx.send(Sources::load());
+                    notify(Wake::Redraw);
+                });
+            if spawned.is_ok() {
+                self.listing = Some(rx);
+            }
+            self.listed_at = Some(now);
+        }
+        true
+    }
+
+    /// Takes a new listing, in the order of the last one. A picked window
+    /// that closed falls back to the primary monitor, and the screen says
+    /// so before the start.
+    fn take_sources(&mut self, sources: Sources, now: Instant) {
+        let sources = sources.in_order_of(self.sources.as_ref());
+        let before = self.choice;
+        self.choice = before.still_in(&sources);
+        if self.choice != before && matches!(self.phase, Phase::Setup) {
+            self.notice = Some(ShareNotice::SourceGone);
+        }
         self.sources = Some(sources);
+        self.listed_at = Some(now);
     }
 
     /// Starts sharing; `plan.choice` is the screen's choice.
@@ -796,12 +1032,59 @@ impl Share {
         self.phase = Phase::Starting(Starting::start(plan, generation, Arc::clone(&self.notify)));
     }
 
+    /// Changes what is shared to `choice`, when the session allows it.
+    pub fn switch(&mut self, choice: Choice) {
+        let notify = Arc::clone(&self.notify);
+        let Phase::Sharing(sharing) = &mut self.phase else {
+            return;
+        };
+        if !sharing.can_switch() {
+            return;
+        }
+        self.notice = None;
+        sharing.switch_to(choice, notify);
+    }
+
+    /// A source picked while sharing. From a window to a monitor the
+    /// screen asks first: the whole monitor shows more than the window did.
+    pub fn pick_while_sharing(&mut self, choice: Choice) {
+        let Some(sharing) = self.sharing() else {
+            return;
+        };
+        if !sharing.can_switch() {
+            return;
+        }
+        if sharing.shared.kind == CaptureSource::Window && choice.kind == CaptureSource::Monitor {
+            self.confirm = Some(choice);
+        } else {
+            self.confirm = None;
+            self.switch(choice);
+        }
+    }
+
+    /// The person said yes to sharing the monitor.
+    pub fn confirm_switch(&mut self) {
+        if let Some(choice) = self.confirm.take() {
+            self.switch(choice);
+        }
+    }
+
+    /// Gives up opening another source: the current one goes on.
+    pub fn cancel_switch(&mut self) {
+        if let Phase::Sharing(sharing) = &mut self.phase {
+            sharing.switching = None;
+        }
+    }
+
     /// Back to the setup: cancels a start or stops the session.
     pub fn stop(&mut self) {
         if matches!(self.phase, Phase::Sharing(_)) {
             self.preview_stale = true;
             // Its invites were sent: the next session gets a new token.
             self.next_token = Secret::generate();
+            // A notice about changing the source is over too.
+            self.notice = None;
+            self.confirm = None;
         }
         // Dropping a Sharing stops its session in the background.
         self.phase = Phase::Setup;
@@ -837,8 +1120,21 @@ impl Share {
                     if let Some(error) = error {
                         crate::log_error("the capture ended", &error);
                     }
-                    self.notice = Some(ShareNotice::CaptureEnded);
                     self.stop();
+                    self.notice = Some(ShareNotice::CaptureEnded);
+                    return;
+                }
+                let opened = sharing.switching.as_ref().and_then(Switching::poll);
+                if let Some(opened) = opened {
+                    let choice = sharing.switching.take().map(|s| s.choice);
+                    match (opened, choice) {
+                        (Ok((source, shared)), Some(choice)) => {
+                            sharing.take_source(choice, source, shared);
+                            self.choice = choice;
+                        }
+                        (Err(notice), _) => self.notice = notice,
+                        (Ok(_), None) => {}
+                    }
                 }
             }
         }
@@ -899,6 +1195,7 @@ mod tests {
             id: SourceId(id),
             kind,
             name: format!("source {id}"),
+            model: None,
             size: None,
             primary,
             minimized: false,
@@ -981,6 +1278,280 @@ mod tests {
         fn set_output(&mut self, _: OutputSize) {}
     }
 
+    /// What a source was told, and whether it was dropped.
+    #[derive(Default)]
+    struct Told {
+        output: Option<OutputSize>,
+        rate: Option<FrameRate>,
+        dropped: bool,
+    }
+
+    /// A source of frames of one size that records what it is told.
+    struct Sized {
+        size: Resolution,
+        told: Arc<Mutex<Told>>,
+    }
+
+    impl Sized {
+        fn new(width: u32, height: u32) -> (Self, Arc<Mutex<Told>>) {
+            let told = Arc::new(Mutex::new(Told::default()));
+            let source = Self {
+                size: Resolution::new(width, height),
+                told: Arc::clone(&told),
+            };
+            (source, told)
+        }
+    }
+
+    impl VideoSource for Sized {
+        fn poll(&mut self) -> Result<Option<CapturedFrame>, CaptureError> {
+            Ok(Some(CapturedFrame {
+                frame: YuvFrame::black(self.size).unwrap(),
+                source_size: self.size,
+                timestamp_us: 0,
+            }))
+        }
+
+        fn set_output(&mut self, output: OutputSize) {
+            self.told.lock().unwrap().output = Some(output);
+        }
+
+        fn set_frame_rate(&mut self, rate: FrameRate) {
+            self.told.lock().unwrap().rate = Some(rate);
+        }
+    }
+
+    impl Drop for Sized {
+        fn drop(&mut self) {
+            self.told.lock().unwrap().dropped = true;
+        }
+    }
+
+    fn tee(inner: Box<dyn VideoSource>) -> (Tee, Sender<Box<dyn VideoSource>>) {
+        let (swap_tx, swap) = mpsc::channel();
+        let tee = Tee {
+            inner,
+            generation: 1,
+            notify: quiet(),
+            wanted: Arc::new(AtomicBool::new(false)),
+            last: None,
+            swap,
+            output: output_for(Preset::P1080),
+            rate: FrameRate::Fps60,
+        };
+        (tee, swap_tx)
+    }
+
+    #[test]
+    fn a_new_source_takes_over_at_the_size_and_rate_the_encoder_asked_for() {
+        let (old, old_told) = Sized::new(1920, 1080);
+        let (mut tee, swap) = tee(Box::new(old));
+        let first = tee.poll().unwrap().unwrap();
+        assert_eq!(first.source_size, Resolution::new(1920, 1080));
+        // The encoder lowered the quality since the start.
+        tee.set_output(output_for(Preset::P720));
+        tee.set_frame_rate(FrameRate::Fps30);
+
+        let (new, new_told) = Sized::new(1280, 1024);
+        swap.send(Box::new(new)).unwrap();
+        let next = tee.poll().unwrap().unwrap();
+        assert_eq!(next.source_size, Resolution::new(1280, 1024), "the new one");
+        let told = new_told.lock().unwrap();
+        assert_eq!(told.output, Some(output_for(Preset::P720)));
+        assert_eq!(told.rate, Some(FrameRate::Fps30));
+        drop(told);
+        // The old capture is closed on a thread of its own.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !old_told.lock().unwrap().dropped {
+            assert!(Instant::now() < deadline, "the old source was not dropped");
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn the_listing_keeps_the_order_the_windows_appeared_in() {
+        let window = |id| entry(id, CaptureSource::Window, false);
+        let monitor = entry(1, CaptureSource::Monitor, true);
+        let before = Sources::Listed(vec![monitor.clone(), window(10), window(11), window(12)]);
+        // The system lists the front window first: 12 was clicked, 11
+        // closed and 13 opened.
+        let now = Sources::Listed(vec![window(13), window(12), window(10), monitor.clone()]);
+        let ids = |s: &Sources| match s {
+            Sources::Listed(list) => list.iter().map(|e| e.id.0).collect::<Vec<_>>(),
+            _ => Vec::new(),
+        };
+        assert_eq!(
+            ids(&now.clone().in_order_of(Some(&before))),
+            vec![1, 10, 12, 13]
+        );
+        assert_eq!(ids(&now.clone().in_order_of(None)), vec![13, 12, 10, 1]);
+        assert_eq!(Sources::Dialog.in_order_of(Some(&before)), Sources::Dialog);
+    }
+
+    #[test]
+    fn a_picked_window_that_closes_is_said_before_the_start() {
+        let mut share = Share::new(quiet());
+        let listed = |ids: &[u64]| {
+            let mut list = vec![entry(1, CaptureSource::Monitor, true)];
+            list.extend(
+                ids.iter()
+                    .map(|&id| entry(id, CaptureSource::Window, false)),
+            );
+            Sources::Listed(list)
+        };
+        let now = Instant::now();
+        share.take_sources(listed(&[5, 6]), now);
+        share.choice = Choice {
+            kind: CaptureSource::Window,
+            id: Some(SourceId(6)),
+        };
+        share.take_sources(listed(&[5, 6, 7]), now);
+        assert_eq!(share.choice.id, Some(SourceId(6)));
+        assert_eq!(share.notice, None);
+        share.take_sources(listed(&[5, 7]), now);
+        assert_eq!(share.choice, Choice::default());
+        assert_eq!(share.notice, Some(ShareNotice::SourceGone));
+    }
+
+    fn sharing(audio: AudioChoice) -> Sharing {
+        let plan = Plan {
+            choice: Choice::default(),
+            preset: Preset::P1080,
+            frame_rate: FrameRate::Fps60,
+            audio,
+            token: Secret::generate(),
+            name: "Ana".into(),
+            port: 47600,
+        };
+        let shared = Shared {
+            kind: CaptureSource::Monitor,
+            name: None,
+            size: None,
+            border: false,
+        };
+        Sharing::without_host(plan, shared, None, 1)
+    }
+
+    /// A source change whose outcome is already there.
+    fn switched(choice: Choice, outcome: Opened) -> Switching {
+        let (tx, result) = mpsc::sync_channel(1);
+        tx.send(outcome).unwrap();
+        Switching { choice, result }
+    }
+
+    #[test]
+    fn the_source_changes_while_sharing() {
+        let mut share = Share::new(quiet());
+        share.phase = Phase::Sharing(Box::new(sharing(AudioChoice::System)));
+        let window = Choice {
+            kind: CaptureSource::Window,
+            id: Some(SourceId(9)),
+        };
+        let shared = Shared {
+            kind: CaptureSource::Window,
+            name: Some("Notes".into()),
+            size: Some(Resolution::new(800, 600)),
+            border: true,
+        };
+        let opened: Box<dyn VideoSource> = Box::new(Frames);
+        share.sharing_mut().unwrap().switching =
+            Some(switched(window, Ok((opened, shared.clone()))));
+        assert!(!share.sharing().unwrap().can_switch(), "one at a time");
+        share.poll();
+        let live = share.sharing().unwrap();
+        assert!(live.switching.is_none());
+        assert_eq!(live.shared, shared);
+        assert_eq!(live.plan.choice, window);
+        assert_eq!(share.choice, window);
+        assert_eq!(
+            live.feed.activity.back().map(|a| a.what.clone()),
+            Some(Happened::Switched(
+                CaptureSource::Window,
+                Some("Notes".into())
+            ))
+        );
+        assert!(live.can_switch());
+    }
+
+    #[test]
+    fn a_source_that_does_not_open_leaves_the_old_one() {
+        let mut share = Share::new(quiet());
+        share.phase = Phase::Sharing(Box::new(sharing(AudioChoice::Off)));
+        let monitor = Choice::default();
+        // The user closed the desktop's dialog: nothing to say.
+        share.sharing_mut().unwrap().switching = Some(switched(monitor, Err(None)));
+        share.poll();
+        assert!(share.sharing().is_some());
+        assert_eq!(share.notice, None);
+        share.sharing_mut().unwrap().switching =
+            Some(switched(monitor, Err(Some(ShareNotice::SourceGone))));
+        share.poll();
+        assert!(share.sharing().is_some(), "still sharing the old one");
+        assert_eq!(share.notice, Some(ShareNotice::SourceGone));
+        assert!(share.sharing().unwrap().feed.activity.is_empty());
+        share.stop();
+        assert_eq!(share.notice, None, "over with the session");
+    }
+
+    #[test]
+    fn a_monitor_after_a_window_is_asked_first() {
+        let mut share = Share::new(quiet());
+        let mut live = sharing(AudioChoice::System);
+        live.shared.kind = CaptureSource::Window;
+        share.phase = Phase::Sharing(Box::new(live));
+        let monitor = Choice {
+            kind: CaptureSource::Monitor,
+            id: Some(SourceId(1)),
+        };
+        share.pick_while_sharing(monitor);
+        assert_eq!(share.confirm, Some(monitor), "asked, not switched yet");
+        share.confirm = None;
+        assert_eq!(share.confirm, None, "a no leaves the window");
+        share.pick_while_sharing(monitor);
+        share.confirm_switch();
+        assert_eq!(share.confirm, None, "a yes switches");
+        share.pick_while_sharing(monitor);
+        share.stop();
+        assert_eq!(
+            share.confirm, None,
+            "the end of the session drops the question"
+        );
+    }
+
+    #[test]
+    fn other_changes_are_not_asked() {
+        let mut share = Share::new(quiet());
+        share.phase = Phase::Sharing(Box::new(sharing(AudioChoice::System)));
+        for kind in [CaptureSource::Monitor, CaptureSource::Window] {
+            share.pick_while_sharing(Choice {
+                kind,
+                id: Some(SourceId(2)),
+            });
+            assert_eq!(share.confirm, None, "from a monitor to {kind:?}");
+        }
+        let mut live = sharing(AudioChoice::System);
+        live.shared.kind = CaptureSource::Window;
+        share.phase = Phase::Sharing(Box::new(live));
+        share.pick_while_sharing(Choice {
+            kind: CaptureSource::Window,
+            id: Some(SourceId(3)),
+        });
+        assert_eq!(share.confirm, None, "from a window to another");
+    }
+
+    #[test]
+    fn the_window_s_application_audio_keeps_the_source() {
+        let mut share = Share::new(quiet());
+        share.phase = Phase::Sharing(Box::new(sharing(AudioChoice::App)));
+        assert!(!share.sharing().unwrap().can_switch());
+        share.switch(Choice::default());
+        assert!(share.sharing().unwrap().switching.is_none());
+        share.pick_while_sharing(Choice::default());
+        assert_eq!(share.confirm, None);
+        assert!(sharing(AudioChoice::System).can_switch());
+        assert!(sharing(AudioChoice::Off).can_switch());
+    }
+
     #[test]
     fn the_preview_gets_a_few_frames_and_the_encoder_all() {
         let copies = Arc::new(Mutex::new(Vec::new()));
@@ -991,13 +1562,10 @@ mod tests {
             }
         });
         let wanted = Arc::new(AtomicBool::new(true));
-        let mut tee = Tee {
-            inner: Box::new(Frames),
-            generation: 7,
-            notify,
-            wanted: Arc::clone(&wanted),
-            last: None,
-        };
+        let (mut tee, _swap) = tee(Box::new(Frames));
+        tee.generation = 7;
+        tee.notify = notify;
+        tee.wanted = Arc::clone(&wanted);
         for _ in 0..10 {
             assert!(tee.poll().unwrap().is_some(), "every frame goes on");
         }

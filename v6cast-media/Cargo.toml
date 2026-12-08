@@ -23,7 +23,7 @@ default = []
 vaapi = ["dep:cros-codecs", "dep:gbm"]
 # Screen and window capture through the XDG Desktop Portal and PipeWire
 # (Linux). Needs libpipewire-0.3 and clang (bindgen) at build time.
-pipewire = ["dep:pipewire", "dep:ashpd", "dep:tokio"]
+pipewire = ["dep:pipewire", "dep:ashpd", "dep:tokio", "dep:futures-util"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 cros-codecs = { version = "0.0.6", features = ["vaapi"], optional = true }
@@ -31,6 +31,7 @@ gbm = { version = "0.15.0", default-features = false, optional = true }
 pipewire = { version = "0.10.1", features = ["v0_3_49"], optional = true }
 ashpd = { version = "0.14.3", default-features = false, features = ["tokio", "screencast"], optional = true }
 tokio = { version = "1.54.1", features = ["rt-multi-thread"], optional = true }
+futures-util = { version = "0.3.34", default-features = false, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 # `#[implement]` (COM callbacks) refers to this crate by name.
@@ -43,6 +44,7 @@ windows = { version = "0.62.2", features = [
     "Graphics_DirectX",
     "Graphics_DirectX_Direct3D11",
     "Security_Authorization_AppCapabilityAccess",
+    "Win32_Devices_Display",
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",

@@ -3805,6 +3805,7 @@ version = "0.1.0"
 dependencies = [
  "ashpd",
  "cros-codecs",
+ "futures-util",
  "gbm",
  "openh264",
  "opus",

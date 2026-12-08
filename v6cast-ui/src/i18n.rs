@@ -154,7 +154,14 @@ strings! {
     windows,
     /// Under the two kinds, on Linux.
     dialog_note,
-    refresh,
+    /// Asked before a shared window gives way to a whole monitor.
+    confirm_monitor_title,
+    confirm_monitor_text,
+    confirm_monitor,
+    switching,
+    switching_dialog,
+    /// `{source}` is the monitor or window now shared.
+    switched,
     sources_failed,
     primary,
     minimized,
@@ -296,7 +303,12 @@ static EN: Strings = Strings {
     monitors: "Monitors",
     windows: "Windows",
     dialog_note: "Your desktop asks which one when you start.",
-    refresh: "Refresh the list",
+    confirm_monitor_title: "Share the whole monitor?",
+    confirm_monitor_text: "Viewers will see everything on the monitor, not only the window.",
+    confirm_monitor: "Share the monitor",
+    switching: "Changing the source…",
+    switching_dialog: "Pick the new source in the system's dialog.",
+    switched: "Now sharing {source}",
     sources_failed: "Could not list the monitors and windows. Refresh the list to try again.",
     primary: "primary",
     minimized: "minimized: sends nothing until restored",
@@ -316,7 +328,7 @@ static EN: Strings = Strings {
     invite_send_hint: "Send it to the people who will watch. It holds the token: anyone with it can join.",
     fixed_label: "Fixed token (saved on this computer)",
     preview_note: "The preview of what is sent shows once sharing starts.",
-    preview_badge: "What viewers see",
+    preview_badge: "Preview",
     profile: "Profile",
     sent_fps: "{fps} fps sent",
     no_address: "This computer has no global IPv6 address: only viewers on this computer can connect.",
@@ -431,7 +443,12 @@ static PT: Strings = Strings {
     monitors: "Monitores",
     windows: "Janelas",
     dialog_note: "O sistema pergunta qual quando você começar.",
-    refresh: "Atualizar a lista",
+    confirm_monitor_title: "Compartilhar o monitor inteiro?",
+    confirm_monitor_text: "Os espectadores passarão a ver tudo o que estiver no monitor, não só a janela.",
+    confirm_monitor: "Compartilhar monitor",
+    switching: "Trocando a fonte…",
+    switching_dialog: "Escolha a nova fonte na janela do sistema.",
+    switched: "Agora compartilhando {source}",
     sources_failed: "Não foi possível listar os monitores e as janelas. Atualize a lista para tentar de novo.",
     primary: "principal",
     minimized: "minimizada: não envia nada até ser restaurada",
@@ -451,7 +468,7 @@ static PT: Strings = Strings {
     invite_send_hint: "Envie para quem vai assistir. Ele contém o token: quem tiver o convite pode entrar.",
     fixed_label: "Token fixo (salvo neste computador)",
     preview_note: "A prévia do que é enviado aparece quando o compartilhamento começa.",
-    preview_badge: "O que os espectadores veem",
+    preview_badge: "Preview",
     profile: "Perfil",
     sent_fps: "{fps} fps enviados",
     no_address: "Este computador não tem endereço IPv6 global: só espectadores neste computador podem conectar.",
@@ -535,7 +552,7 @@ mod tests {
     fn the_portuguese_table_is_translated() {
         // A string the same in both is most likely a copy left untranslated;
         // these few are the same word in Portuguese.
-        const SAME_WORD: &[&str] = &["token", "monitor"];
+        const SAME_WORD: &[&str] = &["token", "monitor", "preview_badge"];
         let en = Lang::En.strings().all();
         let pt = Lang::Pt.strings().all();
         let same: Vec<_> = en

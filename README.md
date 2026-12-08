@@ -346,8 +346,10 @@ terminal, with more options.
 
 **Sharing.** The Share screen lists what can be shared in the sidebar: on Linux a monitor or a
 window, and the desktop's sharing dialog asks which one at the start; on Windows every monitor
-and window, primary monitor first (the list has a refresh button; a minimized window sends
-nothing until it is restored). The main area holds the quality (720p, 1080p, 1440p), the frame
+and window, primary monitor first, listed again every 2 seconds (new windows go to the end,
+the others keep their place; a minimized window sends nothing until it is restored). A
+monitor shows under its model name when it gives one (`AOC 24G2W1G4`; two of one model get
+their display number after it), otherwise under its device name (`\\.\DISPLAY1`). The main area holds the quality (720p, 1080p, 1440p), the frame
 rate (30 or 60 fps), the audio (the whole system's, the shared window's application only on
 Windows, or none) and the invite card: the token is a new one for each session, or a fixed one
 (typed, or made and saved on this computer) so an invite can be used again. The invite is ready
@@ -366,11 +368,20 @@ and Stop, and the screen shows:
   up and the host lowers them, a note says so with a button to go back;
 - in a panel on the right, the viewers with their round trip time, loss and signal bars, and
   the activity, newest first: who joined or left, who asked for another quality, what the
-  encoder did.
+  encoder did, which source is now shared.
+
+The source can be changed while sharing, from the sidebar: on Windows a click on another
+monitor or window, on Linux a click opens the desktop's dialog again (the old source is sent
+until the new one is picked; closing the dialog keeps it). The viewers stay connected and get
+a new stream, as when a shared window is resized. Going from a window to a whole monitor asks
+first, since the viewers then see everything on it. With the shared window's application audio
+(Windows) the sources stay greyed out: that audio belongs to the first window.
 
 Stop sharing tells the viewers and ends the session; closing the window does the same and waits
-for it. If the capture ends by itself (the shared window closes, the desktop stops the sharing),
-the screen says so.
+for it. When the capture ends by itself the session ends too and the screen says so: the shared
+window closed (Windows Graphics Capture reports it; on Linux the PipeWire stream errors or
+disconnects), or the desktop ended the portal session (for instance from its own sharing
+indicator).
 
 **Watching.** The Watch screen takes the host's invite (or its address and token typed apart)
 and the name the host will see. Connecting runs in the background; when it fails, the form says

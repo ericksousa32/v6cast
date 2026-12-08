@@ -142,9 +142,10 @@ pub struct CaptureInfo {
     /// How: `portal + PipeWire`, `Desktop Duplication` or `Windows Graphics
     /// Capture`.
     pub method: &'static str,
-    /// The monitor's device name or the window's title (Windows). A window
-    /// title can hold personal details: show it to the user, keep it out of
-    /// logs that leave the machine.
+    /// The monitor's model (or device name) or the window's title
+    /// (Windows); see [`SourceEntry::label`]. A window title can hold
+    /// personal details: show it to the user, keep it out of logs that leave
+    /// the machine.
     pub name: Option<String>,
     /// PipeWire node of the stream (Linux).
     pub node_id: Option<u32>,
@@ -172,12 +173,47 @@ pub struct SourceEntry {
     /// A monitor's device name (`\\.\DISPLAY1`) or a window's title. A
     /// title can hold personal details; see [`CaptureInfo::name`].
     pub name: String,
+    /// A monitor's name as the monitor gives it (`AOC 24G2W1G4`), when
+    /// Windows knows it. Two monitors of one model get their display number
+    /// after it (`AOC 24G2W1G4 (2)`).
+    pub model: Option<String>,
     /// Size in pixels, when known.
     pub size: Option<Resolution>,
     /// The primary monitor.
     pub primary: bool,
     /// A minimized window: it sends no frames until it is restored.
     pub minimized: bool,
+}
+
+impl SourceEntry {
+    /// The name to show: a monitor's model when known, else [`Self::name`].
+    pub fn label(&self) -> &str {
+        self.model.as_deref().unwrap_or(&self.name)
+    }
+}
+
+/// Adds the display number (`\\.\DISPLAY2` → `(2)`) to the models that
+/// more than one monitor in `list` shares, so each reads apart.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn tell_models_apart(list: &mut [SourceEntry]) {
+    let shared: Vec<String> = list
+        .iter()
+        .filter_map(|e| e.model.clone())
+        .filter(|m| list.iter().filter(|e| e.model.as_ref() == Some(m)).count() > 1)
+        .collect();
+    for entry in list.iter_mut() {
+        let Some(model) = &entry.model else { continue };
+        if !shared.contains(model) {
+            continue;
+        }
+        let number = entry
+            .name
+            .trim_start_matches(|c: char| !c.is_ascii_digit())
+            .to_owned();
+        if !number.is_empty() {
+            entry.model = Some(format!("{model} ({number})"));
+        }
+    }
 }
 
 /// The monitors (primary first) and then the windows that can be captured,
@@ -553,10 +589,36 @@ mod tests {
             id: SourceId(0),
             kind,
             name: name.into(),
+            model: None,
             size: None,
             primary: false,
             minimized: false,
         }
+    }
+
+    #[test]
+    fn monitors_of_one_model_read_apart() {
+        let monitor = |name: &str, model: Option<&str>| SourceEntry {
+            model: model.map(Into::into),
+            ..entry(CaptureSource::Monitor, name)
+        };
+        let mut list = [
+            monitor(r"\\.\DISPLAY1", Some("AOC 24G2")),
+            monitor(r"\\.\DISPLAY2", Some("AOC 24G2")),
+            monitor(r"\\.\DISPLAY3", Some("Dell P2419H")),
+            monitor(r"\\.\DISPLAY4", None),
+        ];
+        tell_models_apart(&mut list);
+        let labels: Vec<&str> = list.iter().map(SourceEntry::label).collect();
+        assert_eq!(
+            labels,
+            [
+                "AOC 24G2 (1)",
+                "AOC 24G2 (2)",
+                "Dell P2419H",
+                r"\\.\DISPLAY4"
+            ]
+        );
     }
 
     #[test]

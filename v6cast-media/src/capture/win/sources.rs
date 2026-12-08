@@ -1,9 +1,16 @@
 //! The monitors and windows that can be captured.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 
 use windows::core::{BOOL, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::Devices::Display::{
+    DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
+    DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
+};
+use windows::Win32::Foundation::{ERROR_SUCCESS, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
@@ -16,7 +23,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsWindowVisible, GWL_EXSTYLE, GW_OWNER, MONITORINFOF_PRIMARY, WS_EX_TOOLWINDOW,
 };
 
-use crate::capture::{CaptureError, CaptureRequest, CaptureSource, SourceEntry, SourceId};
+use crate::capture::{
+    tell_models_apart, CaptureError, CaptureRequest, CaptureSource, SourceEntry, SourceId,
+};
 use crate::scale::Resolution;
 
 pub(crate) fn list_sources() -> Result<Vec<SourceEntry>, CaptureError> {
@@ -97,6 +106,7 @@ fn monitors() -> Vec<SourceEntry> {
             LPARAM(&mut handles as *mut Vec<HMONITOR> as isize),
         )
     };
+    let models = monitor_models();
     let mut list: Vec<SourceEntry> = handles
         .into_iter()
         .filter_map(|handle| {
@@ -116,6 +126,7 @@ fn monitors() -> Vec<SourceEntry> {
                         id: SourceId(handle.0 as usize as u64),
                         kind: CaptureSource::Monitor,
                         size: mode_size(&name),
+                        model: models.get(&name).cloned(),
                         name,
                         primary: info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
                         minimized: false,
@@ -125,7 +136,77 @@ fn monitors() -> Vec<SourceEntry> {
         .collect();
     // Primary first; the others keep the system's order.
     list.sort_by_key(|e| !e.primary);
+    tell_models_apart(&mut list);
     list
+}
+
+/// The monitors' names as they give them (`AOC 24G2W1G4`), by device name
+/// (`\\.\DISPLAY1`). A monitor that gives none (often a laptop's own
+/// panel) is left out.
+fn monitor_models() -> HashMap<String, String> {
+    let mut models = HashMap::new();
+    let (mut paths, mut modes) = (0u32, 0u32);
+    // SAFETY: two counters to fill.
+    if unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut paths, &mut modes) }
+        != ERROR_SUCCESS
+    {
+        return models;
+    }
+    let mut path_list = vec![DISPLAYCONFIG_PATH_INFO::default(); paths as usize];
+    let mut mode_list = vec![DISPLAYCONFIG_MODE_INFO::default(); modes as usize];
+    // SAFETY: the arrays hold the counts passed with them.
+    let queried = unsafe {
+        QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            &mut paths,
+            path_list.as_mut_ptr(),
+            &mut modes,
+            mode_list.as_mut_ptr(),
+            None,
+        )
+    };
+    if queried != ERROR_SUCCESS {
+        return models;
+    }
+    path_list.truncate(paths as usize);
+    for path in &path_list {
+        let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                size: std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                adapterId: path.sourceInfo.adapterId,
+                id: path.sourceInfo.id,
+            },
+            ..Default::default()
+        };
+        let mut target = DISPLAYCONFIG_TARGET_DEVICE_NAME {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+                size: std::mem::size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32,
+                adapterId: path.targetInfo.adapterId,
+                id: path.targetInfo.id,
+            },
+            ..Default::default()
+        };
+        // SAFETY: each header starts the struct its type and size name.
+        let found = unsafe {
+            DisplayConfigGetDeviceInfo(&mut source.header) == 0
+                && DisplayConfigGetDeviceInfo(&mut target.header) == 0
+        };
+        if !found {
+            continue;
+        }
+        let model = wide_to_string(&target.monitorFriendlyDeviceName)
+            .trim()
+            .to_owned();
+        if !model.is_empty() {
+            // A mirrored monitor shows one source on several: the first names it.
+            models
+                .entry(wide_to_string(&source.viewGdiDeviceName))
+                .or_insert(model);
+        }
+    }
+    models
 }
 
 unsafe extern "system" fn window_found(window: HWND, found: LPARAM) -> BOOL {
@@ -198,6 +279,7 @@ fn windows() -> Vec<SourceEntry> {
                     id: SourceId(window.0 as usize as u64),
                     kind: CaptureSource::Window,
                     name,
+                    model: None,
                     size: if minimized { None } else { size },
                     primary: false,
                     minimized,
