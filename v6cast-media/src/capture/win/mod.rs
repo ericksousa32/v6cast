@@ -160,7 +160,7 @@ fn capture_thread(
     let mut info = CaptureInfo {
         source: target.kind,
         method: "",
-        name: Some(target.name.clone()),
+        name: Some(target.label().to_owned()),
         node_id: None,
         size: target.size,
         border: None,

@@ -166,7 +166,7 @@ impl App {
                                 let response = source_row(
                                     ui,
                                     entry.kind,
-                                    &entry.name,
+                                    entry.label(),
                                     sub.as_deref(),
                                     selected,
                                     enabled,
@@ -198,7 +198,7 @@ impl App {
         let choice = self.share.choice;
         if let Some(Sources::Listed(list)) = &self.share.sources {
             if let Some(entry) = list.iter().find(|e| choice.is(e)) {
-                return entry.name.clone();
+                return entry.label().to_owned();
             }
         }
         match choice.kind {

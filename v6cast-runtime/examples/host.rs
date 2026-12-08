@@ -261,7 +261,10 @@ fn source_line(entry: &SourceEntry) -> String {
     let size = entry
         .size
         .map_or(String::new(), |s| format!(" {}x{}", s.width, s.height));
-    let mut line = format!("{}{size}", entry.name);
+    let mut line = match &entry.model {
+        Some(model) => format!("{model} ({}){size}", entry.name),
+        None => format!("{}{size}", entry.name),
+    };
     if entry.primary {
         line.push_str(" (primary)");
     }

@@ -347,7 +347,9 @@ terminal, with more options.
 **Sharing.** The Share screen lists what can be shared in the sidebar: on Linux a monitor or a
 window, and the desktop's sharing dialog asks which one at the start; on Windows every monitor
 and window, primary monitor first, listed again every 2 seconds (new windows go to the end,
-the others keep their place; a minimized window sends nothing until it is restored). The main area holds the quality (720p, 1080p, 1440p), the frame
+the others keep their place; a minimized window sends nothing until it is restored). A
+monitor shows under its model name when it gives one (`AOC 24G2W1G4`; two of one model get
+their display number after it), otherwise under its device name (`\\.\DISPLAY1`). The main area holds the quality (720p, 1080p, 1440p), the frame
 rate (30 or 60 fps), the audio (the whole system's, the shared window's application only on
 Windows, or none) and the invite card: the token is a new one for each session, or a fixed one
 (typed, or made and saved on this computer) so an invite can be used again. The invite is ready

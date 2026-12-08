@@ -274,8 +274,9 @@ impl VideoSource for Tee {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Shared {
     pub kind: CaptureSource,
-    /// The monitor's device name or the window's title (Windows). Shown on
-    /// the screen only: a title can hold personal details.
+    /// The monitor's model (or device name) or the window's title
+    /// (Windows). Shown on the screen only: a title can hold personal
+    /// details.
     pub name: Option<String>,
     pub size: Option<Resolution>,
     /// Windows draws a yellow border around the window (Windows 10).
@@ -1194,6 +1195,7 @@ mod tests {
             id: SourceId(id),
             kind,
             name: format!("source {id}"),
+            model: None,
             size: None,
             primary,
             minimized: false,
