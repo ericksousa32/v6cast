@@ -3,13 +3,19 @@
 //!
 //! ```text
 //! v6cast://[2001:db8::1]:47600#Abcd-2345-Efgh-6789-Jkmn
+//! v6cast://192.0.2.7:47600#Abcd-2345-Efgh-6789-Jkmn
 //! ```
 //!
-//! The token goes after `#`, percent-encoded where it has characters other
-//! than letters, digits and `-._~`. The port may be left out (47600).
+//! The address is an IPv6 address in brackets, or an IPv4 address (a host
+//! on a VPN or a local network), kept as an IPv4-mapped address like every
+//! address of the network code. The token goes after `#`, percent-encoded
+//! where it has characters other than letters, digits and `-._~`. The port
+//! may be left out (47600).
 
 use std::fmt;
-use std::net::{Ipv6Addr, SocketAddrV6};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
+
+use v6cast_net::addr::{to_mapped, unmapped};
 
 use crate::token::{Secret, TokenError};
 
@@ -31,7 +37,8 @@ pub struct Invite {
 pub enum InviteError {
     /// It does not start with `v6cast://`.
     NotAnInvite,
-    /// The address is not an IPv6 address in brackets.
+    /// The address is neither an IPv6 address (in brackets in an invite)
+    /// nor an IPv4 address.
     BadAddress,
     /// The port is not a number from 1 to 65535.
     BadPort,
@@ -59,7 +66,7 @@ impl Invite {
     }
 
     fn address_part(&self) -> String {
-        format!("{SCHEME}[{}]:{}", self.addr.ip(), self.addr.port())
+        format!("{SCHEME}{}", unmapped(self.addr))
     }
 
     /// Reads an invite. Spaces around it, the scheme's letter case and a `/`
@@ -73,10 +80,12 @@ impl Invite {
             .ok_or(InviteError::NotAnInvite)?;
         let (host, token) = rest.split_once('#').ok_or(InviteError::NoToken)?;
         let host = host.strip_suffix('/').unwrap_or(host);
-        if !host.starts_with('[') {
-            return Err(InviteError::BadAddress);
-        }
-        let addr = parse_address(host)?;
+        // An IPv6 address goes in brackets: bare, it would run into the port.
+        let addr = match parse_ipv4(host)? {
+            Some(v4) => v4,
+            None if host.starts_with('[') => parse_address(host)?,
+            None => return Err(InviteError::BadAddress),
+        };
         if token.is_empty() {
             return Err(InviteError::NoToken);
         }
@@ -95,10 +104,14 @@ impl fmt::Debug for Invite {
 }
 
 /// A host's address typed by hand: `[2001:db8::1]:47600`, `[2001:db8::1]`
-/// or `2001:db8::1` (the last two on port 47600). A zone (`%eth0`) is not
-/// taken: a host is reached on its global address.
+/// or `2001:db8::1`, or `192.0.2.7:47600` or `192.0.2.7` (without a port,
+/// 47600). An IPv4 address comes back mapped. A zone (`%eth0`) is not taken:
+/// a host is reached on its global address.
 pub fn parse_address(text: &str) -> Result<SocketAddrV6, InviteError> {
     let text = text.trim();
+    if let Some(v4) = parse_ipv4(text)? {
+        return Ok(v4);
+    }
     let (ip, port) = match text.strip_prefix('[') {
         Some(rest) => {
             let (ip, after) = rest.split_once(']').ok_or(InviteError::BadAddress)?;
@@ -116,6 +129,30 @@ pub fn parse_address(text: &str) -> Result<SocketAddrV6, InviteError> {
     };
     let ip: Ipv6Addr = ip.parse().map_err(|_| InviteError::BadAddress)?;
     Ok(SocketAddrV6::new(ip, port, 0, 0))
+}
+
+/// `192.0.2.7` or `192.0.2.7:5000`, mapped; `None` when `text` is not IPv4.
+fn parse_ipv4(text: &str) -> Result<Option<SocketAddrV6>, InviteError> {
+    let (ip, port) = match text.split_once(':') {
+        Some((ip, port)) if !ip.contains(':') && ip.contains('.') => (ip, Some(port)),
+        Some(_) => return Ok(None),
+        None => (text, None),
+    };
+    let Ok(ip) = ip.parse::<Ipv4Addr>() else {
+        return match port {
+            Some(_) => Err(InviteError::BadAddress),
+            None => Ok(None),
+        };
+    };
+    let port = match port {
+        None => DEFAULT_PORT,
+        Some(p) => p
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p != 0)
+            .ok_or(InviteError::BadPort)?,
+    };
+    Ok(Some(to_mapped(SocketAddr::from((ip, port)))))
 }
 
 fn encode(text: &str) -> String {
@@ -249,6 +286,24 @@ mod tests {
     }
 
     #[test]
+    fn an_ipv4_invite_reads_and_writes_plain() {
+        let text = "v6cast://26.1.2.3:47600#Abcd-2345-Efgh-6789-Jkmn";
+        let invite = Invite::parse(text).unwrap();
+        assert_eq!(
+            *invite.addr.ip(),
+            "26.1.2.3".parse::<Ipv4Addr>().unwrap().to_ipv6_mapped()
+        );
+        assert_eq!(invite.addr.port(), 47600);
+        assert_eq!(invite.to_text(), text);
+        let no_port = Invite::parse("v6cast://192.0.2.7#Abcd-2345-Efgh-6789-Jkmn").unwrap();
+        assert_eq!(no_port.addr.port(), DEFAULT_PORT);
+        assert_eq!(
+            Invite::parse("v6cast://192.0.2.7:99999#Abcd-2345-Efgh-6789"),
+            Err(InviteError::BadPort)
+        );
+    }
+
+    #[test]
     fn addresses_typed_by_hand() {
         assert_eq!(
             parse_address("[2001:db8::1]:5000"),
@@ -267,6 +322,11 @@ mod tests {
             Err(InviteError::BadPort)
         );
         assert_eq!(parse_address("fe80::1%eth0"), Err(InviteError::BadAddress));
+        let v4 = |text: &str| to_mapped(text.parse().unwrap());
+        assert_eq!(parse_address("192.0.2.7:5000"), Ok(v4("192.0.2.7:5000")));
+        assert_eq!(parse_address(" 26.1.2.3 "), Ok(v4("26.1.2.3:47600")));
+        assert_eq!(parse_address("192.0.2.7:0"), Err(InviteError::BadPort));
+        assert_eq!(parse_address("192.0.2:80"), Err(InviteError::BadAddress));
         assert_eq!(parse_address("example.com"), Err(InviteError::BadAddress));
     }
 }
