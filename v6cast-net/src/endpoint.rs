@@ -98,11 +98,14 @@ fn bind_socket(addr: SocketAddrV6) -> Result<std::net::UdpSocket> {
     }
 }
 
-/// A dual-stack socket: `IPV6_V6ONLY` set off explicitly, as systems differ
-/// in the default.
+/// A dual-stack socket on the unspecified address or a mapped IPv4 one:
+/// `IPV6_V6ONLY` set off explicitly, as systems differ in the default. On a
+/// plain IPv6 address IPv4 can't arrive, and Windows then refuses the IPv4
+/// socket options, so the socket stays IPv6 only.
 fn bind_dual_stack(addr: SocketAddrV6) -> std::io::Result<std::net::UdpSocket> {
     let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
-    socket.set_only_v6(false)?;
+    let ip = addr.ip();
+    socket.set_only_v6(!ip.is_unspecified() && ip.to_ipv4_mapped().is_none())?;
     socket.bind(&SocketAddr::V6(addr).into())?;
     Ok(socket.into())
 }
