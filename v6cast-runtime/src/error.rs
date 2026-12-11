@@ -26,7 +26,7 @@ pub enum ConfigError {
         interval: std::time::Duration,
         max: std::time::Duration,
     },
-    #[error("host address {0} cannot be connected to (unspecified or multicast)")]
+    #[error("host address {0} cannot be connected to (unspecified, multicast or broadcast)")]
     UnusableHostAddress(std::net::Ipv6Addr),
     #[error("host port is 0")]
     ZeroHostPort,

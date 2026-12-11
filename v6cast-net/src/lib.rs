@@ -1,7 +1,9 @@
 //! v6cast-net: the network engine.
 //!
-//! * [`Server`] and [`Client`]: QUIC (quinn) over IPv6-only sockets. Media uses
-//!   unreliable QUIC datagrams; the control channel is one reliable stream.
+//! * [`Server`] and [`Client`]: QUIC (quinn) over dual-stack IPv6 sockets:
+//!   IPv6 first, IPv4 as mapped addresses ([`addr`]) for VPNs and local
+//!   networks. Media uses unreliable QUIC datagrams; the control channel is
+//!   one reliable stream.
 //! * Authentication: per-instance self-signed TLS 1.3 certificate and a
 //!   pre-shared [`GroupToken`] checked in constant time on the first stream.
 //!   Wrong or missing tokens close the connection at once.
@@ -13,6 +15,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod addr;
 pub mod discovery;
 mod endpoint;
 pub mod error;
