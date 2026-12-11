@@ -37,6 +37,7 @@ use v6cast_media::capture::{
 };
 use v6cast_media::codec::BackendPreference;
 use v6cast_media::{Backend, Resolution};
+use v6cast_net::discovery::LocalAddress;
 use v6cast_net::{GroupToken, NetError};
 use v6cast_protocol::control::MAX_PEER_NAME_LEN;
 use v6cast_protocol::{AudioOff, FrameRate, Preset, StreamConfig};
@@ -1109,16 +1110,20 @@ pub enum Phase {
     Sharing(Box<Sharing>),
 }
 
-/// The address viewers connect to, looked up now and then: it can change
-/// while the session runs.
+/// The addresses viewers can connect to, looked up now and then: they can
+/// change while the session runs.
 #[derive(Clone, Debug, Default)]
 pub struct Address {
+    /// The public IPv6 address, found by itself.
     pub addr: Option<Ipv6Addr>,
+    /// Every address the invite can carry instead (VPNs, local network).
+    pub local: Vec<LocalAddress>,
     checked: Option<Instant>,
 }
 
 impl Address {
-    /// Looks it up again if it was not looked up in the last few seconds.
+    /// Looks them up again if they were not looked up in the last few
+    /// seconds.
     pub fn refresh(&mut self, now: Instant) {
         if self
             .checked
@@ -1129,6 +1134,15 @@ impl Address {
         self.checked = Some(now);
         let snapshot = v6cast_net::discovery::system_snapshot();
         self.addr = v6cast_net::discovery::select_gua(&snapshot, None).map(|c| c.addr);
+        self.local = v6cast_net::discovery::local_addresses();
+    }
+
+    /// The address the invite carries: the one picked, while this computer
+    /// has it, else the public IPv6 address. `None`: neither.
+    pub fn for_invite(&self, picked: Option<Ipv6Addr>) -> Option<Ipv6Addr> {
+        picked
+            .filter(|ip| self.local.iter().any(|a| a.addr == *ip))
+            .or(self.addr)
     }
 }
 
@@ -1890,6 +1904,34 @@ mod tests {
         );
         share.take_sources(Sources::Failed, now);
         assert!(share.thumbs.is_empty());
+    }
+
+    #[test]
+    fn the_invite_carries_the_picked_address_while_it_is_there() {
+        let public: Ipv6Addr = "2001:db8::5".parse().unwrap();
+        let radmin = "26.1.2.3"
+            .parse::<std::net::Ipv4Addr>()
+            .unwrap()
+            .to_ipv6_mapped();
+        let mut address = Address {
+            addr: Some(public),
+            local: vec![LocalAddress {
+                addr: radmin,
+                interface: "Radmin VPN".into(),
+                reach: v6cast_net::discovery::Reach::Ipv4,
+            }],
+            checked: None,
+        };
+        assert_eq!(address.for_invite(None), Some(public));
+        assert_eq!(address.for_invite(Some(radmin)), Some(radmin));
+        address.local.clear();
+        assert_eq!(
+            address.for_invite(Some(radmin)),
+            Some(public),
+            "the VPN is off"
+        );
+        address.addr = None;
+        assert_eq!(address.for_invite(Some(radmin)), None);
     }
 
     #[test]
