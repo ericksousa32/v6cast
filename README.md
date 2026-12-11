@@ -548,7 +548,10 @@ screen; a window with Windows Graphics Capture, around which Windows 10 draws a 
 (Windows 11 lets v6cast turn it off). A rotated monitor, or one Desktop Duplication cannot
 open, falls back to Windows Graphics Capture, and the host says so. The picture is black while
 Windows shows a UAC prompt or the lock screen, and for video protected against copying; a
-minimized window sends nothing until it is restored. Windows sends a frame for every screen
+minimized window sends nothing until it is restored. A shared window that closes, or that its
+application hides for more than 1.5 seconds (closed to the tray; File Explorer keeps closed
+windows, cloaked), ends the sharing. Windows
+sends a frame for every screen
 update and pointer move, often over 200 a second; the host reads and converts only the newest
 image when a frame is due, so the capture costs CPU for the frames it sends. The host encodes
 with the main GPU's Media Foundation encoder, or openh264 if there is none.

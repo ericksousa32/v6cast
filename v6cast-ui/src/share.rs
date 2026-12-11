@@ -1256,13 +1256,23 @@ impl Share {
 
     /// Takes a new listing, in the order of the last one. A picked window
     /// that closed falls back to the primary monitor, and the screen says
-    /// so before the start.
+    /// so before the start. A shared window that left the list (closed,
+    /// hidden, or kept cloaked by its application) ends the sharing: the
+    /// capture says so too, but Windows does not always tell it.
     fn take_sources(&mut self, sources: Sources, now: Instant) {
         let sources = sources.in_order_of(self.sources.as_ref());
         let before = self.choice;
         self.choice = before.still_in(&sources);
-        if self.choice != before && matches!(self.phase, Phase::Setup) {
-            self.notice = Some(ShareNotice::SourceGone);
+        if self.choice != before {
+            match &self.phase {
+                Phase::Setup => self.notice = Some(ShareNotice::SourceGone),
+                Phase::Sharing(sharing) if sharing.shared.kind == CaptureSource::Window => {
+                    crate::log_error("sharing", &"the shared window left the list of sources");
+                    self.stop();
+                    self.notice = Some(ShareNotice::CaptureEnded);
+                }
+                _ => {}
+            }
         }
         if let Sources::Listed(list) = &sources {
             self.thumbs
@@ -1957,6 +1967,41 @@ mod tests {
         share.take_sources(listed(&[5, 7]), now);
         assert_eq!(share.choice, Choice::default());
         assert_eq!(share.notice, Some(ShareNotice::SourceGone));
+    }
+
+    #[test]
+    fn a_shared_window_that_leaves_the_list_ends_the_sharing() {
+        let listed = |ids: &[u64]| {
+            let mut list = vec![entry(1, CaptureSource::Monitor, true)];
+            list.extend(
+                ids.iter()
+                    .map(|&id| entry(id, CaptureSource::Window, false)),
+            );
+            Sources::Listed(list)
+        };
+        let window = Choice {
+            kind: CaptureSource::Window,
+            id: Some(SourceId(6)),
+        };
+        let now = Instant::now();
+        let mut share = Share::new(quiet());
+        share.take_sources(listed(&[5, 6]), now);
+        share.choice = window;
+        let mut live = sharing(AudioChoice::Off);
+        live.shared.kind = CaptureSource::Window;
+        share.phase = Phase::Sharing(Box::new(live));
+        share.take_sources(listed(&[5, 6, 7]), now);
+        assert!(share.sharing().is_some(), "still listed");
+        share.take_sources(listed(&[5, 7]), now);
+        assert!(share.sharing().is_none(), "the window closed");
+        assert_eq!(share.notice, Some(ShareNotice::CaptureEnded));
+
+        // A monitor shared under its choice is left to its capture.
+        let mut share = Share::new(quiet());
+        share.take_sources(listed(&[5]), now);
+        share.phase = Phase::Sharing(Box::new(sharing(AudioChoice::Off)));
+        share.take_sources(listed(&[]), now);
+        assert!(share.sharing().is_some());
     }
 
     fn sharing(audio: AudioChoice) -> Sharing {
