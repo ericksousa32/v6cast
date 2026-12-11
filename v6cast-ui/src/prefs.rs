@@ -13,6 +13,7 @@
 use std::fmt;
 use std::fs;
 use std::io::{self, Write};
+use std::net::{IpAddr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -54,6 +55,10 @@ pub struct Prefs {
     pub audio: AudioChoice,
     pub token_mode: TokenMode,
     pub fixed_token: Option<Secret>,
+    /// The address the invite carries, picked among this computer's (a
+    /// VPN's, the local network's; IPv4 mapped). `None`: the public IPv6
+    /// address, found by itself.
+    pub invite_address: Option<Ipv6Addr>,
     /// Viewer's volume, 0 to 100.
     pub volume: u8,
     pub muted: bool,
@@ -70,6 +75,7 @@ impl Default for Prefs {
             audio: AudioChoice::On,
             token_mode: TokenMode::Auto,
             fixed_token: None,
+            invite_address: None,
             volume: 80,
             muted: false,
             show_stats: false,
@@ -87,6 +93,8 @@ impl fmt::Debug for Prefs {
             .field("audio", &self.audio)
             .field("token_mode", &self.token_mode)
             .field("fixed_token", &self.fixed_token)
+            // An address is not for the logs.
+            .field("invite_address", &self.invite_address.map(|_| ".."))
             .field("volume", &self.volume)
             .field("muted", &self.muted)
             .field("show_stats", &self.show_stats)
@@ -113,6 +121,7 @@ struct ShareFile {
     audio: Option<String>,
     token: Option<String>,
     fixed_token: Option<String>,
+    invite_address: Option<String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -164,6 +173,14 @@ impl Prefs {
             },
             token_mode,
             fixed_token,
+            invite_address: file
+                .share
+                .invite_address
+                .and_then(|a| a.trim().parse::<IpAddr>().ok())
+                .map(|ip| match ip {
+                    IpAddr::V6(v6) => v6,
+                    IpAddr::V4(v4) => v4.to_ipv6_mapped(),
+                }),
             volume: file
                 .watch
                 .volume
@@ -210,6 +227,9 @@ impl Prefs {
                     .into(),
                 ),
                 fixed_token: self.fixed_token.as_ref().map(|t| t.expose().into()),
+                invite_address: self
+                    .invite_address
+                    .map(|ip| v6cast_net::addr::unmapped_ip(ip).to_string()),
             },
             watch: WatchFile {
                 volume: Some(u32::from(self.volume.min(100))),
@@ -386,6 +406,12 @@ mod tests {
             audio: AudioChoice::Off,
             token_mode: TokenMode::Fixed,
             fixed_token: Some(Secret::new("correct horse \"battery\" staple").unwrap()),
+            invite_address: Some(
+                "26.1.2.3"
+                    .parse::<std::net::Ipv4Addr>()
+                    .unwrap()
+                    .to_ipv6_mapped(),
+            ),
             volume: 35,
             muted: true,
             show_stats: true,
@@ -395,6 +421,10 @@ mod tests {
     #[test]
     fn preferences_round_trip_through_the_file_text() {
         let p = sample();
+        assert!(
+            p.to_toml().contains("invite_address = \"26.1.2.3\""),
+            "IPv4 written plain"
+        );
         assert_eq!(Prefs::from_toml(&p.to_toml()), Some(p));
         let d = Prefs::default();
         assert_eq!(Prefs::from_toml(&d.to_toml()), Some(d));

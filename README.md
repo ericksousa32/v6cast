@@ -710,11 +710,13 @@ on it:
 v6cast://26.1.2.3:47600#Abcd-2345-Efgh-6789-Jkmn
 ```
 
-The host listens on IPv4 as well, on the same port. The invite the application makes holds the
-public IPv6 address, so for now replace the address with the host's VPN address (Radmin and
-Hamachi show it; or `ipconfig`, `ip -4 addr`). A host typed by hand takes `26.1.2.3` or
-`26.1.2.3:47600`. The firewall rules above cover IPv4 too (Windows, firewalld). A VPN that hands
-out IPv6 addresses (Tailscale, ZeroTier) works as well, with its IPv6 address in brackets.
+The host listens on IPv4 as well, on the same port. The invite holds the public IPv6 address by
+default; the **Address** list on the invite card picks another of this computer's addresses
+instead, each named by its network adapter (the VPN's adapter for Radmin or Hamachi). The choice
+is kept for the next sessions while that address is there, and falls back to the public IPv6
+address when it is gone. A host typed by hand takes `26.1.2.3` or `26.1.2.3:47600`. The firewall
+rules above cover IPv4 too (Windows, firewalld). A VPN that hands out IPv6 addresses (Tailscale,
+ZeroTier) works as well: its address shows in the list as a private IPv6 address.
 
 ## Known limits
 

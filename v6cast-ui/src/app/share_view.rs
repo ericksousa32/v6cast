@@ -18,6 +18,8 @@ use egui::{
 use v6cast_media::audio::{AudioPlan, SilentReason};
 use v6cast_media::capture::{CaptureSource, SourceEntry};
 use v6cast_media::Resolution;
+use v6cast_net::addr::unmapped_ip;
+use v6cast_net::discovery::{LocalAddress, Reach};
 use v6cast_protocol::{FrameRate, Preset};
 use v6cast_runtime::LeaveReason;
 
@@ -356,6 +358,7 @@ impl App {
                 self.fixed_token_field(ui, t, enabled);
             }
             ui.add_space(4.0);
+            self.invite_address_field(ui, t, enabled);
             let invite = self.setup_token().ok().map(|token| {
                 Invite::new(
                     SocketAddrV6::new(self.viewers_ip(), DEFAULT_PORT, 0, 0),
@@ -364,11 +367,58 @@ impl App {
             });
             self.invite_row(ui, t, invite.as_ref());
             note(ui, t.invite_send_hint);
-            if self.share.address.addr.is_none() {
+            if self.invite_ip().is_none() {
                 ui.add_space(4.0);
                 warning(ui, t.no_address, None);
             }
         });
+    }
+
+    /// Which of this computer's addresses the invite carries: the public
+    /// IPv6 address by itself, or one picked (a VPN's, the local network's).
+    /// Shown when there is more than one to pick from; the addresses
+    /// themselves only while the invite is shown.
+    fn invite_address_field(&mut self, ui: &mut Ui, t: &Strings, enabled: bool) {
+        let local = self.share.address.local.clone();
+        if local.is_empty() {
+            return;
+        }
+        let reveal = self.share.reveal;
+        let label = |a: &LocalAddress| {
+            let kind = match a.reach {
+                Reach::Internet => t.address_public_v6,
+                Reach::PrivateIpv6 => t.address_private_v6,
+                Reach::Ipv4 => "IPv4",
+            };
+            let mut text = format!("{} · {kind}", a.interface);
+            if reveal {
+                text.push_str(&format!(" · {}", unmapped_ip(a.addr)));
+            }
+            text
+        };
+        let picked = self.prefs.get().invite_address;
+        let current = picked.and_then(|ip| local.iter().find(|a| a.addr == ip));
+        let selected = current.map_or_else(|| t.address_auto.to_owned(), label);
+        let mut choice = current.map(|a| a.addr);
+        ui.label(
+            RichText::new(t.invite_address)
+                .size(13.0)
+                .color(theme::MUTED),
+        );
+        ui.add_enabled_ui(enabled, |ui| {
+            egui::ComboBox::from_id_salt("invite-address")
+                .selected_text(selected)
+                .width(ui.available_width())
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut choice, None, t.address_auto);
+                    for a in &local {
+                        ui.selectable_value(&mut choice, Some(a.addr), label(a));
+                    }
+                });
+        });
+        if choice != current.map(|a| a.addr) {
+            self.prefs.get_mut().invite_address = choice;
+        }
     }
 
     /// The fixed token, typed or kept; saved once it is long enough.
@@ -456,9 +506,16 @@ impl App {
         }
     }
 
-    /// Where viewers connect: the global address, else this computer.
+    /// The address the invite carries, if this computer has one to give.
+    fn invite_ip(&self) -> Option<Ipv6Addr> {
+        self.share
+            .address
+            .for_invite(self.prefs.get().invite_address)
+    }
+
+    /// Where viewers connect: the invite's address, else this computer.
     fn viewers_ip(&self) -> Ipv6Addr {
-        self.share.address.addr.unwrap_or(Ipv6Addr::LOCALHOST)
+        self.invite_ip().unwrap_or(Ipv6Addr::LOCALHOST)
     }
 
     fn start_row(&mut self, ui: &mut Ui, t: &Strings) {
@@ -641,7 +698,7 @@ impl App {
 
     /// The preview, the figures and the quality.
     fn live_main(&mut self, ui: &mut Ui, t: &Strings, figures: &ShareFigures) {
-        let no_address = self.share.address.addr.is_none();
+        let no_address = self.invite_ip().is_none();
         let Some(sharing) = self.share.sharing() else {
             return;
         };

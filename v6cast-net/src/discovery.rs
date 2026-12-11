@@ -170,6 +170,106 @@ pub fn system_snapshot() -> Snapshot {
     }
 }
 
+/// The network an address of this computer is on, in the order the host is
+/// offered them for its invite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Reach {
+    /// Global IPv6: viewers anywhere on the IPv6 internet.
+    Internet,
+    /// Unique local IPv6 (`fc00::/7`): a VPN that hands out IPv6 addresses
+    /// (Tailscale, ZeroTier), or a local network.
+    PrivateIpv6,
+    /// IPv4: an IPv4 VPN (Radmin, Hamachi) or a local network.
+    Ipv4,
+}
+
+/// An address of this computer a viewer may connect to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalAddress {
+    /// IPv6, or IPv4 mapped (see [`crate::addr`]).
+    pub addr: Ipv6Addr,
+    /// The interface's name as the system shows it (`Wi-Fi`, `Radmin VPN`,
+    /// `tailscale0`).
+    pub interface: String,
+    pub reach: Reach,
+}
+
+/// One address of an interface, as the system reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterfaceAddress {
+    pub addr: std::net::IpAddr,
+    pub interface: String,
+    pub up: bool,
+    /// IPv6 only: a temporary, deprecated, tentative or duplicated address,
+    /// not one to give out.
+    pub passing: bool,
+}
+
+/// The addresses a host can put in its invite: stable global and unique
+/// local IPv6, and IPv4 that is neither loopback nor link-local, on
+/// interfaces that are up; global IPv6 first, then private IPv6, then IPv4,
+/// each in the system's order.
+pub fn local_addresses() -> Vec<LocalAddress> {
+    let mut found = Vec::new();
+    for iface in netdev::get_interfaces() {
+        let interface = iface
+            .friendly_name
+            .clone()
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| iface.name.clone());
+        let up = iface.is_up();
+        for (i, net) in iface.ipv6.iter().enumerate() {
+            let flags = iface.ipv6_addr_flags.get(i).copied().unwrap_or_default();
+            found.push(InterfaceAddress {
+                addr: net.addr().into(),
+                interface: interface.clone(),
+                up,
+                passing: flags.temporary || flags.deprecated || flags.tentative || flags.duplicated,
+            });
+        }
+        for net in &iface.ipv4 {
+            found.push(InterfaceAddress {
+                addr: net.addr().into(),
+                interface: interface.clone(),
+                up,
+                passing: false,
+            });
+        }
+    }
+    offer(&found)
+}
+
+/// The rules of [`local_addresses`] over what the system reported.
+pub fn offer(found: &[InterfaceAddress]) -> Vec<LocalAddress> {
+    let mut offered: Vec<LocalAddress> = found
+        .iter()
+        .filter(|a| a.up && !a.passing)
+        .filter_map(|a| {
+            let (addr, reach) = match a.addr {
+                std::net::IpAddr::V6(v6) => match classify(v6) {
+                    AddressScope::Global => (v6, Reach::Internet),
+                    AddressScope::UniqueLocal => (v6, Reach::PrivateIpv6),
+                    _ => return None,
+                },
+                std::net::IpAddr::V4(v4) => {
+                    if v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() {
+                        return None;
+                    }
+                    (v4.to_ipv6_mapped(), Reach::Ipv4)
+                }
+            };
+            Some(LocalAddress {
+                addr,
+                interface: a.interface.clone(),
+                reach,
+            })
+        })
+        .collect();
+    offered.sort_by_key(|a| a.reach);
+    offered.dedup_by(|a, b| a.addr == b.addr);
+    offered
+}
+
 /// The IPv4 addresses of this computer's interfaces (a VPN's among them).
 pub fn local_ipv4() -> Vec<std::net::Ipv4Addr> {
     netdev::get_interfaces()
@@ -290,6 +390,52 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
+
+    #[test]
+    fn the_invite_is_offered_reachable_addresses_global_ipv6_first() {
+        let at = |addr: &str, interface: &str| InterfaceAddress {
+            addr: addr.parse().unwrap(),
+            interface: interface.into(),
+            up: true,
+            passing: false,
+        };
+        let mut temporary = at("2001:db8:1::99", "Wi-Fi");
+        temporary.passing = true;
+        let mut down = at("10.9.9.9", "Old VPN");
+        down.up = false;
+        let found = [
+            at("192.168.1.20", "Wi-Fi"),
+            at("fe80::1", "Wi-Fi"),
+            at("2600:1::5", "Wi-Fi"),
+            temporary,
+            at("127.0.0.1", "Loopback"),
+            at("169.254.3.4", "Ethernet"),
+            at("26.1.2.3", "Radmin VPN"),
+            at("fd7a:115c:a1e0::7", "Tailscale"),
+            down,
+            at("::1", "Loopback"),
+        ];
+        let offer = offer(&found);
+        let offered: Vec<(String, &str, Reach)> = offer
+            .iter()
+            .map(|a| {
+                (
+                    crate::addr::unmapped_ip(a.addr).to_string(),
+                    a.interface.as_str(),
+                    a.reach,
+                )
+            })
+            .collect();
+        assert_eq!(
+            offered,
+            [
+                ("2600:1::5".into(), "Wi-Fi", Reach::Internet),
+                ("fd7a:115c:a1e0::7".into(), "Tailscale", Reach::PrivateIpv6),
+                ("192.168.1.20".into(), "Wi-Fi", Reach::Ipv4),
+                ("26.1.2.3".into(), "Radmin VPN", Reach::Ipv4),
+            ]
+        );
+    }
 
     fn ip(s: &str) -> Ipv6Addr {
         s.parse().unwrap()
