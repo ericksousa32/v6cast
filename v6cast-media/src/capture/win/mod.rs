@@ -52,6 +52,10 @@ const QUEUE: usize = 4;
 /// How long the capture thread waits for a frame before checking whether it
 /// should stop.
 const POLL: Duration = Duration::from_millis(100);
+/// How often, and how long apart, the last error is offered to a full
+/// queue.
+const FAIL_TRIES: u32 = 50;
+const FAIL_WAIT: Duration = Duration::from_millis(20);
 
 pub(crate) struct Session {
     info: CaptureInfo,
@@ -293,9 +297,20 @@ impl Sink {
         }
     }
 
-    /// Ends the stream with `error`, if the consumer has room for it.
+    /// Ends the stream with `error`. A full queue is given a second to make
+    /// room: dropped, the error would leave the consumer only a closed
+    /// stream, without the reason.
     fn fail(&self, error: CaptureError) {
-        let _ = self.frames.try_send(Err(error));
+        let mut item = Err(error);
+        for _ in 0..FAIL_TRIES {
+            match self.frames.try_send(item) {
+                Err(TrySendError::Full(back)) => {
+                    item = back;
+                    std::thread::sleep(FAIL_WAIT);
+                }
+                Ok(()) | Err(TrySendError::Disconnected(_)) => return,
+            }
+        }
     }
 }
 
