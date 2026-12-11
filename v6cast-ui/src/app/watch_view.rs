@@ -83,7 +83,7 @@ impl App {
                         ui.label(RichText::new(t.watch_card_sub).color(theme::MUTED));
                         ui.add_space(12.0);
                         if let Phase::Connecting(connecting) = &self.watch.phase {
-                            let addr = connecting.addr;
+                            let addr = v6cast_net::addr::unmapped(connecting.addr);
                             self.connecting(ui, t, &addr.to_string());
                         } else {
                             self.form_fields(ui, t);
@@ -334,7 +334,7 @@ pub(super) fn is_fullscreen(ctx: &egui::Context) -> bool {
 
 fn host_label(watching: &Watching) -> String {
     match watching.host_name() {
-        "" => watching.addr.ip().to_string(),
+        "" => v6cast_net::addr::unmapped_ip(*watching.addr.ip()).to_string(),
         name => name.to_owned(),
     }
 }

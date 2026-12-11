@@ -85,7 +85,8 @@ impl HostConfig {
 /// Settings of a viewer (the peer that receives and shows).
 #[derive(Debug, Clone)]
 pub struct ViewerConfig {
-    /// The host's global IPv6 address and port.
+    /// The host's address and port: its global IPv6 address, or an IPv4
+    /// address mapped (`::ffff:192.0.2.7`, see `v6cast_net::addr`).
     pub host: SocketAddrV6,
     pub token: GroupToken,
     /// Name sent to the host in `Hello`.
@@ -109,7 +110,10 @@ impl ViewerConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
         validate_peer_name(&self.peer_name)?;
         let ip = *self.host.ip();
-        if ip.is_unspecified() || ip.is_multicast() {
+        let unusable_v4 = ip
+            .to_ipv4_mapped()
+            .is_some_and(|v4| v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast());
+        if ip.is_unspecified() || ip.is_multicast() || unusable_v4 {
             return Err(ConfigError::UnusableHostAddress(ip));
         }
         if self.host.port() == 0 {
@@ -266,6 +270,17 @@ mod tests {
             with("[ff02::1]:4433"),
             Err(ConfigError::UnusableHostAddress(_))
         ));
+        for v4 in [
+            "[::ffff:0.0.0.0]:4433",
+            "[::ffff:224.0.0.1]:4433",
+            "[::ffff:255.255.255.255]:4433",
+        ] {
+            assert!(
+                matches!(with(v4), Err(ConfigError::UnusableHostAddress(_))),
+                "{v4}"
+            );
+        }
+        assert!(with("[::ffff:192.0.2.7]:4433").is_ok(), "a host on IPv4");
         assert_eq!(with("[2001:db8::1]:0"), Err(ConfigError::ZeroHostPort));
         let mut viewer = ViewerConfig::new(host_addr(), token(), "v");
         viewer.telemetry_interval = Duration::ZERO;

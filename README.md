@@ -36,15 +36,17 @@ The code is a Cargo workspace with five crates:
 | Crate | Role | State |
 |-------|------|-------|
 | `v6cast-protocol` | Binary wire format: media datagram header, control messages, frame fragmentation and reassembly. No I/O, no async. | Implemented |
-| `v6cast-net` | Network engine: QUIC (`quinn`) server and client over IPv6-only sockets, multi-viewer fan-out, IPv6 discovery, telemetry | Implemented |
+| `v6cast-net` | Network engine: QUIC (`quinn`) server and client over dual-stack IPv6 sockets, multi-viewer fan-out, IPv6 discovery, telemetry | Implemented |
 | `v6cast-media` | Screen/window capture, scaling, H.264 codec, local rendering | Implemented on Linux (Stage 2A) and Windows (Stage 2B) |
 | `v6cast-runtime` | Ties the network and media crates together, session management | Host video and audio pipelines, host session, bitrate control; viewer session (receive, keyframe recovery, decode, audio playback) |
 | `v6cast-ui` | Graphical interface: the `v6cast` application (egui on wgpu) | Window, navigation, watching and sharing (Stage 4, in progress) |
 
 ### Transport
 
-- **QUIC over UDP/IPv6.** Sockets are bound IPv6-only, so IPv4-mapped peers cannot reach
-  the server.
+- **QUIC over UDP/IPv6, IPv4 too.** Sockets are dual-stack: IPv6, and IPv4 as IPv4-mapped
+  addresses (`::ffff:192.0.2.7`, `v6cast_net::addr`), for a host on an IPv4 VPN or local network
+  (see [IPv4](#ipv4-a-vpn-or-a-local-network)). On a system without IPv6 (turned off, or a
+  container without it) they fall back to plain IPv4.
 - **Media uses QUIC datagrams** (unreliable). A late fragment is dropped rather than
   delaying the queue. Each datagram stays within `IPV6_SAFE_DATAGRAM` (1150 bytes), and
   frames are split across datagrams with a 28-byte media header.
@@ -695,6 +697,24 @@ internet provider offer no such setting; the provider can open it, or the modem 
 bridge mode behind a router of your own. This is the usual cause when a viewer on the same
 machine connects and one on another network does not. A viewer needs nothing of this: it opens
 the connection.
+
+### IPv4 (a VPN or a local network)
+
+Over the internet v6cast connects over IPv6: IPv4 goes through the router's NAT, often the
+provider's CGNAT too, and does not reach a host without port forwarding. Where the viewer's
+network has no IPv6, both computers can join an IPv4 VPN that puts them on one network (Radmin
+VPN, Hamachi), or be on the same local network, and the invite carries the host's IPv4 address
+on it:
+
+```text
+v6cast://26.1.2.3:47600#Abcd-2345-Efgh-6789-Jkmn
+```
+
+The host listens on IPv4 as well, on the same port. The invite the application makes holds the
+public IPv6 address, so for now replace the address with the host's VPN address (Radmin and
+Hamachi show it; or `ipconfig`, `ip -4 addr`). A host typed by hand takes `26.1.2.3` or
+`26.1.2.3:47600`. The firewall rules above cover IPv4 too (Windows, firewalld). A VPN that hands
+out IPv6 addresses (Tailscale, ZeroTier) works as well, with its IPv6 address in brackets.
 
 ## Known limits
 

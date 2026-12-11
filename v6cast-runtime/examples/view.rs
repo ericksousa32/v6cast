@@ -42,6 +42,7 @@ use std::time::{Duration, Instant};
 
 use v6cast_media::codec::{open_decoder, probe, BackendPreference};
 use v6cast_media::{Backend, Renderer, Resolution, YuvFrame};
+use v6cast_net::addr::to_mapped;
 use v6cast_net::discovery::system_snapshot;
 use v6cast_net::GroupToken;
 use v6cast_protocol::{FrameRate, Preset, StreamConfig};
@@ -76,18 +77,19 @@ struct Args {
 const USAGE: &str =
     "usage: view ADDRESS [--token T] [--name NAME] [--software] [--mute|--no-audio]\n\
     \x20      view --test-pattern\n\
-    ADDRESS is '[2001:db8::1]:47600' or '2001:db8::1' (port 47600).\n\
+    ADDRESS is '[2001:db8::1]:47600' or '2001:db8::1' (port 47600), or IPv4\n\
+    (a VPN or a local network): '192.0.2.7:47600' or '192.0.2.7'.\n\
     The group token can also come from V6CAST_TOKEN.\n\
     --mute starts with the audio muted (M toggles it); --no-audio does not open the sound device.";
 
 fn parse_address(text: &str) -> Result<SocketAddrV6, String> {
-    if let Ok(addr) = text.parse::<SocketAddrV6>() {
-        return Ok(addr);
+    if let Ok(addr) = text.parse::<std::net::SocketAddr>() {
+        return Ok(to_mapped(addr));
     }
     let bare = text.trim_start_matches('[').trim_end_matches(']');
-    bare.parse::<Ipv6Addr>()
-        .map(|ip| SocketAddrV6::new(ip, DEFAULT_PORT, 0, 0))
-        .map_err(|_| format!("{text} is not an IPv6 address (try '[2001:db8::1]:47600')"))
+    bare.parse::<std::net::IpAddr>()
+        .map(|ip| to_mapped(std::net::SocketAddr::new(ip, DEFAULT_PORT)))
+        .map_err(|_| format!("{text} is not an IPv6 or IPv4 address (try '[2001:db8::1]:47600')"))
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -807,6 +809,9 @@ fn connect(host: SocketAddrV6, token: GroupToken, args: &Args) -> Result<ViewerS
 
 /// Whether `ip` is this machine: the loopback or one of its own addresses.
 fn on_this_machine(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return v4.is_loopback() || v6cast_net::discovery::local_ipv4().contains(&v4);
+    }
     ip.is_loopback() || system_snapshot().candidates.iter().any(|c| c.addr == ip)
 }
 

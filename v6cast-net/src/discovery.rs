@@ -170,6 +170,14 @@ pub fn system_snapshot() -> Snapshot {
     }
 }
 
+/// The IPv4 addresses of this computer's interfaces (a VPN's among them).
+pub fn local_ipv4() -> Vec<std::net::Ipv4Addr> {
+    netdev::get_interfaces()
+        .iter()
+        .flat_map(|iface| iface.ipv4.iter().map(|net| net.addr()))
+        .collect()
+}
+
 /// Asks the OS which source address it would use to reach the IPv6 internet.
 ///
 /// Connecting a UDP socket sends no packet; it only runs route selection.

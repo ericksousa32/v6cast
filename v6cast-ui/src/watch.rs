@@ -247,6 +247,9 @@ fn notice_for(error: &RuntimeError) -> Notice {
 }
 
 fn on_this_machine(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return v4.is_loopback() || v6cast_net::discovery::local_ipv4().contains(&v4);
+    }
     ip.is_loopback()
         || v6cast_net::discovery::system_snapshot()
             .candidates

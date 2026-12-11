@@ -7,10 +7,11 @@
 //! [`TransportSettings::auth_timeout`]. That stream then stays open as the
 //! control channel.
 //!
-//! Sockets are bound IPv6-only (`IPV6_V6ONLY`), so IPv4-mapped peers never reach
-//! the server.
+//! Sockets are dual-stack (`IPV6_V6ONLY` off): IPv6 first, and IPv4 as
+//! IPv4-mapped addresses, for hosts on an IPv4 VPN or local network (see
+//! [`crate::addr`]).
 
-use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -79,19 +80,51 @@ fn check_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Binds a UDP socket that only accepts IPv6 traffic.
-fn bind_v6_only(addr: SocketAddrV6) -> Result<std::net::UdpSocket> {
+/// Binds the endpoint's UDP socket: dual-stack IPv6, which takes IPv4 as
+/// mapped addresses (see [`crate::addr`]); or, where the system has no IPv6
+/// (turned off, or a container without it), plain IPv4 when `addr` allows.
+fn bind_socket(addr: SocketAddrV6) -> Result<std::net::UdpSocket> {
+    match bind_dual_stack(addr) {
+        Err(e) if no_ipv6(&e) => {
+            let ip = if addr.ip().is_unspecified() {
+                Ipv4Addr::UNSPECIFIED
+            } else {
+                addr.ip().to_ipv4_mapped().ok_or(e)?
+            };
+            tracing::info!("this system has no IPv6: IPv4 only");
+            Ok(std::net::UdpSocket::bind((ip, addr.port()))?)
+        }
+        result => Ok(result?),
+    }
+}
+
+/// A dual-stack socket on the unspecified address or a mapped IPv4 one:
+/// `IPV6_V6ONLY` set off explicitly, as systems differ in the default. On a
+/// plain IPv6 address IPv4 can't arrive, and Windows then refuses the IPv4
+/// socket options, so the socket stays IPv6 only.
+fn bind_dual_stack(addr: SocketAddrV6) -> std::io::Result<std::net::UdpSocket> {
     let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
-    socket.set_only_v6(true)?;
+    let ip = addr.ip();
+    socket.set_only_v6(!ip.is_unspecified() && ip.to_ipv4_mapped().is_none())?;
     socket.bind(&SocketAddr::V6(addr).into())?;
     Ok(socket.into())
 }
 
+/// Whether `error` says the system has no IPv6 (`EAFNOSUPPORT`).
+fn no_ipv6(error: &std::io::Error) -> bool {
+    const EAFNOSUPPORT: i32 = if cfg!(windows) {
+        10047
+    } else if cfg!(target_os = "macos") {
+        47
+    } else {
+        97
+    };
+    error.raw_os_error() == Some(EAFNOSUPPORT)
+}
+
+/// The endpoint's address; an IPv4 socket's, mapped.
 fn v6_local_addr(endpoint: &Endpoint) -> Result<SocketAddrV6> {
-    match endpoint.local_addr()? {
-        SocketAddr::V6(a) => Ok(a),
-        SocketAddr::V4(_) => Err(NetError::InvalidConfig("endpoint is not IPv6")),
-    }
+    Ok(crate::addr::to_mapped(endpoint.local_addr()?))
 }
 
 fn close(conn: &Connection, code: u32, reason: &[u8]) {
@@ -142,7 +175,7 @@ impl Server {
         let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(tls::server_crypto()?));
         // The client may open exactly one bidirectional stream: the control stream.
         server_config.transport_config(Arc::new(config.transport.quinn(1)?));
-        let socket = bind_v6_only(config.bind)?;
+        let socket = bind_socket(config.bind)?;
         let endpoint = Endpoint::new(
             EndpointConfig::default(),
             Some(server_config),
@@ -349,7 +382,7 @@ impl Client {
         let mut client_config = quinn::ClientConfig::new(Arc::new(tls::client_crypto()?));
         // Servers never open streams towards the client.
         client_config.transport_config(Arc::new(config.transport.quinn(0)?));
-        let socket = bind_v6_only(config.bind)?;
+        let socket = bind_socket(config.bind)?;
         let mut endpoint = Endpoint::new(
             EndpointConfig::default(),
             None,
@@ -389,8 +422,14 @@ impl Client {
     }
 
     pub(crate) async fn connect_raw(&self, server: SocketAddrV6) -> Result<Connection> {
+        // An IPv4-only socket takes the plain IPv4 address.
+        let server = if self.endpoint.local_addr()?.is_ipv4() {
+            crate::addr::unmapped(server)
+        } else {
+            SocketAddr::V6(server)
+        };
         self.endpoint
-            .connect(SocketAddr::V6(server), SERVER_NAME)?
+            .connect(server, SERVER_NAME)?
             .await
             .map_err(NetError::from_connection)
     }
@@ -434,8 +473,13 @@ pub(crate) mod tests {
 
     use super::*;
 
+    /// `[::1]`, or `127.0.0.1` (mapped) where the system has no IPv6.
     pub(crate) fn loopback() -> SocketAddrV6 {
-        SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0)
+        if std::net::UdpSocket::bind("[::1]:0").is_ok() {
+            SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0)
+        } else {
+            crate::addr::to_mapped(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        }
     }
 
     pub(crate) fn token(s: &str) -> GroupToken {
@@ -484,6 +528,24 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_viewer_reaches_the_host_over_ipv4() {
+        let any = SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0);
+        let mut config = ServerConfig::new(any, token("correct horse battery staple"));
+        config.name = "streamer".into();
+        let mut server = Server::bind(config).unwrap();
+        let mut config = ClientConfig::new(token("correct horse battery staple"));
+        config.name = "viewer".into();
+        let client = Client::new(config).unwrap();
+        let port = server.local_addr().unwrap().port();
+        let host = crate::addr::to_mapped(SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
+        let viewer = client.connect(host).await.unwrap();
+        let streamer = server.accept().await.unwrap();
+        assert_eq!(viewer.peer_name(), "streamer");
+        let peer = crate::addr::unmapped(crate::addr::to_mapped(streamer.remote_address()));
+        assert_eq!(peer.ip(), Ipv4Addr::LOCALHOST);
+    }
+
+    #[tokio::test]
     async fn after_close_the_server_goes_idle_once_its_peers_are_told() {
         let (server, _client, streamer, viewer) = pair().await;
         server.close();
@@ -501,8 +563,8 @@ pub(crate) mod tests {
         assert_eq!(streamer.session_id(), viewer.session_id());
         assert_eq!(streamer.peer_name(), "viewer");
         assert_eq!(viewer.peer_name(), "streamer");
-        assert!(server.local_addr().unwrap().ip().is_loopback());
-        assert!(matches!(viewer.remote_address(), SocketAddr::V6(_)));
+        assert!(crate::addr::unmapped_ip(*server.local_addr().unwrap().ip()).is_loopback());
+        assert!(viewer.remote_address().ip().to_canonical().is_loopback());
 
         let request = ControlMessage::PresetRequest(PresetRequest {
             preset: Preset::P1080,
