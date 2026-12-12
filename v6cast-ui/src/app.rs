@@ -5,7 +5,7 @@ mod share_view;
 mod watch_view;
 
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use egui::{
     vec2, Align, Align2, CentralPanel, Color32, CornerRadius, FontId, Frame, Layout, Margin, Panel,
@@ -16,6 +16,7 @@ use crate::i18n::{Lang, Strings};
 use crate::icons::{self, Icon};
 use crate::prefs::Store;
 use crate::share::{Share, ThumbKey};
+use crate::sounds::{Cue, Sounds};
 use crate::theme;
 use crate::watch::{Controls, Notify, Watch};
 use v6cast_runtime::Picture;
@@ -27,6 +28,9 @@ pub enum Screen {
     Share,
     Watch,
 }
+
+/// The longest the program waits for its last sound as it closes.
+const LAST_SOUND_WAIT: Duration = Duration::from_millis(1500);
 
 /// The application: what is shown, and the user's saved choices.
 pub struct App {
@@ -51,6 +55,7 @@ pub struct App {
     volume_open: bool,
     /// The pointer rests on the control bar: it stays.
     bar_held: bool,
+    sounds: Sounds,
 }
 
 impl App {
@@ -74,6 +79,7 @@ impl App {
             controls: Controls::new(Instant::now()),
             volume_open: false,
             bar_held: false,
+            sounds: Sounds::new(),
         }
     }
 
@@ -102,12 +108,47 @@ impl App {
     /// Ends what runs as the window closes: the session being watched and
     /// the one being shared, side by side, each waiting for its peers to be
     /// told.
+    ///
+    /// Leaving a session sounds as the window goes, and the program waits
+    /// for that sound (a second at most) before it ends.
     pub fn shutdown(&mut self) {
+        let leaving = self.is_sharing() || self.is_watching();
+        if leaving {
+            self.sounds.play(Cue::Left);
+        }
         let (watch, share) = (&mut self.watch, &mut self.share);
         std::thread::scope(|scope| {
             scope.spawn(|| share.shutdown());
             watch.shutdown();
         });
+        self.watch.take_cues();
+        self.share.take_cues();
+        if leaving {
+            self.sounds.wait_quiet(LAST_SOUND_WAIT);
+        }
+    }
+
+    /// Moves the sessions on and plays what they cue. Called before each
+    /// frame, and by the window between frames ([`App::ticks`]): a
+    /// minimised window draws no frames, and a viewer joining should still
+    /// be heard.
+    pub fn tick(&mut self) {
+        self.watch.poll();
+        self.share.poll();
+        for cue in self
+            .watch
+            .take_cues()
+            .into_iter()
+            .chain(self.share.take_cues())
+        {
+            self.sounds.play(cue);
+        }
+    }
+
+    /// Whether [`App::tick`] has something to follow: a session runs or
+    /// starts.
+    pub fn ticks(&self) -> bool {
+        self.is_sharing() || self.is_watching() || self.share.starting() || self.watch.connecting()
     }
 
     /// Whether this computer is sharing.
@@ -154,8 +195,7 @@ impl App {
     /// Draws the whole interface for one frame.
     pub fn ui(&mut self, ui: &mut Ui) {
         let t = self.lang().strings();
-        self.watch.poll();
-        self.share.poll();
+        self.tick();
         let fullscreen = watch_view::is_fullscreen(ui.ctx());
         let on_view = self.share_on_view(fullscreen);
         let minimized = ui.ctx().input(|i| i.viewport().minimized == Some(true));

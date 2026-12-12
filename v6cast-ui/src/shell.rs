@@ -35,6 +35,9 @@ use crate::video::{self, Layer};
 use crate::watch::{Notify, Wake};
 use v6cast_media::YuvFrame;
 
+/// How often the sessions are followed between frames while one runs.
+const TICK_EVERY: Duration = Duration::from_millis(250);
+
 /// Opens the window and runs until it is closed.
 pub fn run() -> Result<(), String> {
     let event_loop = EventLoop::<Wake>::with_user_event()
@@ -275,18 +278,26 @@ impl ApplicationHandler<Wake> for Shell {
         self.app.shutdown();
     }
 
+    /// Moves the sessions on between frames too (a minimised window draws
+    /// none), every [`TICK_EVERY`] at least while one runs.
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        match self.repaint_at {
-            Some(at) if at <= Instant::now() => {
+        self.app.tick();
+        let now = Instant::now();
+        let mut wake = match self.repaint_at {
+            Some(at) if at <= now => {
                 self.repaint_at = None;
                 if let Some(window) = &self.window {
                     window.request_redraw();
                 }
-                event_loop.set_control_flow(ControlFlow::Wait);
+                None
             }
-            Some(at) => event_loop.set_control_flow(ControlFlow::WaitUntil(at)),
-            None => event_loop.set_control_flow(ControlFlow::Wait),
+            other => other,
+        };
+        if self.app.ticks() {
+            let tick = now + TICK_EVERY;
+            wake = Some(wake.map_or(tick, |at| at.min(tick)));
         }
+        event_loop.set_control_flow(wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 }
 

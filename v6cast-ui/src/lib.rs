@@ -22,6 +22,7 @@ pub mod prefs;
 pub mod setup_preview;
 pub mod share;
 pub mod shell;
+pub mod sounds;
 pub mod theme;
 pub mod token;
 pub mod video;
