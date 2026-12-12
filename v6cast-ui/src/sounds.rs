@@ -3,7 +3,7 @@
 //! someone leaves it or it ends.
 //!
 //! The sounds are Ogg Opus files built into the program, loudness-matched
-//! (-20 LUFS) and short. A thread of their own decodes them on the first
+//! (-23.7 LUFS) and short. A thread of their own decodes them on the first
 //! cue, opens the default output when there is something to play and closes
 //! it after a few quiet seconds, so the program holds no audio device while
 //! nothing sounds. Without an output (none in this build, or none that

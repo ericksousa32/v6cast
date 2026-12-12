@@ -426,7 +426,7 @@ the window closed during a session, which waits up to 1.5 s for it). The host te
 how many watch, so viewers hear one another come and go: a host and a viewer must both be this
 version or later (control protocol version 3); an older one is refused when it connects. The
 sounds are Ogg Opus files in `v6cast-ui/assets/sounds`, built into the program and matched in
-loudness (-20 LUFS). They play on the default output, which is opened while there is something
+loudness (-23.7 LUFS). They play on the default output, which is opened while there is something
 to play and closed a few seconds after; without an output (Linux without `pipewire`) they pass
 in silence.
 
