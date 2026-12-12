@@ -51,7 +51,7 @@ pub struct HostConfig {
     /// H.264 profile asked of the encoder. Main (CABAC) by default: VA-API
     /// codes it; openh264 only codes Constrained Baseline and uses that.
     pub h264_profile: H264Profile,
-    /// Lower the preset, then the frame rate, when the encoder does not
+    /// Lower the frame rate, then the preset, when the encoder does not
     /// keep up with the frame rate (see [`crate::encoder_load`]). On by
     /// default; off keeps the profile the host chose.
     pub auto_lower: bool,

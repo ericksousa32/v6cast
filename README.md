@@ -534,11 +534,13 @@ instead of Main on a hardware encoder (if a viewer cannot decode Main), `--keyfr
 SECONDS` sets the periodic IDR (2 s by default, 1 to 10 s), `--software` uses openh264 only.
 
 **A slow encoder lowers the profile.** When the encoder takes longer than a frame period on
-average over 5 seconds (openh264 at 1080p60 and above), the host lowers the preset one step,
-keeping the frame rate (native and 1440p to 1080p, then 720p), and at the smallest size goes
-from 60 to 30 fps. It prints each step with the encode time and the command to go back
-(`1080p 60`); it never raises the profile again by itself, and at 720p 30 it only reports that
-the encoder does not keep up. `--fixed-profile` keeps the preset and frame rate chosen.
+average over 5 seconds (openh264 at 1080p60 and above), the host first goes from 60 to 30 fps,
+keeping the size, which halves the encoder's work and keeps text sharp. Only if the encoder
+still does not keep up at 30 fps does it lower the preset one step at a time (native and 1440p
+to 1080p, then 720p), so 1080p 30 comes before 720p 30. It prints each step with the encode
+time and the command to go back (`1080p 60`); it never raises the profile again by itself, and
+at 720p 30 it only reports that the encoder does not keep up. `--fixed-profile` keeps the preset
+and frame rate chosen.
 
 **Audio.** The host sends audio with the video, encoded with Opus at 128 kbit/s in 10 ms frames;
 the video's bitrate ceiling is lowered by as much. A monitor sends the whole system's audio
@@ -795,7 +797,7 @@ ZeroTier) works as well: its address shows in the list as a private IPv6 address
   keyframe period, rarely visible. `--keyframe-interval 4` on the host makes it half as
   frequent.
 - **A lowered profile stays lowered.** When the encoder cannot keep the frame rate, the host
-  lowers the preset (then the frame rate) but does not raise it again when the encoder would
+  lowers the frame rate (then the preset) but does not raise it again when the encoder would
   have room; the host types the profile to go back.
 
 ## Development

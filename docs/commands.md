@@ -93,7 +93,7 @@ host [--port N] [--token T] [--name NAME] [--monitor|--window] [--source NUMBER|
 | `--bitrate MBIT` | Fixes the bitrate in Mbit/s (0.1 to 200) | Adapts to the viewers | Yes | Yes |
 | `--baseline` | H.264 Constrained Baseline instead of Main (CABAC) on a hardware encoder, for a viewer that cannot decode Main | Main | Yes | Yes |
 | `--keyframe-interval S` | Seconds between periodic keyframes (1 to 10) | `2` | Yes | Yes |
-| `--fixed-profile` | Keeps the preset and frame rate when the encoder cannot keep up | Lowers the preset, then the frame rate, one step at a time | Yes | Yes |
+| `--fixed-profile` | Keeps the preset and frame rate when the encoder cannot keep up | Lowers the frame rate, then the preset, one step at a time | Yes | Yes |
 | `--no-audio` | Sends no audio | Audio on | Yes | Yes |
 | `--system-audio` | Sends the whole system's audio for a window too | A monitor: the system's audio; a window: its application's | Yes | Yes |
 | `--audio-app NAME` | The application whose audio goes with a shared window (its PipeWire application name, id or binary, e.g. `firefox`); its streams are looked up when the host starts | - (a window is sent without audio) | Yes | No (Windows finds the window's application itself; Windows 11 or Windows 10 build 20348+) |

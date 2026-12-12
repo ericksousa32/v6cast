@@ -8,10 +8,11 @@
 //! window of [`LOAD_WINDOW`]; when the average is over [`BUSY_LIMIT`] of the
 //! frame period, the host lowers the profile one step ([`lower`]):
 //!
-//! * the resolution first, keeping the frame rate (Native and 1440p to
-//!   1080p, then 720p), skipping a preset that would not make the picture
-//!   smaller for this source;
-//! * at the smallest size, 60 fps to 30 fps;
+//! * the frame rate first, keeping the size: 60 fps to 30 fps, which halves
+//!   the encoder's work and keeps text sharp;
+//! * at 30 fps, the resolution (Native and 1440p to 1080p, then 720p),
+//!   skipping a preset that would not make the picture smaller for this
+//!   source. 720p only comes once even 1080p 30 does not keep up;
 //! * at 720p 30 (or the smallest size at 30 fps) it stays: the host only
 //!   reports that the encoder does not keep up.
 //!
@@ -99,7 +100,7 @@ pub fn period_of(rate: FrameRate) -> Duration {
 }
 
 /// The next profile down from `preset` at `rate` for a stream of `current`
-/// pixels captured from `source`: a smaller size first, then 30 fps.
+/// pixels captured from `source`: 30 fps first, then a smaller size.
 /// `None` when nothing is left to lower.
 pub fn lower(
     preset: Preset,
@@ -107,19 +108,18 @@ pub fn lower(
     source: Resolution,
     current: Resolution,
 ) -> Option<(Preset, FrameRate)> {
+    if rate == FrameRate::Fps60 {
+        return Some((preset, FrameRate::Fps30));
+    }
     let pixels = |r: Resolution| u64::from(r.width) * u64::from(r.height);
-    let smaller = [Preset::P1440, Preset::P1080, Preset::P720]
+    [Preset::P1440, Preset::P1080, Preset::P720]
         .into_iter()
         .find(|&p| {
             output_for(p)
                 .for_source(source)
                 .is_ok_and(|size| pixels(size) < pixels(current))
-        });
-    match (smaller, rate) {
-        (Some(p), _) => Some((p, rate)),
-        (None, FrameRate::Fps60) => Some((preset, FrameRate::Fps30)),
-        (None, FrameRate::Fps30) => None,
-    }
+        })
+        .map(|p| (p, FrameRate::Fps30))
 }
 
 #[cfg(test)]
@@ -187,24 +187,38 @@ mod tests {
     }
 
     #[test]
-    fn the_size_goes_down_first_then_the_rate() {
+    fn the_rate_goes_down_first_then_the_size() {
         let screen = r(1920, 1080);
         assert_eq!(
             lower(Preset::P1080, FrameRate::Fps60, screen, r(1920, 1080)),
-            Some((Preset::P720, FrameRate::Fps60))
+            Some((Preset::P1080, FrameRate::Fps30))
         );
+        // 720p only once even 1080p at 30 fps does not keep up.
         assert_eq!(
-            lower(Preset::P720, FrameRate::Fps60, screen, r(1280, 720)),
+            lower(Preset::P1080, FrameRate::Fps30, screen, r(1920, 1080)),
             Some((Preset::P720, FrameRate::Fps30))
         );
         assert_eq!(
             lower(Preset::P720, FrameRate::Fps30, screen, r(1280, 720)),
             None
         );
-        // 1080p at 30 fps goes to 720p at 30 fps.
+        // 720p at 60 fps goes to 30 fps, and stays there.
         assert_eq!(
-            lower(Preset::P1080, FrameRate::Fps30, screen, r(1920, 1080)),
+            lower(Preset::P720, FrameRate::Fps60, screen, r(1280, 720)),
             Some((Preset::P720, FrameRate::Fps30))
+        );
+    }
+
+    #[test]
+    fn a_large_picture_comes_down_to_1080p_before_720p() {
+        let screen = r(2560, 1440);
+        assert_eq!(
+            lower(Preset::Native, FrameRate::Fps60, screen, screen),
+            Some((Preset::Native, FrameRate::Fps30))
+        );
+        assert_eq!(
+            lower(Preset::Native, FrameRate::Fps30, screen, screen),
+            Some((Preset::P1080, FrameRate::Fps30))
         );
     }
 
@@ -214,26 +228,20 @@ mod tests {
         assert_eq!(
             lower(
                 Preset::Native,
-                FrameRate::Fps60,
+                FrameRate::Fps30,
                 r(3840, 2160),
                 r(2560, 1440)
             ),
-            Some((Preset::P1080, FrameRate::Fps60))
-        );
-        // Native on a 1440p screen goes to 1080p.
-        assert_eq!(
-            lower(
-                Preset::Native,
-                FrameRate::Fps60,
-                r(2560, 1440),
-                r(2560, 1440)
-            ),
-            Some((Preset::P1080, FrameRate::Fps60))
+            Some((Preset::P1080, FrameRate::Fps30))
         );
         // A small window already under 720p: only the rate is left.
         assert_eq!(
             lower(Preset::P1080, FrameRate::Fps60, r(1000, 600), r(1000, 600)),
             Some((Preset::P1080, FrameRate::Fps30))
+        );
+        assert_eq!(
+            lower(Preset::P1080, FrameRate::Fps30, r(1000, 600), r(1000, 600)),
+            None
         );
     }
 }

@@ -31,9 +31,9 @@
 //! * `q` (or end of input): stop.
 //!
 //! When the encoder cannot keep up with the frame rate (openh264 at large
-//! sizes), the host lowers the preset one step, then the frame rate at the
-//! smallest size, and says so; it does not raise them again by itself (type
-//! the profile to go back). `--fixed-profile` keeps the profile chosen.
+//! sizes), the host lowers the frame rate to 30 fps, then the preset one step
+//! at a time, and says so; it does not raise them again by itself (type the
+//! profile to go back). `--fixed-profile` keeps the profile chosen.
 //!
 //! Audio goes with the video, encoded with Opus: the whole system's audio
 //! for a monitor; for a window, only its application's audio where that can
@@ -111,7 +111,7 @@ const USAGE: &str = "usage: host [--port N] [--token T] [--name NAME] [--monitor
     --baseline codes H.264 Constrained Baseline instead of Main (CABAC) on a hardware encoder.\n\
     --keyframe-interval sets the periodic IDR (default 2 s, 1 to 10 s).\n\
     --fixed-profile keeps the preset and frame rate when the encoder cannot keep up; by \
-    default the host lowers the preset, then the frame rate, one step at a time.\n\
+    default the host lowers the frame rate, then the preset, one step at a time.\n\
     Audio: a monitor sends the whole system's audio; a window only its application's, where \
     it can be taken (Windows 11; on Linux name the application with --audio-app, e.g. \
     firefox), else none. --system-audio sends the whole system's audio for a window too; \
