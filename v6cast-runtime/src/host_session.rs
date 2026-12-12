@@ -1301,17 +1301,24 @@ async fn serve(shared: Arc<Shared>, session: Arc<Session>, mut stop: watch::Rece
         Ok(()) => loop {
             // Here, not in the select's branch: its outputs hold a lock guard
             // that cannot be kept across an await.
+            //
+            // No timeout of its own: a viewer that stopped reading waits here
+            // until the next stream change finds it slow, with every other
+            // such viewer at once (see `Shared::announce`).
             let viewers = *audience.borrow_and_update();
             if told != Some(viewers) {
                 told = Some(viewers);
                 let msg = ControlMessage::Audience(Audience { viewers });
-                if let Err(reason) =
-                    write_control(&session, msg, shared.settings.config_timeout).await
-                {
-                    if reason == LeaveReason::SlowControl {
-                        shared.kick(id, &session, reason);
+                tokio::select! {
+                    sent = session.send_control(&msg) => {
+                        if sent.is_err() {
+                            break LeaveReason::Disconnected;
+                        }
                     }
-                    break reason;
+                    _ = stop.wait_for(|stopped| *stopped) => {
+                        session.close();
+                        break LeaveReason::HostStopped;
+                    }
                 }
             }
             let held_preset = shared.preset_due_at(id);
