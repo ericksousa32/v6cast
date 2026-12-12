@@ -665,7 +665,6 @@ mod tests {
             for live in [false, true] {
                 let mut app = app(Some(lang), "alex");
                 if live {
-                    // The note under the setting shows while a session runs.
                     app.share.phase = Phase::Sharing(Box::new(offline_sharing()));
                 }
                 app.open_settings();

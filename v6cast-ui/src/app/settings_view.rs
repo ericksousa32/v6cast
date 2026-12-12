@@ -4,11 +4,11 @@
 //!
 //! What it changes is saved at once, as every other choice. The video
 //! backend is read when a share or a connection starts, so a session that
-//! runs keeps the one it started with; the panel says so while one runs.
+//! runs keeps the one it started with.
 
 use egui::{
-    pos2, vec2, Align, Align2, Color32, Context, CornerRadius, Frame, Id, Layout, Margin, Rect,
-    RichText, Sense, Stroke, Ui, UiBuilder,
+    pos2, vec2, Align2, Color32, Context, CornerRadius, Frame, Id, Margin, Rect, RichText, Sense,
+    Stroke, Ui, UiBuilder,
 };
 
 use super::App;
@@ -85,7 +85,6 @@ impl App {
     /// The System section. True when its close button was clicked.
     fn system_section(&mut self, ui: &mut Ui, t: &Strings) -> bool {
         let close = section_header(ui, t.settings_system, t.close);
-        let session = self.ticks();
         Frame::NONE
             .inner_margin(Margin::symmetric(40, 28))
             .show(ui, |ui| {
@@ -102,10 +101,6 @@ impl App {
                 .changed()
                 {
                     self.prefs.get_mut().hardware_acceleration = on;
-                }
-                if session {
-                    ui.add_space(12.0);
-                    note(ui, t.settings_next_session);
                 }
             });
         close
@@ -215,22 +210,4 @@ fn switch(ui: &mut Ui, on: &mut bool, label: &str) -> egui::Response {
     ui.painter()
         .circle_filled(pos2(knob_x, rect.center().y), radius - 3.0, Color32::WHITE);
     response
-}
-
-/// A line of information under the settings, with a bar in the accent
-/// colour on its left.
-fn note(ui: &mut Ui, text: &str) {
-    Frame::NONE
-        .fill(theme::CARD)
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(14, 10))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                let (bar, _) = ui.allocate_exact_size(vec2(3.0, 18.0), Sense::hover());
-                ui.painter().rect_filled(bar, 1.5, theme::ACCENT);
-                ui.add_space(8.0);
-                ui.add(egui::Label::new(RichText::new(text).size(13.0).color(theme::TEXT)).wrap());
-            });
-        });
 }

@@ -449,7 +449,7 @@ Linux, Media Foundation on Windows), and on the processor otherwise. Turned off,
 processor (openh264): a way out when the GPU's encoder or decoder misbehaves, at the cost of more
 processor time (a host whose encoder cannot keep up lowers the quality by itself, as with any
 encoder). The choice is read when a share or a connection starts: a session that runs keeps what
-it started with, and the panel says so. The window itself is drawn on the GPU either way.
+it started with. The window itself is drawn on the GPU either way.
 
 The application remembers what the user picks (language, name, quality, frame rate, audio, the
 fixed token if one is set, the viewer's volume, mute and statistics, hardware acceleration) in
