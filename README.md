@@ -135,6 +135,17 @@ The audio codec builds libopus from source with CMake, so `cmake` must be instal
 (`sudo dnf install cmake` on Fedora; on Windows, the CMake that comes with the Visual Studio
 build tools or `winget install Kitware.CMake`).
 
+The software video encoder, openh264, is also built from source, and its SIMD routines need
+`nasm` (`sudo dnf install nasm` on Fedora; on Windows `winget install NASM.NASM`, then add
+`C:\Program Files\NASM` to the `PATH` or set `NASM` to the full path of `nasm.exe`). Without it
+the build still succeeds, with a warning, but openh264 is about three times slower (in a test
+with scrolling text, about 40 ms instead of 15 ms per 1080p frame), so a share on the processor
+falls to 720p 30. Once nasm is installed, rebuild openh264 so it picks it up:
+
+```bash
+cargo clean -p openh264-sys2 -p v6cast-media
+```
+
 ### Build, test and lint
 
 Run these from the repository root:
@@ -163,6 +174,7 @@ and executes, in order:
 1. `cargo fmt --all --check`
 2. `cargo clippy --workspace --all-targets -- -D warnings`
 3. `cargo test --workspace`
+4. a check that openh264 was built with its nasm assembly (both jobs install nasm first)
 
 On Windows it then builds the application and the `view` and `host` programs in release mode
 and publishes them as the `v6cast-app-windows`, `v6cast-view-windows` and `v6cast-host-windows`

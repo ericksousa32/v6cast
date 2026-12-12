@@ -28,6 +28,20 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      # openh264 (the software encoder) builds its SIMD assembly only when
+      # nasm is on the PATH, and is about three times slower without it.
+      - name: Install nasm (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nasm
+
+      - name: Install nasm (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          choco install nasm -y --no-progress
+          echo "C:\Program Files\NASM" >> $env:GITHUB_PATH
+
       - name: Check formatting
         run: cargo fmt --all --check
 
@@ -36,6 +50,10 @@ jobs:
 
       - name: Test
         run: cargo test --workspace
+
+      - name: Check that openh264 was built with its assembly
+        shell: bash
+        run: find target -path '*openh264-sys2*' -name 'satd_sad.o' | grep -q . || { echo "::error::openh264 was built without nasm"; exit 1; }
 
       # The view and host programs for Windows, so testing does not need a
       # Rust toolchain on that machine.
@@ -125,13 +143,17 @@ jobs:
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
+        with:
+          # A new key since nasm is installed: openh264 built without it
+          # must not come back from the cache.
+          key: nasm
 
       - name: Install system libraries for VA-API and PipeWire
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libva-dev libgbm-dev libdrm-dev libclang-dev clang pkg-config \
-            libpipewire-0.3-dev libspa-0.2-dev
+            libpipewire-0.3-dev libspa-0.2-dev nasm
 
       - name: Clippy (vaapi, pipewire)
         run: cargo clippy -p v6cast-media -p v6cast-runtime -p v6cast-ui --all-targets --features vaapi,pipewire -- -D warnings
@@ -149,6 +171,9 @@ jobs:
           cargo build --release -p v6cast-ui --features vaapi,pipewire
           # A tarball keeps the executable bits, which artifacts drop.
           tar -czf v6cast-linux.tar.gz -C target/release v6cast -C examples host view
+
+      - name: Check that openh264 was built with its assembly
+        run: find target -path '*openh264-sys2*' -name 'satd_sad.o' | grep -q . || { echo "::error::openh264 was built without nasm"; exit 1; }
 
       - name: Upload the Linux application and the host and view programs
         uses: actions/upload-artifact@v4
