@@ -3828,6 +3828,7 @@ dependencies = [
  "netdev",
  "quinn",
  "rcgen",
+ "ring",
  "rustls",
  "socket2",
  "subtle",

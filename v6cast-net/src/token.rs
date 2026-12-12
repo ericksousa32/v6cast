@@ -2,8 +2,9 @@
 
 use std::fmt;
 
+use ring::{digest, hmac};
 use subtle::ConstantTimeEq;
-use v6cast_protocol::control::MAX_TOKEN_LEN;
+use v6cast_protocol::control::{MAX_TOKEN_LEN, PROOF_LEN};
 
 use crate::error::{NetError, Result};
 
@@ -65,6 +66,37 @@ impl GroupToken {
         let same_bytes = self.padded.ct_eq(&other);
         fits && bool::from(same_len & same_bytes)
     }
+
+    /// HMAC-SHA256 of `label` and `binding`, keyed by the token: a proof that
+    /// the token is known which does not reveal it.
+    ///
+    /// The key is the token's SHA-256, not the token: HMAC pads a short key
+    /// with zero bytes, so a token and the same token with trailing zero bytes
+    /// would give the same proof. A key of fixed length keeps them apart, as
+    /// [`GroupToken::verify`] does.
+    pub(crate) fn proof(&self, label: &[u8], binding: &[u8]) -> [u8; PROOF_LEN] {
+        let key = hmac::Key::new(
+            hmac::HMAC_SHA256,
+            digest::digest(&digest::SHA256, self.as_bytes()).as_ref(),
+        );
+        let mut ctx = hmac::Context::with_key(&key);
+        ctx.update(label);
+        ctx.update(binding);
+        let mut out = [0u8; PROOF_LEN];
+        out.copy_from_slice(ctx.sign().as_ref());
+        out
+    }
+
+    /// Whether `candidate` is [`GroupToken::proof`] of `label` and
+    /// `binding`, compared in constant time.
+    pub(crate) fn verify_proof(
+        &self,
+        label: &[u8],
+        binding: &[u8],
+        candidate: &[u8; PROOF_LEN],
+    ) -> bool {
+        self.proof(label, binding).ct_eq(candidate).into()
+    }
 }
 
 impl fmt::Debug for GroupToken {
@@ -114,6 +146,27 @@ mod tests {
         assert!(GroupToken::new([7u8; MAX_TOKEN_LEN + 1]).is_err());
         let max = GroupToken::new([7u8; MAX_TOKEN_LEN]).unwrap();
         assert!(max.verify(&[7u8; MAX_TOKEN_LEN]));
+    }
+
+    #[test]
+    fn a_proof_holds_only_for_its_token_label_and_binding() {
+        let t = GroupToken::new("friends-only-group").unwrap();
+        let other = GroupToken::new("friends-only-grouq").unwrap();
+        let p = t.proof(b"client", &[7; 32]);
+        assert!(t.verify_proof(b"client", &[7; 32], &p));
+        assert!(!t.verify_proof(b"server", &[7; 32], &p));
+        assert!(!t.verify_proof(b"client", &[8; 32], &p));
+        assert!(!other.verify_proof(b"client", &[7; 32], &p));
+        // Trailing zero bytes are part of the token (HMAC would pad them away).
+        let padded = GroupToken::new(b"friends-only-group\0").unwrap();
+        assert!(!padded.verify_proof(b"client", &[7; 32], &p));
+        let long = GroupToken::new([b'k'; MAX_TOKEN_LEN]).unwrap();
+        let shorter = GroupToken::new([b'k'; MAX_TOKEN_LEN - 1]).unwrap();
+        assert_ne!(long.proof(b"x", b""), shorter.proof(b"x", b""));
+        // The proof does not carry the token.
+        assert!(!p
+            .windows(4)
+            .any(|w| b"friends-only-group".windows(4).any(|t| t == w)));
     }
 
     #[test]

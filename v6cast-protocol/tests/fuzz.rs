@@ -6,7 +6,7 @@
 
 use std::time::{Duration, Instant};
 
-use v6cast_protocol::control::{FRAME_PREFIX_LEN, MAX_CONTROL_FRAME};
+use v6cast_protocol::control::{FRAME_PREFIX_LEN, MAX_CONTROL_FRAME, PROOF_LEN};
 use v6cast_protocol::media::MAX_FRAME_LEN;
 use v6cast_protocol::{
     decode_datagram, fragment::fragment_span, ControlMessage, FrameRate, Hello, HelloAck,
@@ -46,17 +46,18 @@ fn sample_messages() -> Vec<ControlMessage> {
     vec![
         ControlMessage::Hello(Hello {
             protocol_version: CONTROL_VERSION,
-            token: b"friends only".to_vec(),
+            proof: [0x5A; PROOF_LEN],
             peer_name: "ana".into(),
         }),
         ControlMessage::Hello(Hello {
             protocol_version: CONTROL_VERSION,
-            token: vec![0xAB; 255],
+            proof: [0xAB; PROOF_LEN],
             peer_name: "x".repeat(64),
         }),
         ControlMessage::HelloAck(HelloAck {
             protocol_version: CONTROL_VERSION,
             session_id: u64::MAX,
+            proof: [0x3C; PROOF_LEN],
             peer_name: "streamer".into(),
         }),
         ControlMessage::StreamConfig(StreamConfig {

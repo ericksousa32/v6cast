@@ -135,6 +135,10 @@ impl App {
     pub fn tick(&mut self) {
         self.watch.poll();
         self.share.poll();
+        let echoes = self.share.echoes();
+        if let Some(watching) = self.watch.watching_mut() {
+            watching.guard_echo(echoes);
+        }
         for cue in self
             .watch
             .take_cues()

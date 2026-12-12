@@ -57,15 +57,24 @@ The code is a Cargo workspace with five crates:
 
 ### Authentication
 
-- Each server instance generates a self-signed TLS 1.3 certificate at startup.
-- Peers authenticate with a shared **group token**. The client sends it in the first
-  control message (`Hello`). The server compares it in constant time (`subtle`) and either
-  answers or closes the connection at once with `AUTH_FAILED`.
+- Each server instance generates a self-signed TLS 1.3 certificate at startup. The client
+  accepts any certificate: the group token, not the certificate, says who belongs.
+- Peers authenticate with a shared **group token**, which never goes on the wire. Each side
+  proves that it knows it with an HMAC-SHA256, keyed by the token's SHA-256, over a value
+  that only the two ends of this TLS session can derive (a TLS 1.3 exporter). The client
+  proves first, in the first control message (`Hello`); the server checks the proof in
+  constant time and either answers with its own proof (`HelloAck`) or closes the connection
+  at once with `AUTH_FAILED`. The client checks the server's proof before it trusts
+  anything the server says, and closes the connection when it is wrong.
+- A man-in-the-middle holds a different TLS session with each side, so neither proof is of
+  use to it, and a computer that answers at the host's address without the token is refused.
 - A client that sends nothing is closed after the authentication timeout (5 seconds by
   default).
+- Peers of different protocol versions are told so: the ALPN identifier (`v6cast/2`) changes
+  when the handshake does, and the control version is checked after the proof.
 
-Read the [known limits](#known-limits) before relying on this: the client does not pin
-the server's certificate.
+Read the [known limits](#known-limits): a computer that pretends to be the host gets the
+client's proof, against which it could test guesses of the token.
 
 ### IPv6 discovery
 
@@ -195,8 +204,9 @@ The `v6cast-media` crate (Linux and Windows) contains these modules:
   scaled I420 with monotonic timestamps; frames the consumer cannot take are dropped and
   counted.
 - **Audio** (`audio`; on Linux with the `pipewire` feature, on Windows through WASAPI): a
-  monitor shares the system output (loopback of the default output device). A window shares
-  only its application's audio when that can be found; otherwise the stream goes on without
+  monitor shares the system output (loopback of the default output device), which carries
+  v6cast's own sounds and a stream it shows (`AudioCapture::includes_own_output`). A window
+  shares only its application's audio when that can be found; otherwise the stream goes on without
   audio and no error is raised. On Windows the window's process and its child processes are
   captured with process loopback, which needs Windows 11 or Windows 10 build 20348 or later
   (not Windows 10 22H2). The whole system's audio can be asked for instead, and
@@ -415,7 +425,9 @@ pointer with them:
 - full screen, and Leave.
 
 When the host is on the same computer, the audio starts muted: the host would capture it and
-send it back, an echo that grows. If the session ends (the host stops, the connection drops),
+send it back, an echo that grows. For the same reason the audio is muted while this computer
+shares the system's audio, which carries v6cast's own sound, and comes back as it was when the
+share stops; `M` turns it on anyway. If the session ends (the host stops, the connection drops),
 the window returns to the form and says why.
 
 **Sounds.** Short sounds mark what happens in a session: one when this computer starts sharing;
@@ -532,7 +544,8 @@ viewer is told what audio comes, or why none does, when it joins, and plays it (
 below).
 
 The host and the viewers must come from the same version: the control protocol changed with the
-audio (version 2), and a viewer of an older build is refused.
+audio (version 2) and with proofs of the token instead of the token (version 4, ALPN
+`v6cast/2`). A viewer of another build is refused, and the window says that the versions differ.
 
 **Smooth motion needs the host's screen at 60 Hz** (or 120 Hz) when sending 60 fps. At 75 Hz,
 for example, the compositor draws 75 frames a second and v6cast sends 60, so one frame in five
@@ -732,9 +745,17 @@ ZeroTier) works as well: its address shows in the list as a private IPv6 address
 
 ## Known limits
 
-- **No certificate pinning.** The client accepts any server certificate and checks
-  only the handshake signature, so an active man-in-the-middle could relay the connection
-  and learn the group token. Pinning is not planned. Use v6cast only on networks you trust.
+- **A host impostor can test guesses of the token.** The client accepts any certificate, so a
+  computer that answers at the host's address (or an active man-in-the-middle) gets the client's
+  proof of the token. The proof does not carry the token, and the client refuses that computer,
+  but it can test guesses against the proof offline. A generated token (about 116 random bits)
+  cannot be guessed; a fixed token typed by hand should be long and random too.
+- **The system's audio carries v6cast's own sounds.** The loopback of the output device
+  takes everything the computer plays, so a host that shares the system's audio sends its own
+  join, leave and start sounds to its viewers. A stream watched on that computer would go out
+  too, so it is muted while the share runs. PipeWire's loopback cannot leave one program out;
+  Windows' process loopback can, but then also drops audio of the communications category,
+  such as the other side of a call.
 - **Discovery polls every 5 seconds.** A change of address is published up to 5 seconds
   late.
 - **No overlay fallback.** If IPv6 is not reachable end to end, v6cast does not connect.

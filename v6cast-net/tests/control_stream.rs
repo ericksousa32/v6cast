@@ -15,6 +15,16 @@ use v6cast_protocol::{
     StreamConfig, TelemetryReport, CONTROL_VERSION,
 };
 
+/// The raw peer's proof of [`TOKEN`] on its connection.
+fn client_proof(peer: &RawPeer) -> [u8; v6cast_protocol::control::PROOF_LEN] {
+    v6cast_net::auth::proof(
+        &peer.connection,
+        &token(TOKEN),
+        v6cast_net::auth::Side::Client,
+    )
+    .expect("proof")
+}
+
 async fn pair() -> (
     v6cast_net::Server,
     v6cast_net::Client,
@@ -42,7 +52,7 @@ async fn authenticated_raw_peer() -> (
     let peer = RawPeer::connect(server.local_addr().unwrap()).await;
     let hello = encode(&ControlMessage::Hello(Hello {
         protocol_version: CONTROL_VERSION,
-        token: TOKEN.into(),
+        proof: client_proof(&peer),
         peer_name: "raw".into(),
     }));
     let (send, mut recv) = peer.send_on_new_stream(&hello).await;
@@ -317,7 +327,7 @@ async fn messages_pipelined_right_behind_the_hello_are_not_lost() {
     let peer = RawPeer::connect(server.local_addr().unwrap()).await;
     let mut wire = encode(&ControlMessage::Hello(Hello {
         protocol_version: CONTROL_VERSION,
-        token: TOKEN.into(),
+        proof: client_proof(&peer),
         peer_name: "raw".into(),
     }));
     let follow_ups: Vec<_> = (0..20).map(mixed).collect();

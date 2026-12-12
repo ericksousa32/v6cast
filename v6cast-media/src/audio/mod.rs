@@ -3,7 +3,11 @@
 //! The rule from the plan:
 //!
 //! * **Desktop** ([`CaptureSource::Monitor`]): the full system output, through
-//!   a loopback of the default output device.
+//!   a loopback of the default output device. That carries v6cast's own
+//!   sound too ([`AudioCapture::includes_own_output`]). Windows' process
+//!   loopback could leave v6cast out (exclude mode), but it is not used: it
+//!   also leaves out audio of the communications category, such as the other
+//!   side of a call, which the system's audio is expected to carry.
 //! * **Window** ([`CaptureSource::Window`]): only the audio of that window's
 //!   application. When the window cannot be tied to an application, or its
 //!   audio cannot be taken apart from the rest, the stream goes on **without
@@ -443,6 +447,14 @@ impl AudioCapture {
         &self.plan
     }
 
+    /// Whether the audio carries what this process itself plays: its sounds,
+    /// and the audio of a stream it shows. The system loopback does, on Linux
+    /// and Windows alike; a viewer that hears it would hear its own audio come
+    /// back, and two computers that watch each other would echo.
+    pub fn includes_own_output(&self) -> bool {
+        self.plan == AudioPlan::SystemLoopback
+    }
+
     pub fn is_silent(&self) -> bool {
         matches!(self.plan, AudioPlan::Silent(_))
     }
@@ -487,6 +499,7 @@ mod tests {
         }
         let audio = AudioCapture::start_auto(CaptureSource::Window, None, MediaEpoch::now());
         assert_eq!(audio.plan(), &AudioPlan::Silent(SilentReason::Unsupported));
+        assert!(!audio.includes_own_output());
     }
 
     fn sink(id: u32) -> AudioNode {

@@ -5,8 +5,9 @@
 //!   networks. Media uses unreliable QUIC datagrams; the control channel is
 //!   one reliable stream.
 //! * Authentication: per-instance self-signed TLS 1.3 certificate and a
-//!   pre-shared [`GroupToken`] checked in constant time on the first stream.
-//!   Wrong or missing tokens close the connection at once.
+//!   pre-shared [`GroupToken`] that each side proves it knows, bound to the
+//!   TLS session, on the first stream ([`auth`]). The token never goes on the
+//!   wire. A wrong proof closes the connection at once.
 //! * [`FanOut`]: one encoded stream copied to every viewer; a slow viewer
 //!   skips frames instead of delaying the others.
 //! * [`discovery`]: stable IPv6 global address of the active interface and a
@@ -16,6 +17,7 @@
 #![forbid(unsafe_code)]
 
 pub mod addr;
+pub mod auth;
 pub mod discovery;
 mod endpoint;
 pub mod error;
