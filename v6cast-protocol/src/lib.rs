@@ -18,8 +18,9 @@ pub mod fragment;
 pub mod media;
 
 pub use control::{
-    AudioConfig, AudioOff, Codec, ControlMessage, FrameRate, Hello, HelloAck, KeyframeRequest,
-    OpusConfig, Preset, PresetRequest, StreamConfig, TelemetryReport, CONTROL_VERSION,
+    Audience, AudioConfig, AudioOff, Codec, ControlMessage, FrameRate, Hello, HelloAck,
+    KeyframeRequest, OpusConfig, Preset, PresetRequest, StreamConfig, TelemetryReport,
+    CONTROL_VERSION,
 };
 pub use error::{ProtocolError, Result};
 pub use fragment::{
