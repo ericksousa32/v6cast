@@ -28,8 +28,9 @@ use v6cast_net::{
     BroadcastReport, Client, ClientConfig, DatagramSink, FanOut, GroupToken, NetError, Session,
 };
 use v6cast_protocol::{
-    Codec, ControlMessage, Frame, Hello, HelloAck, KeyframeRequest, MediaFlags, PresetRequest,
-    Push, Reassembler, StreamConfig, TelemetryReport, CONTROL_VERSION, IPV6_SAFE_DATAGRAM,
+    Audience, Codec, ControlMessage, Frame, Hello, HelloAck, KeyframeRequest, MediaFlags,
+    PresetRequest, Push, Reassembler, StreamConfig, TelemetryReport, CONTROL_VERSION,
+    IPV6_SAFE_DATAGRAM,
 };
 use v6cast_runtime::keyframe_cover::{cover_window, MAX_COVER_WINDOW, MIN_COVER_WINDOW};
 use v6cast_runtime::source::output_for;
@@ -669,13 +670,22 @@ fn several_stuck_viewers_cost_one_timeout_not_one_each() {
     let reading = spawn_reader(&rt, fine);
     let mut closes = Vec::new();
     let mut slows = Vec::new();
-    for i in 0..5 {
+    // Every viewer is told how many watch each time someone joins: the
+    // first of these viewers gets more of those messages than the last.
+    // Each window takes its own share of them, so all five fill on the
+    // same stream change: stuck at once, as this test means.
+    let audience = ControlMessage::Audience(Audience { viewers: 1 })
+        .encode_frame()
+        .unwrap()
+        .len() as u32;
+    for i in 0..5u32 {
+        let told = 5 - i;
         let s = rt
             .block_on(Raw::connect(
                 addr,
                 TOKEN.as_bytes(),
                 &format!("slow{i}"),
-                Some(64),
+                Some(64 + audience * told),
                 true,
             ))
             .unwrap();
