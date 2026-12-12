@@ -60,6 +60,10 @@ pub enum Notice {
     /// The host could not be reached (the network's error is logged).
     Unreachable,
     NoDecoder,
+    /// The host runs another version of v6cast.
+    Version,
+    /// The computer at the address did not prove that it knows the token.
+    Impostor,
     Failed,
     Ended(EndReason),
 }
@@ -223,6 +227,11 @@ fn connect(
 fn notice_for(error: &RuntimeError) -> Notice {
     match error {
         RuntimeError::Net(NetError::AuthRejected) => Notice::Rejected,
+        RuntimeError::Net(NetError::VersionMismatch) => Notice::Version,
+        RuntimeError::Net(e @ NetError::ServerAuthFailed) => {
+            crate::log_error("connecting", e);
+            Notice::Impostor
+        }
         RuntimeError::ConnectTimeout(_) => Notice::NoAnswer,
         RuntimeError::Net(e) if e.is_timeout() => Notice::NoAnswer,
         RuntimeError::Net(e) if e.is_no_route() => Notice::NoRoute,
@@ -786,6 +795,15 @@ mod tests {
             )),),
             Notice::Unreachable
         ));
+        // Another version is not worth trying again.
+        assert_eq!(
+            notice_for(&RuntimeError::Net(NetError::VersionMismatch)),
+            Notice::Version
+        );
+        assert_eq!(
+            notice_for(&RuntimeError::Net(NetError::ServerAuthFailed)),
+            Notice::Impostor
+        );
         assert!(!Notice::Ended(EndReason::HostClosed).is_error());
         assert!(Notice::Ended(EndReason::Disconnected).is_error());
     }

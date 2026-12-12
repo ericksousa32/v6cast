@@ -541,7 +541,8 @@ viewer is told what audio comes, or why none does, when it joins, and plays it (
 below).
 
 The host and the viewers must come from the same version: the control protocol changed with the
-audio (version 2), and a viewer of an older build is refused.
+audio (version 2) and with proofs of the token instead of the token (version 4, ALPN
+`v6cast/2`). A viewer of another build is refused, and the window says that the versions differ.
 
 **Smooth motion needs the host's screen at 60 Hz** (or 120 Hz) when sending 60 fps. At 75 Hz,
 for example, the compositor draws 75 frames a second and v6cast sends 60, so one frame in five

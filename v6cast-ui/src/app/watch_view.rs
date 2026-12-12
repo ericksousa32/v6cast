@@ -523,6 +523,8 @@ pub(super) fn notice_text(t: &Strings, notice: &Notice) -> String {
         Notice::NoRoute => t.err_no_route,
         Notice::Unreachable => t.err_unreachable,
         Notice::NoDecoder => t.err_no_decoder,
+        Notice::Version => t.err_version,
+        Notice::Impostor => t.err_impostor,
         Notice::Failed => t.err_failed,
         Notice::Ended(reason) => match reason {
             EndReason::HostClosed | EndReason::Stopped => t.ended_host,
