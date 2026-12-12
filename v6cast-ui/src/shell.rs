@@ -6,8 +6,11 @@
 //! callback ([`crate::video`]), so the controls are drawn over the picture.
 //!
 //! The threads of a session wake the event loop with [`Wake`] events: a new
-//! picture of the host being watched, or of this computer's own share, is
-//! uploaded to the GPU at once and drawn on the next frame.
+//! picture of the host being watched, or of this computer's own share, waits
+//! for the next frame, which uploads it to the GPU and draws it. Only the
+//! latest picture of each layer waits: while the window is minimised the
+//! system asks for no frames, and uploading every picture then would pile
+//! up GPU copies that only a drawn frame frees.
 //!
 //! Everything that talks to the display server is dropped in
 //! [`ApplicationHandler::exiting`], while the event loop still holds the
@@ -30,6 +33,7 @@ use crate::prefs::{self, Store};
 use crate::theme;
 use crate::video::{self, Layer};
 use crate::watch::{Notify, Wake};
+use v6cast_media::YuvFrame;
 
 /// Opens the window and runs until it is closed.
 pub fn run() -> Result<(), String> {
@@ -70,7 +74,34 @@ struct Shell {
     viewport: ViewportInfo,
     /// When egui asked to be drawn again, if not at once.
     repaint_at: Option<Instant>,
+    /// The latest picture of each layer, uploaded on the next frame.
+    pending: Pending,
     error: Option<String>,
+}
+
+/// The latest picture of each layer not yet uploaded to the GPU.
+#[derive(Default)]
+struct Pending {
+    watch: Option<YuvFrame>,
+    preview: Option<YuvFrame>,
+}
+
+impl Pending {
+    fn slot(&mut self, layer: Layer) -> &mut Option<YuvFrame> {
+        match layer {
+            Layer::Watch => &mut self.watch,
+            Layer::Preview => &mut self.preview,
+        }
+    }
+
+    /// Keeps `frame` in place of any picture of `layer` still waiting.
+    fn put(&mut self, layer: Layer, frame: YuvFrame) {
+        *self.slot(layer) = Some(frame);
+    }
+
+    fn take(&mut self, layer: Layer) -> Option<YuvFrame> {
+        self.slot(layer).take()
+    }
 }
 
 impl Shell {
@@ -85,6 +116,7 @@ impl Shell {
             egui: None,
             viewport: ViewportInfo::default(),
             repaint_at: None,
+            pending: Pending::default(),
             error: None,
         }
     }
@@ -148,11 +180,15 @@ impl Shell {
         }
         self.app.save_prefs();
         let (watch, preview) = self.app.take_video_reset();
-        if watch {
-            video::clear(&mut gpu.renderer.callback_resources, Layer::Watch);
-        }
-        if preview {
-            video::clear(&mut gpu.renderer.callback_resources, Layer::Preview);
+        for (layer, reset) in [(Layer::Watch, watch), (Layer::Preview, preview)] {
+            let resources = &mut gpu.renderer.callback_resources;
+            if reset {
+                // A picture still waiting is the previous session's.
+                self.pending.take(layer);
+                video::clear(resources, layer);
+            } else if let Some(frame) = self.pending.take(layer) {
+                video::upload(resources, layer, &frame);
+            }
         }
         let primitives = self.ctx.tessellate(output.shapes, output.pixels_per_point);
         gpu.paint(
@@ -214,23 +250,20 @@ impl ApplicationHandler<Wake> for Shell {
     }
 
     fn user_event(&mut self, _: &ActiveEventLoop, wake: Wake) {
-        let (layer, frame) = match &wake {
+        match wake {
             Wake::Picture(generation, picture) => {
-                if !self.app.on_picture(*generation, picture) {
+                if !self.app.on_picture(generation, &picture) {
                     return;
                 }
-                (Layer::Watch, Some(&picture.frame))
+                self.pending.put(Layer::Watch, picture.frame);
             }
             Wake::Preview(generation, frame) => {
-                if !self.app.on_preview(*generation) {
+                if !self.app.on_preview(generation) {
                     return;
                 }
-                (Layer::Preview, Some(frame))
+                self.pending.put(Layer::Preview, frame);
             }
-            Wake::Redraw => (Layer::Watch, None),
-        };
-        if let (Some(gpu), Some(frame)) = (&mut self.gpu, frame) {
-            video::upload(&mut gpu.renderer.callback_resources, layer, frame);
+            Wake::Redraw => {}
         }
         if let Some(window) = &self.window {
             window.request_redraw();
@@ -399,6 +432,10 @@ impl Gpu {
             if suboptimal {
                 self.surface.configure(&self.device, &self.config);
             }
+        } else {
+            // Hands what was written for this frame to the GPU, which frees
+            // its copies in memory: they would pile up frame after frame.
+            self.queue.submit([]);
         }
         for id in &textures.free {
             self.renderer.free_texture(id);
