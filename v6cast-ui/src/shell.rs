@@ -257,6 +257,49 @@ impl ApplicationHandler<Wake> for Shell {
     }
 }
 
+/// The graphics APIs to try, in order. On Windows Direct3D 12 comes first:
+/// some drivers switch a Vulkan window that covers the monitor to exclusive
+/// full screen, a change of display mode that freezes the screen and the
+/// mouse for a second or so, where DXGI goes full screen without one.
+/// `WGPU_BACKEND` (`dx12`, `vulkan`, …) picks one instead.
+fn backends() -> Vec<wgpu::Backends> {
+    if let Some(chosen) = wgpu::Backends::from_env() {
+        vec![chosen]
+    } else if cfg!(windows) {
+        vec![wgpu::Backends::DX12, wgpu::Backends::all()]
+    } else {
+        vec![wgpu::Backends::all()]
+    }
+}
+
+/// The window's surface and the GPU that draws it, with the first of
+/// [`backends`] that has one.
+fn adapter_for(window: Arc<Window>) -> Result<(wgpu::Surface<'static>, wgpu::Adapter), String> {
+    let mut failure = String::new();
+    for backends in backends() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let surface = match instance.create_surface(window.clone()) {
+            Ok(surface) => surface,
+            Err(e) => {
+                failure = format!("cannot draw in the window: {e}");
+                continue;
+            }
+        };
+        match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: Some(&surface),
+            ..Default::default()
+        })) {
+            Ok(adapter) => return Ok((surface, adapter)),
+            Err(e) => failure = format!("no GPU adapter for the window: {e}"),
+        }
+    }
+    Err(failure)
+}
+
 struct Gpu {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
@@ -271,16 +314,7 @@ struct Gpu {
 impl Gpu {
     fn new(window: Arc<Window>) -> Result<Self, String> {
         let size = window.inner_size();
-        let instance = wgpu::Instance::default();
-        let surface = instance
-            .create_surface(window)
-            .map_err(|e| format!("cannot draw in the window: {e}"))?;
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: Some(&surface),
-            ..Default::default()
-        }))
-        .map_err(|e| format!("no GPU adapter for the window: {e}"))?;
+        let (surface, adapter) = adapter_for(window)?;
         let (device, queue) =
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
                 .map_err(|e| format!("cannot open the GPU: {e}"))?;
