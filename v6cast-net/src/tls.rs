@@ -3,9 +3,10 @@
 //!
 //! Peers are authenticated by the group token, not by certificates. The client
 //! still checks the TLS 1.3 handshake signature against the presented key, so the
-//! channel is encrypted with the key of whoever answered. Without certificate
-//! pinning an active man-in-the-middle could relay the connection and learn the
-//! token. Pinning is not planned: v6cast is meant for networks the users trust.
+//! channel is encrypted with the key of whoever answered. Whoever answered must
+//! then prove that it knows the token, with a proof bound to this TLS session
+//! ([`crate::auth`]): a man-in-the-middle can relay neither side's proof, and
+//! the token itself never goes on the wire.
 
 use std::sync::Arc;
 
@@ -17,8 +18,13 @@ use rustls::{DigitallySignedStruct, SignatureScheme};
 
 use crate::error::{NetError, Result};
 
-/// ALPN identifier of the v6cast protocol, version 1.
-pub const ALPN: &[u8] = b"v6cast/1";
+/// ALPN identifier of the v6cast protocol, version 2.
+///
+/// Version 1 sent the group token in clear inside TLS; version 2 sends proofs
+/// of it ([`crate::auth`]). Peers of different versions fail the TLS handshake
+/// with `no_application_protocol`, before anything else is said, and see a
+/// [`NetError::VersionMismatch`].
+pub const ALPN: &[u8] = b"v6cast/2";
 
 /// Name used for SNI and in the generated certificate.
 pub const SERVER_NAME: &str = "v6cast";
@@ -29,6 +35,11 @@ fn provider() -> Arc<CryptoProvider> {
 
 /// QUIC server crypto with a freshly generated self-signed certificate.
 pub(crate) fn server_crypto() -> Result<QuicServerConfig> {
+    server_crypto_for(ALPN)
+}
+
+/// [`server_crypto`] for another ALPN identifier: tests play older servers.
+pub(crate) fn server_crypto_for(alpn: &[u8]) -> Result<QuicServerConfig> {
     let certified = rcgen::generate_simple_self_signed(vec![SERVER_NAME.to_owned()])?;
     let cert: CertificateDer<'static> = certified.cert.der().clone();
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
@@ -38,7 +49,7 @@ pub(crate) fn server_crypto() -> Result<QuicServerConfig> {
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_no_client_auth()
         .with_single_cert(vec![cert], key)?;
-    tls.alpn_protocols = vec![ALPN.to_vec()];
+    tls.alpn_protocols = vec![alpn.to_vec()];
     QuicServerConfig::try_from(tls).map_err(|_| NetError::InvalidConfig("no QUIC cipher suite"))
 }
 

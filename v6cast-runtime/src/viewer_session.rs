@@ -1079,6 +1079,7 @@ mod tests {
         let ack = HelloAck {
             protocol_version: 1,
             session_id: 1,
+            proof: [0; v6cast_protocol::control::PROOF_LEN],
             peer_name: "x".into(),
         };
         host.control

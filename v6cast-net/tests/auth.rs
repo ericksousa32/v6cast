@@ -1,25 +1,38 @@
 //! Group-token authentication and close-code behaviour, seen from outside.
 //!
 //! Well-behaved peers use the public `Client`; hostile ones are a raw QUIC
-//! connection that writes bytes by hand on the first stream.
+//! connection that writes bytes by hand on the first stream, with proofs made
+//! by [`v6cast_net::auth`].
 
 mod common;
 
 use std::time::{Duration, Instant};
 
 use common::*;
+use v6cast_net::auth::{self, Side};
 use v6cast_net::{close_code, GroupToken, NetError, TransportSettings};
-use v6cast_protocol::control::{MAX_CONTROL_FRAME, MAX_PEER_NAME_LEN};
+use v6cast_protocol::control::{MAX_CONTROL_FRAME, MAX_PEER_NAME_LEN, PROOF_LEN};
 use v6cast_protocol::{
     ControlMessage, FrameRate, Hello, Preset, PresetRequest, ProtocolError, CONTROL_VERSION,
 };
 
-fn hello(token: &[u8], version: u16, name: &str) -> Vec<u8> {
+/// The client's proof of `secret` on `peer`'s connection.
+fn proof_of(peer: &RawPeer, secret: &[u8]) -> [u8; PROOF_LEN] {
+    let token = GroupToken::new(secret).expect("valid token");
+    auth::proof(&peer.connection, &token, Side::Client).expect("proof")
+}
+
+fn hello_with(proof: [u8; PROOF_LEN], version: u16, name: &str) -> Vec<u8> {
     encode(&ControlMessage::Hello(Hello {
         protocol_version: version,
-        token: token.to_vec(),
+        proof,
         peer_name: name.into(),
     }))
+}
+
+/// A Hello that proves `secret` on `peer`'s connection.
+fn hello(peer: &RawPeer, secret: &[u8], version: u16, name: &str) -> Vec<u8> {
+    hello_with(proof_of(peer, secret), version, name)
 }
 
 fn fast_auth() -> TransportSettings {
@@ -82,7 +95,7 @@ async fn wrong_token_is_closed_at_once_and_never_surfaces_as_a_session() {
 }
 
 #[tokio::test]
-async fn near_miss_tokens_are_all_rejected() {
+async fn proofs_of_near_miss_tokens_are_all_rejected() {
     if !ipv6_or_skip() {
         return;
     }
@@ -90,7 +103,6 @@ async fn near_miss_tokens_are_all_rejected() {
     let addr = server.local_addr().unwrap();
     let real = TOKEN.as_bytes();
     let mut cases: Vec<(&str, Vec<u8>)> = vec![
-        ("empty", vec![]),
         ("prefix", real[..real.len() - 1].to_vec()),
         ("one char more", [real, b"!"].concat()),
         ("trailing NUL", [real, &[0]].concat()),
@@ -110,7 +122,7 @@ async fn near_miss_tokens_are_all_rejected() {
     for (name, token) in cases {
         let peer = RawPeer::connect(addr).await;
         let _streams = peer
-            .send_on_new_stream(&hello(&token, CONTROL_VERSION, "x"))
+            .send_on_new_stream(&hello(&peer, &token, CONTROL_VERSION, "x"))
             .await;
         assert_eq!(
             peer.close_code().await,
@@ -120,8 +132,77 @@ async fn near_miss_tokens_are_all_rejected() {
     }
 }
 
+/// Proofs that are not this connection's proof of the token: replayed from
+/// another connection, made for the other side, or one bit off.
 #[tokio::test]
-async fn token_is_checked_before_the_version_so_strangers_learn_nothing() {
+async fn proofs_that_are_not_for_this_connection_are_rejected() {
+    if !ipv6_or_skip() {
+        return;
+    }
+    let server = server();
+    let addr = server.local_addr().unwrap();
+    let token = GroupToken::new(TOKEN).unwrap();
+    let earlier = RawPeer::connect(addr).await;
+    let replayed = proof_of(&earlier, TOKEN.as_bytes());
+
+    type Forge = Box<dyn Fn(&RawPeer) -> [u8; PROOF_LEN]>;
+    let cases: Vec<(&str, Forge)> = vec![
+        ("all zeros", Box::new(|_| [0; PROOF_LEN])),
+        (
+            "replayed from another connection",
+            Box::new(move |_| replayed),
+        ),
+        (
+            "the server's proof",
+            Box::new(move |p| auth::proof(&p.connection, &token, Side::Server).unwrap()),
+        ),
+        (
+            "one bit off",
+            Box::new(|p| {
+                let mut proof = proof_of(p, TOKEN.as_bytes());
+                proof[PROOF_LEN - 1] ^= 1;
+                proof
+            }),
+        ),
+    ];
+    for (name, forge) in cases {
+        let peer = RawPeer::connect(addr).await;
+        let _streams = peer
+            .send_on_new_stream(&hello_with(forge(&peer), CONTROL_VERSION, "x"))
+            .await;
+        assert_eq!(
+            peer.close_code().await,
+            u64::from(close_code::AUTH_FAILED),
+            "{name}"
+        );
+    }
+}
+
+/// The server answers a good proof with its own, for this connection, and
+/// not an echo of the client's.
+#[tokio::test]
+async fn the_server_proves_the_token_in_its_answer() {
+    if !ipv6_or_skip() {
+        return;
+    }
+    let mut server = server();
+    let peer = RawPeer::connect(server.local_addr().unwrap()).await;
+    let ours = proof_of(&peer, TOKEN.as_bytes());
+    let (_send, mut recv) = peer
+        .send_on_new_stream(&hello_with(ours, CONTROL_VERSION, "raw"))
+        .await;
+    let ControlMessage::HelloAck(ack) = read_control(&mut recv).await else {
+        panic!("expected HelloAck");
+    };
+    let token = GroupToken::new(TOKEN).unwrap();
+    let expected = auth::proof(&peer.connection, &token, Side::Server).unwrap();
+    assert_eq!(ack.proof, expected);
+    assert_ne!(ack.proof, ours);
+    let _session = within("accept", server.accept()).await.unwrap();
+}
+
+#[tokio::test]
+async fn proof_is_checked_before_the_version_so_strangers_learn_nothing() {
     if !ipv6_or_skip() {
         return;
     }
@@ -130,7 +211,12 @@ async fn token_is_checked_before_the_version_so_strangers_learn_nothing() {
 
     let stranger = RawPeer::connect(addr).await;
     let _s1 = stranger
-        .send_on_new_stream(&hello(b"nope", CONTROL_VERSION + 7, "x"))
+        .send_on_new_stream(&hello(
+            &stranger,
+            b"nope, not the token at all",
+            CONTROL_VERSION + 7,
+            "x",
+        ))
         .await;
     assert_eq!(
         stranger.close_code().await,
@@ -139,7 +225,7 @@ async fn token_is_checked_before_the_version_so_strangers_learn_nothing() {
 
     let member = RawPeer::connect(addr).await;
     let _s2 = member
-        .send_on_new_stream(&hello(TOKEN.as_bytes(), CONTROL_VERSION + 7, "x"))
+        .send_on_new_stream(&hello(&member, TOKEN.as_bytes(), CONTROL_VERSION + 7, "x"))
         .await;
     assert_eq!(
         member.close_code().await,
@@ -169,10 +255,11 @@ async fn peer_that_stalls_in_the_middle_of_hello_is_closed_too() {
         return;
     }
     let server = server_with(fast_auth());
-    let frame = hello(TOKEN.as_bytes(), CONTROL_VERSION, "slow");
+    let len = hello_with([0; PROOF_LEN], CONTROL_VERSION, "slow").len();
     // Every prefix of a valid Hello, cut short and then left hanging.
-    for cut in [1, 2, 3, 4, 5, frame.len() - 1] {
+    for cut in [1, 2, 3, 4, 5, 7, 7 + PROOF_LEN, len - 1] {
         let peer = RawPeer::connect(server.local_addr().unwrap()).await;
+        let frame = hello(&peer, TOKEN.as_bytes(), CONTROL_VERSION, "slow");
         let _streams = peer.send_on_new_stream(&frame[..cut]).await;
         assert_eq!(
             peer.close_code().await,
@@ -193,12 +280,13 @@ async fn malformed_first_frames_are_protocol_violations() {
         preset: Preset::P720,
         frame_rate: FrameRate::Fps30,
     }));
-    let too_long_name = hello(
-        TOKEN.as_bytes(),
+    // The proofs do not matter: the frames fail before they are checked.
+    let too_long_name = hello_with(
+        [0; PROOF_LEN],
         CONTROL_VERSION,
         &"n".repeat(MAX_PEER_NAME_LEN),
     );
-    let mut bad_utf8 = hello(TOKEN.as_bytes(), CONTROL_VERSION, "ab");
+    let mut bad_utf8 = hello_with([0; PROOF_LEN], CONTROL_VERSION, "ab");
     let last = bad_utf8.len() - 1;
     bad_utf8[last - 1] = 0xff;
     bad_utf8[last] = 0xfe;
@@ -250,7 +338,7 @@ async fn malformed_first_frames_are_protocol_violations() {
 }
 
 #[tokio::test]
-async fn closing_the_stream_before_any_hello_counts_as_a_missing_token() {
+async fn closing_the_stream_before_any_hello_counts_as_a_missing_proof() {
     if !ipv6_or_skip() {
         return;
     }
@@ -269,7 +357,7 @@ async fn only_one_bidirectional_stream_and_no_unidirectional_streams() {
     let mut server = server();
     let peer = RawPeer::connect(server.local_addr().unwrap()).await;
     let (_send, mut recv) = peer
-        .send_on_new_stream(&hello(TOKEN.as_bytes(), CONTROL_VERSION, "raw"))
+        .send_on_new_stream(&hello(&peer, TOKEN.as_bytes(), CONTROL_VERSION, "raw"))
         .await;
     assert!(matches!(
         read_control(&mut recv).await,

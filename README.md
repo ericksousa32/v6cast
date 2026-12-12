@@ -57,15 +57,24 @@ The code is a Cargo workspace with five crates:
 
 ### Authentication
 
-- Each server instance generates a self-signed TLS 1.3 certificate at startup.
-- Peers authenticate with a shared **group token**. The client sends it in the first
-  control message (`Hello`). The server compares it in constant time (`subtle`) and either
-  answers or closes the connection at once with `AUTH_FAILED`.
+- Each server instance generates a self-signed TLS 1.3 certificate at startup. The client
+  accepts any certificate: the group token, not the certificate, says who belongs.
+- Peers authenticate with a shared **group token**, which never goes on the wire. Each side
+  proves that it knows it with an HMAC-SHA256, keyed by the token's SHA-256, over a value
+  that only the two ends of this TLS session can derive (a TLS 1.3 exporter). The client
+  proves first, in the first control message (`Hello`); the server checks the proof in
+  constant time and either answers with its own proof (`HelloAck`) or closes the connection
+  at once with `AUTH_FAILED`. The client checks the server's proof before it trusts
+  anything the server says, and closes the connection when it is wrong.
+- A man-in-the-middle holds a different TLS session with each side, so neither proof is of
+  use to it, and a computer that answers at the host's address without the token is refused.
 - A client that sends nothing is closed after the authentication timeout (5 seconds by
   default).
+- Peers of different protocol versions are told so: the ALPN identifier (`v6cast/2`) changes
+  when the handshake does, and the control version is checked after the proof.
 
-Read the [known limits](#known-limits) before relying on this: the client does not pin
-the server's certificate.
+Read the [known limits](#known-limits): a computer that pretends to be the host gets the
+client's proof, against which it could test guesses of the token.
 
 ### IPv6 discovery
 
@@ -732,9 +741,11 @@ ZeroTier) works as well: its address shows in the list as a private IPv6 address
 
 ## Known limits
 
-- **No certificate pinning.** The client accepts any server certificate and checks
-  only the handshake signature, so an active man-in-the-middle could relay the connection
-  and learn the group token. Pinning is not planned. Use v6cast only on networks you trust.
+- **A host impostor can test guesses of the token.** The client accepts any certificate, so a
+  computer that answers at the host's address (or an active man-in-the-middle) gets the client's
+  proof of the token. The proof does not carry the token, and the client refuses that computer,
+  but it can test guesses against the proof offline. A generated token (about 116 random bits)
+  cannot be guessed; a fixed token typed by hand should be long and random too.
 - **Discovery polls every 5 seconds.** A change of address is published up to 5 seconds
   late.
 - **No overlay fallback.** If IPv6 is not reachable end to end, v6cast does not connect.

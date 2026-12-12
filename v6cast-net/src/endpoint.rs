@@ -1,11 +1,12 @@
 //! QUIC server and client over IPv6 with group-token authentication.
 //!
-//! Handshake: the client opens one bidirectional stream and sends
-//! [`Hello`] with the group token. The server compares the token in constant time
-//! and answers [`HelloAck`], or closes the connection at once with
-//! [`close_code::AUTH_FAILED`]. A client that sends nothing is closed after
-//! [`TransportSettings::auth_timeout`]. That stream then stays open as the
-//! control channel.
+//! Handshake: the client opens one bidirectional stream and sends [`Hello`]
+//! with its proof of the group token ([`crate::auth`]). The server checks the
+//! proof in constant time and answers [`HelloAck`] with its own proof, or
+//! closes the connection at once with [`close_code::AUTH_FAILED`]. The client
+//! checks the server's proof before it trusts the session. A client that
+//! sends nothing is closed after [`TransportSettings::auth_timeout`]. That
+//! stream then stays open as the control channel.
 //!
 //! Sockets are dual-stack (`IPV6_V6ONLY` off): IPv6 first, and IPv4 as
 //! IPv4-mapped addresses, for hosts on an IPv4 VPN or local network (see
@@ -23,6 +24,7 @@ use tokio::task::JoinHandle;
 use v6cast_protocol::control::MAX_PEER_NAME_LEN;
 use v6cast_protocol::{ControlMessage, Hello, HelloAck, CONTROL_VERSION};
 
+use crate::auth::{self, Side};
 use crate::error::{close_code, NetError, Result};
 use crate::session::{write_message, ControlReader, Session};
 use crate::tls::{self, SERVER_NAME};
@@ -294,8 +296,9 @@ fn refuse(conn: &Connection, reject: Reject) -> Reject {
     reject
 }
 
-/// Reads and checks the Hello. On a reject, the connection is closed before
-/// the control stream is dropped (see [`refuse`]).
+/// Reads and checks the Hello, and answers with the server's proof. On a
+/// reject, the connection is closed before the control stream is dropped (see
+/// [`refuse`]).
 async fn authenticate(
     conn: &Connection,
     ctx: &AuthContext,
@@ -309,11 +312,15 @@ async fn authenticate(
     let hello = match recv.next().await {
         Ok(ControlMessage::Hello(hello)) => hello,
         Ok(_) | Err(NetError::Protocol(_)) => return Err(refuse(conn, PROTOCOL_VIOLATION)),
-        // Stream closed early or connection lost: treat as a missing token.
+        // Stream closed early or connection lost: treat as a missing proof.
         Err(_) => return Err(refuse(conn, AUTH_FAILED)),
     };
-    // Token first, so unauthenticated peers learn nothing about the version.
-    if !ctx.token.verify(&hello.token) {
+    // The proof first, so unauthenticated peers learn nothing, not even the
+    // version.
+    if !matches!(
+        auth::verify(conn, &ctx.token, Side::Client, &hello.proof),
+        Ok(true)
+    ) {
         return Err(refuse(conn, AUTH_FAILED));
     }
     if hello.protocol_version != CONTROL_VERSION {
@@ -325,10 +332,13 @@ async fn authenticate(
             },
         ));
     }
+    let proof =
+        auth::proof(conn, &ctx.token, Side::Server).map_err(|_| refuse(conn, AUTH_FAILED))?;
     let session_id = ctx.next_session.fetch_add(1, Ordering::Relaxed);
     let ack = ControlMessage::HelloAck(HelloAck {
         protocol_version: CONTROL_VERSION,
         session_id,
+        proof,
         peer_name: ctx.name.clone(),
     });
     write_message(&mut send, &ack)
@@ -404,15 +414,13 @@ impl Client {
 
     /// Connects and authenticates.
     ///
-    /// Returns [`NetError::AuthRejected`] when the server refuses the token.
+    /// Returns [`NetError::AuthRejected`] when the server refuses the token,
+    /// [`NetError::ServerAuthFailed`] when the server cannot prove that it
+    /// knows the token, and [`NetError::VersionMismatch`] when it runs
+    /// another version of v6cast.
     pub async fn connect(&self, server: SocketAddrV6) -> Result<Session> {
         let conn = self.connect_raw(server).await?;
-        let hello = ControlMessage::Hello(Hello {
-            protocol_version: CONTROL_VERSION,
-            token: self.token.as_bytes().to_vec(),
-            peer_name: self.name.clone(),
-        });
-        match tokio::time::timeout(self.auth_timeout, self.handshake(&conn, hello)).await {
+        match tokio::time::timeout(self.auth_timeout, self.handshake(&conn)).await {
             Ok(result) => result,
             Err(_) => {
                 close(&conn, close_code::AUTH_TIMEOUT, b"authentication timeout");
@@ -434,7 +442,12 @@ impl Client {
             .map_err(NetError::from_connection)
     }
 
-    async fn handshake(&self, conn: &Connection, hello: ControlMessage) -> Result<Session> {
+    async fn handshake(&self, conn: &Connection) -> Result<Session> {
+        let hello = ControlMessage::Hello(Hello {
+            protocol_version: CONTROL_VERSION,
+            proof: auth::proof(conn, &self.token, Side::Client)?,
+            peer_name: self.name.clone(),
+        });
         let (mut send, recv) = conn.open_bi().await.map_err(NetError::from_connection)?;
         write_message(&mut send, &hello).await?;
         let mut recv = ControlReader::new(recv);
@@ -445,13 +458,18 @@ impl Client {
                 return Err(NetError::UnexpectedMessage("expected HelloAck"));
             }
         };
+        // Nothing the server says counts before it proved the token.
+        if !auth::verify(conn, &self.token, Side::Server, &ack.proof)? {
+            close(conn, close_code::AUTH_FAILED, b"authentication failed");
+            return Err(NetError::ServerAuthFailed);
+        }
         if ack.protocol_version != CONTROL_VERSION {
             close(
                 conn,
                 close_code::VERSION_MISMATCH,
                 b"unsupported protocol version",
             );
-            return Err(NetError::UnexpectedMessage("unsupported protocol version"));
+            return Err(NetError::VersionMismatch);
         }
         Ok(Session::new(
             conn.clone(),
@@ -598,8 +616,130 @@ pub(crate) mod tests {
         assert!(accepted.is_err(), "rejected peer must not be accepted");
     }
 
+    /// A server endpoint without the v6cast handshake, speaking `alpn`:
+    /// impostors and older servers.
+    fn bare_server(alpn: &[u8]) -> Endpoint {
+        let mut config =
+            quinn::ServerConfig::with_crypto(Arc::new(tls::server_crypto_for(alpn).unwrap()));
+        config.transport_config(Arc::new(TransportSettings::default().quinn(1).unwrap()));
+        Endpoint::new(
+            EndpointConfig::default(),
+            Some(config),
+            bind_socket(loopback()).unwrap(),
+            Arc::new(TokioRuntime),
+        )
+        .unwrap()
+    }
+
+    /// Accepts one connection and reads its first control frame, raw.
+    async fn accept_hello(
+        endpoint: &Endpoint,
+    ) -> (Connection, quinn::SendStream, quinn::RecvStream, Vec<u8>) {
+        let conn = endpoint.accept().await.unwrap().await.unwrap();
+        let (send, mut recv) = conn.accept_bi().await.unwrap();
+        let mut frame = vec![0u8; v6cast_protocol::control::FRAME_PREFIX_LEN];
+        recv.read_exact(&mut frame).await.unwrap();
+        let len = ControlMessage::body_len(frame[..].try_into().unwrap()).unwrap();
+        frame.resize(frame.len() + len, 0);
+        recv.read_exact(&mut frame[v6cast_protocol::control::FRAME_PREFIX_LEN..])
+            .await
+            .unwrap();
+        (conn, send, recv, frame)
+    }
+
+    fn contains_part_of(haystack: &[u8], secret: &str) -> bool {
+        haystack
+            .windows(6)
+            .any(|w| secret.as_bytes().windows(6).any(|s| s == w))
+    }
+
     #[tokio::test]
-    async fn empty_token_is_rejected() {
+    async fn an_impostor_server_learns_no_token_and_is_refused() {
+        let secret = "correct horse battery staple";
+        let impostor = bare_server(tls::ALPN);
+        let addr = v6_local_addr(&impostor).unwrap();
+        // Two impostors: one guesses the token, one echoes the client's proof.
+        for echo in [false, true] {
+            let viewer = client(secret);
+            let connecting = tokio::spawn(async move { viewer.connect(addr).await });
+            let (conn, mut send, _recv, frame) = accept_hello(&impostor).await;
+            assert!(!contains_part_of(&frame, secret), "the token went out");
+            let Some((ControlMessage::Hello(hello), _)) =
+                ControlMessage::decode_frame(&frame).unwrap()
+            else {
+                panic!("expected a Hello");
+            };
+            let proof = if echo {
+                hello.proof
+            } else {
+                auth::proof(&conn, &token("a guess at the group token"), Side::Server).unwrap()
+            };
+            let ack = ControlMessage::HelloAck(HelloAck {
+                protocol_version: CONTROL_VERSION,
+                session_id: 1,
+                proof,
+                peer_name: "host".into(),
+            });
+            write_message(&mut send, &ack).await.unwrap();
+            let result = connecting.await.unwrap();
+            assert!(
+                matches!(result, Err(NetError::ServerAuthFailed)),
+                "echo {echo}: {result:?}"
+            );
+            assert_eq!(
+                close_code_of(&conn).await,
+                u64::from(close_code::AUTH_FAILED)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hello_relayed_by_a_man_in_the_middle_is_refused() {
+        let mut server = server_with(TransportSettings::default());
+        let mitm = bare_server(tls::ALPN);
+        let addr = v6_local_addr(&mitm).unwrap();
+        let viewer = client("correct horse battery staple");
+        let connecting = tokio::spawn(async move { viewer.connect(addr).await });
+        let (_to_viewer, _send, _recv, frame) = accept_hello(&mitm).await;
+        // The viewer's Hello passed on byte for byte, on the relay's own
+        // connection to the real server.
+        let upstream = client("unused token for raw peers")
+            .connect_raw(server.local_addr().unwrap())
+            .await
+            .unwrap();
+        let _streams = send_raw(&upstream, &frame).await;
+        assert_eq!(
+            close_code_of(&upstream).await,
+            u64::from(close_code::AUTH_FAILED)
+        );
+        let accepted = tokio::time::timeout(Duration::from_millis(300), server.accept()).await;
+        assert!(accepted.is_err(), "the relayed peer was accepted");
+        connecting.abort();
+    }
+
+    #[tokio::test]
+    async fn a_server_of_the_previous_version_is_a_version_mismatch() {
+        let old = bare_server(b"v6cast/1");
+        let addr = v6_local_addr(&old).unwrap();
+        let server_side = tokio::spawn(async move {
+            let incoming = old.accept().await.unwrap();
+            incoming.await.is_err()
+        });
+        let started = Instant::now();
+        let result = client("correct horse battery staple").connect(addr).await;
+        assert!(
+            matches!(result, Err(NetError::VersionMismatch)),
+            "{result:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(
+            server_side.await.unwrap(),
+            "the old server took the handshake"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_zero_proof_is_rejected() {
         let server = server_with(TransportSettings::default());
         let raw = client("unused token for raw peers")
             .connect_raw(server.local_addr().unwrap())
@@ -607,7 +747,7 @@ pub(crate) mod tests {
             .unwrap();
         let hello = ControlMessage::Hello(Hello {
             protocol_version: CONTROL_VERSION,
-            token: Vec::new(),
+            proof: [0; v6cast_protocol::control::PROOF_LEN],
             peer_name: String::new(),
         });
         let _streams = send_raw(&raw, &hello.encode_frame().unwrap()).await;
@@ -665,9 +805,10 @@ pub(crate) mod tests {
             .connect_raw(server.local_addr().unwrap())
             .await
             .unwrap();
+        let proof = auth::proof(&raw, &token("correct horse battery staple"), Side::Client);
         let hello = ControlMessage::Hello(Hello {
             protocol_version: CONTROL_VERSION + 1,
-            token: b"correct horse battery staple".to_vec(),
+            proof: proof.unwrap(),
             peer_name: String::new(),
         });
         let _streams = send_raw(&raw, &hello.encode_frame().unwrap()).await;

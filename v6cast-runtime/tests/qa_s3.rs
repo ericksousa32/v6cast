@@ -27,6 +27,7 @@ use v6cast_net::fanout::SinkError;
 use v6cast_net::{
     BroadcastReport, Client, ClientConfig, DatagramSink, FanOut, GroupToken, NetError, Session,
 };
+use v6cast_protocol::control::PROOF_LEN;
 use v6cast_protocol::{
     Audience, Codec, ControlMessage, Frame, Hello, HelloAck, KeyframeRequest, MediaFlags,
     PresetRequest, Push, Reassembler, StreamConfig, TelemetryReport, CONTROL_VERSION,
@@ -451,7 +452,7 @@ impl Raw {
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(AnyCert(provider)))
             .with_no_client_auth();
-        tls.alpn_protocols = vec![b"v6cast/1".to_vec()];
+        tls.alpn_protocols = vec![v6cast_net::tls::ALPN.to_vec()];
         let mut cfg = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
         let mut t = quinn::TransportConfig::default();
         t.max_concurrent_bidi_streams(quinn::VarInt::from_u32(0))
@@ -469,9 +470,15 @@ impl Raw {
             .await
             .map_err(|e| e.to_string())?;
         let (mut send, mut recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
+        // A token the network layer would refuse proves nothing: zeros.
+        let proof = match GroupToken::new(token) {
+            Ok(t) => v6cast_net::auth::proof(&conn, &t, v6cast_net::auth::Side::Client)
+                .map_err(|e| e.to_string())?,
+            Err(_) => [0; PROOF_LEN],
+        };
         let hello = ControlMessage::Hello(Hello {
             protocol_version: CONTROL_VERSION,
-            token: token.to_vec(),
+            proof,
             peer_name: name.to_owned(),
         });
         send.write_all(&hello.encode_frame().unwrap())
@@ -519,6 +526,7 @@ fn ack_len(name: &str) -> usize {
     ControlMessage::HelloAck(HelloAck {
         protocol_version: CONTROL_VERSION,
         session_id: 0,
+        proof: [0; PROOF_LEN],
         peer_name: name.to_owned(),
     })
     .encode_frame()
@@ -855,7 +863,7 @@ fn nothing_is_sent_to_a_peer_that_did_not_authenticate() {
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(AnyCert(provider)))
             .with_no_client_auth();
-        tls.alpn_protocols = vec![b"v6cast/1".to_vec()];
+        tls.alpn_protocols = vec![v6cast_net::tls::ALPN.to_vec()];
         let cfg = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
         let mut ep = raw_endpoint().unwrap();
         ep.set_default_client_config(cfg);
@@ -990,12 +998,13 @@ fn out_of_order_messages_are_ignored_and_counted() {
     let msgs = vec![
         ControlMessage::Hello(Hello {
             protocol_version: CONTROL_VERSION,
-            token: TOKEN.into(),
+            proof: [0; PROOF_LEN],
             peer_name: "again".into(),
         }),
         ControlMessage::HelloAck(HelloAck {
             protocol_version: CONTROL_VERSION,
             session_id: 1,
+            proof: [0; PROOF_LEN],
             peer_name: "x".into(),
         }),
         ControlMessage::StreamConfig(cfg),

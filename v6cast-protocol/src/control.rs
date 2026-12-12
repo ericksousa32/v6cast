@@ -11,7 +11,9 @@ use crate::error::{invalid, ProtocolError, Result};
 ///
 /// 2: [`AudioConfig`] added (a version 1 peer would drop the connection on it).
 /// 3: [`Audience`] added.
-pub const CONTROL_VERSION: u16 = 3;
+/// 4: [`Hello`] and [`HelloAck`] carry proofs of the group token instead of
+///    the token itself.
+pub const CONTROL_VERSION: u16 = 4;
 
 /// Largest control frame body in bytes.
 pub const MAX_CONTROL_FRAME: usize = 16 * 1024;
@@ -21,6 +23,9 @@ pub const FRAME_PREFIX_LEN: usize = 4;
 
 /// Largest group token in bytes.
 pub const MAX_TOKEN_LEN: usize = 255;
+
+/// Length of the token proofs in [`Hello`] and [`HelloAck`] (an HMAC-SHA256).
+pub const PROOF_LEN: usize = 32;
 
 /// Largest peer display name in bytes (UTF-8).
 pub const MAX_PEER_NAME_LEN: usize = 64;
@@ -182,20 +187,24 @@ pub struct Audience {
     pub viewers: u16,
 }
 
-/// First message of a connection, from the connecting peer. Carries the group token.
+/// First message of a connection, from the connecting peer.
+///
+/// The group token itself never goes on the wire: `proof` shows that the
+/// peer knows it, bound to this one connection (see `v6cast_net::auth`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hello {
     pub protocol_version: u16,
-    /// Group token. May be empty on the wire; the receiver then rejects the peer.
-    pub token: Vec<u8>,
+    pub proof: [u8; PROOF_LEN],
     pub peer_name: String,
 }
 
-/// Accepting peer's answer after the token checked out.
+/// Accepting peer's answer after the connecting peer's proof checked out,
+/// with the accepting peer's own proof of the token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HelloAck {
     pub protocol_version: u16,
     pub session_id: u64,
+    pub proof: [u8; PROOF_LEN],
     pub peer_name: String,
 }
 
@@ -281,19 +290,16 @@ impl ControlMessage {
     /// Encodes the message as a complete frame (length prefix and body).
     ///
     /// Fails only for values that the decoder would reject, such as an
-    /// oversized token or name, a zero dimension or a loss above 100 %.
+    /// oversized name, a zero dimension or a loss above 100 %.
     pub fn encode_frame(&self) -> Result<Vec<u8>> {
         let mut w = Writer::with_capacity(64);
         w.u32(0); // length placeholder
         match self {
             ControlMessage::Hello(m) => {
-                if m.token.len() > MAX_TOKEN_LEN {
-                    return Err(invalid("token", "too long"));
-                }
                 check_name(&m.peer_name)?;
                 w.u8(msg_type::HELLO);
                 w.u16(m.protocol_version);
-                w.short_bytes(&m.token);
+                w.bytes(&m.proof);
                 w.short_bytes(m.peer_name.as_bytes());
             }
             ControlMessage::HelloAck(m) => {
@@ -301,6 +307,7 @@ impl ControlMessage {
                 w.u8(msg_type::HELLO_ACK);
                 w.u16(m.protocol_version);
                 w.u64(m.session_id);
+                w.bytes(&m.proof);
                 w.short_bytes(m.peer_name.as_bytes());
             }
             ControlMessage::StreamConfig(m) => {
@@ -388,19 +395,15 @@ impl ControlMessage {
     pub fn decode_body(body: &[u8]) -> Result<Self> {
         let mut r = Reader::new(body);
         let msg = match r.u8()? {
-            msg_type::HELLO => {
-                let protocol_version = r.u16()?;
-                let token = r.short_bytes()?.to_vec();
-                let peer_name = r.short_str("peer_name", MAX_PEER_NAME_LEN)?;
-                ControlMessage::Hello(Hello {
-                    protocol_version,
-                    token,
-                    peer_name,
-                })
-            }
+            msg_type::HELLO => ControlMessage::Hello(Hello {
+                protocol_version: r.u16()?,
+                proof: r.array()?,
+                peer_name: r.short_str("peer_name", MAX_PEER_NAME_LEN)?,
+            }),
             msg_type::HELLO_ACK => ControlMessage::HelloAck(HelloAck {
                 protocol_version: r.u16()?,
                 session_id: r.u64()?,
+                proof: r.array()?,
                 peer_name: r.short_str("peer_name", MAX_PEER_NAME_LEN)?,
             }),
             msg_type::STREAM_CONFIG => {
@@ -488,17 +491,18 @@ mod tests {
         vec![
             ControlMessage::Hello(Hello {
                 protocol_version: CONTROL_VERSION,
-                token: b"group-secret".to_vec(),
-                peer_name: "fedora-desktop".into(),
+                proof: [0xA5; PROOF_LEN],
+                peer_name: "desktop".into(),
             }),
             ControlMessage::Hello(Hello {
                 protocol_version: CONTROL_VERSION,
-                token: Vec::new(),
+                proof: [0; PROOF_LEN],
                 peer_name: String::new(),
             }),
             ControlMessage::HelloAck(HelloAck {
                 protocol_version: CONTROL_VERSION,
                 session_id: u64::MAX,
+                proof: [0xFF; PROOF_LEN],
                 peer_name: "Ünïcode 名前".into(),
             }),
             ControlMessage::StreamConfig(StreamConfig {
@@ -672,15 +676,16 @@ mod tests {
 
     #[test]
     fn encoder_refuses_values_the_decoder_rejects() {
-        let long_token = ControlMessage::Hello(Hello {
+        let long_hello_name = ControlMessage::Hello(Hello {
             protocol_version: 1,
-            token: vec![0; MAX_TOKEN_LEN + 1],
-            peer_name: String::new(),
+            proof: [0; PROOF_LEN],
+            peer_name: "x".repeat(MAX_PEER_NAME_LEN + 1),
         });
-        assert!(long_token.encode_frame().is_err());
+        assert!(long_hello_name.encode_frame().is_err());
         let long_name = ControlMessage::HelloAck(HelloAck {
             protocol_version: 1,
             session_id: 1,
+            proof: [0; PROOF_LEN],
             peer_name: "x".repeat(MAX_PEER_NAME_LEN + 1),
         });
         assert!(long_name.encode_frame().is_err());
