@@ -53,7 +53,12 @@ jobs:
 
       - name: Check that openh264 was built with its assembly
         shell: bash
-        run: find target -path '*openh264-sys2*' -name 'satd_sad.o' | grep -q . || { echo "::error::openh264 was built without nasm"; exit 1; }
+        run: |
+          if [ -z "$(find target -path '*openh264-sys2*' -name satd_sad.o)" ]; then
+            echo "::error::openh264 was built without its nasm assembly"
+            find target -path '*openh264-sys2*' \( -name stdout -o -name output \) -exec grep -ih nasm {} + || true
+            exit 1
+          fi
 
       # The view and host programs for Windows, so testing does not need a
       # Rust toolchain on that machine.
@@ -173,7 +178,12 @@ jobs:
           tar -czf v6cast-linux.tar.gz -C target/release v6cast -C examples host view
 
       - name: Check that openh264 was built with its assembly
-        run: find target -path '*openh264-sys2*' -name 'satd_sad.o' | grep -q . || { echo "::error::openh264 was built without nasm"; exit 1; }
+        run: |
+          if [ -z "$(find target -path '*openh264-sys2*' -name satd_sad.o)" ]; then
+            echo "::error::openh264 was built without its nasm assembly"
+            find target -path '*openh264-sys2*' \( -name stdout -o -name output \) -exec grep -ih nasm {} + || true
+            exit 1
+          fi
 
       - name: Upload the Linux application and the host and view programs
         uses: actions/upload-artifact@v4
