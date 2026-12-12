@@ -56,7 +56,8 @@ impl App {
         let name = self.watch.form.name.trim().to_owned();
         self.prefs.get_mut().name = (!name.is_empty() && name != self.login_name).then_some(name);
         let loudness = self.loudness();
-        self.watch.connect(loudness);
+        let echoes = self.share.echoes();
+        self.watch.connect(loudness, echoes);
         self.controls.poke(Instant::now());
     }
 
@@ -184,7 +185,11 @@ impl App {
         }
         let figures = watching.figures();
         let host = host_label(watching);
-        let local_host = watching.local_host;
+        let why_muted = if watching.echo_guarded() {
+            Some(t.echo_muted)
+        } else {
+            watching.local_host.then_some(t.local_host_muted)
+        };
 
         // Keys and activity.
         let (moved, f11, esc, m) = ui.input_mut(|i| {
@@ -224,7 +229,7 @@ impl App {
         if let Some(wait) = self.controls.hide_in(now) {
             ctx.request_repaint_after(wait);
         }
-        host_badge(ui, t, rect, &host, &figures, local_host);
+        host_badge(ui, rect, &host, &figures, why_muted);
         let bar = Area::new(Id::unique("watch_bar"))
             .order(Order::Foreground)
             .pivot(Align2::CENTER_BOTTOM)
@@ -349,7 +354,8 @@ fn stream_text(figures: &Figures) -> Option<String> {
     Some(format!("{}×{} · {fps} fps", s.width, s.height))
 }
 
-fn host_badge(ui: &Ui, t: &Strings, rect: Rect, host: &str, figures: &Figures, local: bool) {
+/// `why_muted`: why the audio was muted for the user, shown while it is.
+fn host_badge(ui: &Ui, rect: Rect, host: &str, figures: &Figures, why_muted: Option<&str>) {
     Area::new(Id::unique("watch_host"))
         .order(Order::Foreground)
         .fixed_pos(rect.min + vec2(16.0, 16.0))
@@ -368,13 +374,9 @@ fn host_badge(ui: &Ui, t: &Strings, rect: Rect, host: &str, figures: &Figures, l
                             ui.label(RichText::new(format!("· {text}")).color(theme::MUTED));
                         }
                     });
-                    if local && figures.muted {
+                    if let Some(why) = why_muted.filter(|_| figures.muted) {
                         ui.add_space(2.0);
-                        ui.label(
-                            RichText::new(t.local_host_muted)
-                                .size(12.0)
-                                .color(theme::MUTED),
-                        );
+                        ui.label(RichText::new(why).size(12.0).color(theme::MUTED));
                     }
                 });
         });

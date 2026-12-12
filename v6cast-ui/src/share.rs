@@ -393,11 +393,12 @@ struct Switcher {
 }
 
 /// An audio capture for the source that takes over: its input, whether it
-/// is silent, and what it sends.
+/// is silent, what it sends, and whether that carries v6cast's own sound.
 pub struct NewAudio {
     input: Box<dyn AudioInput>,
     silent: bool,
     plan: AudioPlan,
+    echoes: bool,
 }
 
 impl NewAudio {
@@ -405,6 +406,7 @@ impl NewAudio {
         Self {
             silent: capture.is_silent(),
             plan: capture.plan().clone(),
+            echoes: capture.includes_own_output(),
             input: Box::new(capture),
         }
     }
@@ -468,6 +470,8 @@ struct Started {
     shared: Shared,
     /// `None`: the user chose no audio.
     audio: Option<AudioPlan>,
+    /// The audio carries v6cast's own sound.
+    audio_echoes: bool,
     wanted: Arc<AtomicBool>,
     switcher: Switcher,
 }
@@ -554,6 +558,7 @@ fn start(plan: &Plan, generation: u64, notify: Notify) -> Result<Started, Option
         }
     };
     let audio_plan = audio.as_ref().map(|a| a.plan().clone());
+    let audio_echoes = audio.as_ref().is_some_and(|a| a.includes_own_output());
     // Audio that is on goes through a switch, so it can follow the source;
     // a silent start (no device, no audio here) stays off for the session.
     let (audio, audio_swap) = match audio {
@@ -601,6 +606,7 @@ fn start(plan: &Plan, generation: u64, notify: Notify) -> Result<Started, Option
         host,
         shared,
         audio: audio_plan,
+        audio_echoes,
         wanted,
         switcher: Switcher {
             epoch,
@@ -847,6 +853,9 @@ pub struct Sharing {
     pub shared: Shared,
     /// `None`: the user chose no audio.
     pub audio: Option<AudioPlan>,
+    /// The audio sent carries v6cast's own sound: its cues, and what this
+    /// computer watches (see [`AudioCapture::includes_own_output`]).
+    pub audio_echoes: bool,
     pub feed: Feed,
     /// A preview picture has arrived.
     pub previewing: bool,
@@ -937,6 +946,7 @@ impl Switching {
 impl Sharing {
     fn new(started: Started, plan: Plan, generation: u64) -> Self {
         let mut sharing = Self::without_host(plan, started.shared, started.audio, generation);
+        sharing.audio_echoes = started.audio_echoes;
         sharing.host = Some(started.host);
         sharing.wanted = started.wanted;
         sharing.switcher = Some(started.switcher);
@@ -958,6 +968,7 @@ impl Sharing {
             plan,
             shared,
             audio,
+            audio_echoes: false,
             previewing: false,
             wanted: Arc::new(AtomicBool::new(false)),
             sent: FrameRateMeter::default(),
@@ -996,6 +1007,7 @@ impl Sharing {
             let _ = switcher.swap.send(video);
             if let (Some(audio), Some(swap)) = (audio, &switcher.audio) {
                 self.audio = Some(audio.plan.clone());
+                self.audio_echoes = audio.echoes;
                 let _ = swap.send(audio);
             }
         }
@@ -1547,6 +1559,12 @@ impl Share {
 
     pub fn starting(&self) -> bool {
         matches!(self.phase, Phase::Starting(_))
+    }
+
+    /// Whether this computer shares audio that carries v6cast's own sound,
+    /// so a stream watched here would go back out in it.
+    pub fn echoes(&self) -> bool {
+        self.sharing().is_some_and(|s| s.audio_echoes)
     }
 
     pub fn sharing(&self) -> Option<&Sharing> {
@@ -2164,6 +2182,7 @@ mod tests {
             silent: matches!(plan, AudioPlan::Silent(_)),
             input: Box::new(ScriptedAudio::new(chunks)),
             plan,
+            echoes: false,
         }
     }
 
@@ -2172,6 +2191,7 @@ mod tests {
         let mut share = Share::new(quiet());
         let mut live = sharing(AudioChoice::On);
         live.audio = Some(AudioPlan::SystemLoopback);
+        live.audio_echoes = true;
         let (video_swap, _video) = mpsc::channel();
         let (audio_swap, audio) = mpsc::channel();
         live.switcher = Some(Switcher {
@@ -2180,6 +2200,7 @@ mod tests {
             audio: Some(audio_swap),
         });
         share.phase = Phase::Sharing(Box::new(live));
+        assert!(share.echoes(), "the system's audio with v6cast's own");
         let window = Choice {
             kind: CaptureSource::Window,
             id: Some(SourceId(9)),
@@ -2198,6 +2219,7 @@ mod tests {
         share.poll();
         let live = share.sharing().unwrap();
         assert_eq!(live.audio, Some(AudioPlan::Process { process_id: 42 }));
+        assert!(!share.echoes(), "a window's own audio has none of v6cast's");
         assert!(
             audio.try_recv().is_ok(),
             "the new audio goes to the session"

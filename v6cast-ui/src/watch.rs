@@ -147,19 +147,30 @@ pub struct Connecting {
 struct Connected {
     session: ViewerSession,
     local_host: bool,
+    /// Muted for an echo (see [`Watching::guard_echo`]): whether it would
+    /// have started muted otherwise.
+    echo_guard: Option<bool>,
 }
 
 impl Connecting {
     /// Starts connecting to `target`. `generation` numbers the session's
     /// pictures; `notify` wakes the window when the connection is made or
-    /// fails, and for each picture after that.
-    pub fn start(target: Target, loudness: Loudness, generation: u64, notify: Notify) -> Self {
+    /// fails, and for each picture after that. `echoes`: this computer
+    /// shares system audio that carries v6cast's own (the audio then starts
+    /// muted, see [`Watching::guard_echo`]).
+    pub fn start(
+        target: Target,
+        loudness: Loudness,
+        echoes: bool,
+        generation: u64,
+        notify: Notify,
+    ) -> Self {
         let (tx, result) = mpsc::sync_channel(1);
         let addr = target.addr;
         std::thread::Builder::new()
             .name("v6cast-connect".into())
             .spawn(move || {
-                let connected = connect(target, loudness, generation, Arc::clone(&notify));
+                let connected = connect(target, loudness, echoes, generation, Arc::clone(&notify));
                 // Gone when the user cancelled: the session is dropped here,
                 // which stops it.
                 let _ = tx.send(connected);
@@ -189,6 +200,7 @@ impl Connecting {
 fn connect(
     target: Target,
     loudness: Loudness,
+    echoes: bool,
     generation: u64,
     notify: Notify,
 ) -> Result<Connected, Notice> {
@@ -203,8 +215,9 @@ fn connect(
     // A host on this machine would capture this viewer's sound and send it
     // back, an echo that grows: start muted.
     let local_host = on_this_machine(*target.addr.ip());
+    let echo_guard = echoes.then_some(loudness.muted || local_host);
     let settings = ViewerSettings {
-        start_muted: loudness.muted || local_host,
+        start_muted: loudness.muted || local_host || echoes,
         start_gain: gain(loudness.volume),
         ..ViewerSettings::default()
     };
@@ -220,6 +233,7 @@ fn connect(
     Ok(Connected {
         session,
         local_host,
+        echo_guard,
     })
 }
 
@@ -368,6 +382,9 @@ pub struct Watching {
     pub generation: u64,
     /// The host is this computer: the audio started muted.
     pub local_host: bool,
+    /// Muted while this computer shares system audio that carries v6cast's
+    /// own: whether the audio was muted before.
+    echo_guard: Option<bool>,
     pub stream: Option<StreamConfig>,
     /// The size of the last picture, and who decoded it.
     pub picture: Option<(Resolution, Backend)>,
@@ -399,6 +416,7 @@ impl Watching {
             addr,
             generation,
             local_host: connected.local_host,
+            echo_guard: connected.echo_guard,
             stream: None,
             picture: None,
             audio: AudioState::Waiting,
@@ -451,6 +469,27 @@ impl Watching {
         self.session.as_ref().is_some_and(|s| s.audio_muted())
     }
 
+    /// Keeps the audio muted while this computer shares system audio that
+    /// carries v6cast's own (`echoes`): what this viewer plays would go back
+    /// out in that audio, to the host when it watches too, an echo that
+    /// grows. When the share ends, the audio is as it was before, unless the
+    /// user turned it on meanwhile.
+    pub fn guard_echo(&mut self, echoes: bool) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        let (guard, set) = echo_step(echoes, self.echo_guard, session.audio_muted());
+        self.echo_guard = guard;
+        if let Some(muted) = set {
+            session.set_audio_muted(muted);
+        }
+    }
+
+    /// Whether the audio is muted for an echo (see [`Watching::guard_echo`]).
+    pub fn echo_guarded(&self) -> bool {
+        self.echo_guard.is_some()
+    }
+
     pub fn set_loudness(&self, loudness: Loudness) {
         if let Some(session) = &self.session {
             session.set_audio_muted(loudness.muted);
@@ -490,6 +529,16 @@ impl Watching {
 impl Drop for Watching {
     fn drop(&mut self) {
         self.leave();
+    }
+}
+
+/// One step of [`Watching::guard_echo`]: the new guard (whether the audio
+/// was muted before the guard muted it), and the mute to set, if any.
+fn echo_step(echoes: bool, guard: Option<bool>, muted: bool) -> (Option<bool>, Option<bool>) {
+    match (echoes, guard) {
+        (true, None) => (Some(muted), (!muted).then_some(true)),
+        (false, Some(before)) => (None, (muted && !before).then_some(false)),
+        _ => (guard, None),
     }
 }
 
@@ -542,7 +591,8 @@ impl Watch {
     }
 
     /// Connects to what the form holds; on bad input, says why on the form.
-    pub fn connect(&mut self, loudness: Loudness) {
+    /// `echoes`: see [`Connecting::start`].
+    pub fn connect(&mut self, loudness: Loudness, echoes: bool) {
         if !matches!(self.phase, Phase::Form) {
             return;
         }
@@ -554,6 +604,7 @@ impl Watch {
                 self.phase = Phase::Connecting(Connecting::start(
                     target,
                     loudness,
+                    echoes,
                     generation,
                     Arc::clone(&self.notify),
                 ));
@@ -809,6 +860,25 @@ mod tests {
     }
 
     #[test]
+    fn sharing_audio_that_echoes_mutes_and_gives_the_audio_back_after() {
+        // Unmuted: muted while sharing, unmuted after.
+        let (guard, set) = echo_step(true, None, false);
+        assert_eq!((guard, set), (Some(false), Some(true)));
+        assert_eq!(echo_step(true, guard, true), (guard, None));
+        assert_eq!(echo_step(false, guard, true), (None, Some(false)));
+        // Already muted: stays muted after.
+        let (guard, set) = echo_step(true, None, true);
+        assert_eq!((guard, set), (Some(true), None));
+        assert_eq!(echo_step(false, guard, true), (None, None));
+        // Turned on by the user while sharing: left on, then and after.
+        assert_eq!(echo_step(true, Some(false), false), (Some(false), None));
+        assert_eq!(echo_step(false, Some(false), false), (None, None));
+        // Nothing shared: nothing changes.
+        assert_eq!(echo_step(false, None, false), (None, None));
+        assert_eq!(echo_step(false, None, true), (None, None));
+    }
+
+    #[test]
     fn others_coming_and_going_sound_not_the_first_count() {
         assert_eq!(audience_cue(None, 3), None);
         assert_eq!(audience_cue(Some(1), 2), Some(Cue::Joined));
@@ -883,10 +953,13 @@ mod tests {
     fn bad_input_stays_on_the_form() {
         let mut watch = Watch::new("Ana".into(), quiet());
         watch.form.invite = "not an invite".into();
-        watch.connect(Loudness {
-            muted: false,
-            volume: 80,
-        });
+        watch.connect(
+            Loudness {
+                muted: false,
+                volume: 80,
+            },
+            false,
+        );
         assert!(matches!(watch.phase, Phase::Form));
         assert_eq!(
             watch.form.notice,

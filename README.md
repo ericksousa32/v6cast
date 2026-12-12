@@ -204,7 +204,10 @@ The `v6cast-media` crate (Linux and Windows) contains these modules:
   scaled I420 with monotonic timestamps; frames the consumer cannot take are dropped and
   counted.
 - **Audio** (`audio`; on Linux with the `pipewire` feature, on Windows through WASAPI): a
-  monitor shares the system output (loopback of the default output device). A window shares
+  monitor shares the system output (loopback of the default output device). On Windows with
+  process loopback (below) that is every process's sound but v6cast's own, so the system's
+  audio carries neither v6cast's sounds nor a stream it shows; elsewhere it carries them
+  (`AudioCapture::includes_own_output`). A window shares
   only its application's audio when that can be found; otherwise the stream goes on without
   audio and no error is raised. On Windows the window's process and its child processes are
   captured with process loopback, which needs Windows 11 or Windows 10 build 20348 or later
@@ -424,8 +427,11 @@ pointer with them:
 - full screen, and Leave.
 
 When the host is on the same computer, the audio starts muted: the host would capture it and
-send it back, an echo that grows. If the session ends (the host stops, the connection drops),
-the window returns to the form and says why.
+send it back, an echo that grows. For the same reason the audio is muted while this computer
+shares system audio that carries v6cast's own sound (on Linux, and on Windows without process
+loopback), and comes back as it was when the share stops; `M` turns it on anyway. If the
+session ends (the host stops, the connection drops), the window returns to the form and says
+why.
 
 **Sounds.** Short sounds mark what happens in a session: one when this computer starts sharing;
 one when someone joins (a viewer of this computer's share, this computer joining a host, or
@@ -747,6 +753,11 @@ ZeroTier) works as well: its address shows in the list as a private IPv6 address
   proof of the token. The proof does not carry the token, and the client refuses that computer,
   but it can test guesses against the proof offline. A generated token (about 116 random bits)
   cannot be guessed; a fixed token typed by hand should be long and random too.
+- **On Linux the system's audio carries v6cast's own sounds.** PipeWire's loopback of the
+  output device cannot leave one program out, so a Linux host that shares the system's audio
+  sends its own join, leave and start sounds to its viewers. The same holds on Windows before
+  build 20348. A stream watched on that computer would go out too, so it is muted while the
+  share runs.
 - **Discovery polls every 5 seconds.** A change of address is published up to 5 seconds
   late.
 - **No overlay fallback.** If IPv6 is not reachable end to end, v6cast does not connect.

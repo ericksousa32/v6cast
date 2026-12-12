@@ -1,11 +1,18 @@
 //! WASAPI side of audio capture.
 //!
-//! * System loopback: a shared-mode loopback stream on the default output
-//!   device, which carries everything the speakers or headphones play.
-//! * Process: process loopback (`VAD\Process_Loopback`) of the window's
-//!   process and its child processes, so a browser whose sound comes from a
-//!   helper process still counts. Windows 11, or Windows 10 from build 20348
-//!   (Windows Server 2022); Windows 10 22H2 (build 19045) does not have it.
+//! * System: process loopback (`VAD\Process_Loopback`) of every process but
+//!   v6cast and its child processes, so the system's audio carries neither
+//!   v6cast's sounds nor the audio of a stream it shows (which would come
+//!   back to the host as an echo). Where process loopback is missing or
+//!   refused, a shared-mode loopback stream on the default output device,
+//!   which carries everything the speakers or headphones play, v6cast's own
+//!   sound included ([`AudioSession::includes_own_output`]).
+//! * Process: process loopback of the window's process and its child
+//!   processes, so a browser whose sound comes from a helper process still
+//!   counts.
+//!
+//! Process loopback needs Windows 11, or Windows 10 from build 20348
+//! (Windows Server 2022); Windows 10 22H2 (build 19045) does not have it.
 //!
 //! Both ask Windows for 48 kHz stereo 32-bit float with
 //! `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM`, so Windows converts whatever the
@@ -36,8 +43,10 @@ use windows::Win32::Media::Audio::{
     AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK,
     AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, AUDIOCLIENT_ACTIVATION_PARAMS,
     AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
-    AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
-    VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVEFORMATEX,
+    AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, PROCESS_LOOPBACK_MODE,
+    PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+    PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+    WAVEFORMATEX,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{
@@ -79,9 +88,12 @@ pub(super) fn window_process(id: SourceId) -> Option<u32> {
 }
 
 /// What a stream is opened on.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Target {
+    /// Everything the default output device plays.
     System,
+    /// Everything that plays but this process and its child processes.
+    SystemExcept(u32),
     Process(u32),
 }
 
@@ -89,6 +101,7 @@ pub(super) struct AudioSession {
     chunks: Receiver<AudioChunk>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    own_output: bool,
 }
 
 impl AudioSession {
@@ -96,6 +109,10 @@ impl AudioSession {
     /// the error that kept it from opening.
     pub(super) fn start(plan: &AudioPlan, epoch: MediaEpoch) -> Result<Self, AudioError> {
         let target = match plan {
+            // Process loopback is not tried where the build is known to lack it.
+            AudioPlan::SystemLoopback if super::window_audio_supported() => {
+                Target::SystemExcept(std::process::id())
+            }
             AudioPlan::SystemLoopback => Target::System,
             AudioPlan::Process { process_id } => Target::Process(*process_id),
             AudioPlan::Application { .. } | AudioPlan::Silent(_) => {
@@ -114,9 +131,13 @@ impl AudioSession {
             chunks,
             stop,
             thread: Some(thread),
+            own_output: false,
         };
         match ready_rx.recv() {
-            Ok(Ok(())) => Ok(session),
+            Ok(Ok(opened)) => {
+                session.own_output = opened == Target::System;
+                Ok(session)
+            }
             Ok(Err(e)) => {
                 session.shut_down();
                 Err(e)
@@ -130,6 +151,12 @@ impl AudioSession {
 
     pub(super) fn recv_timeout(&self, timeout: Duration) -> Option<AudioChunk> {
         self.chunks.recv_timeout(timeout).ok()
+    }
+
+    /// Whether the audio carries what this process plays: a system loopback
+    /// that could not leave it out.
+    pub(super) fn includes_own_output(&self) -> bool {
+        self.own_output
     }
 
     fn shut_down(&mut self) {
@@ -185,27 +212,43 @@ impl Drop for Event {
     }
 }
 
+/// Opens `target`. The system's audio without this process falls back to
+/// all of it, which carries this process's sound too.
+fn open_first(target: Target) -> Result<(Target, Stream), AudioError> {
+    match Stream::open(target) {
+        Err(e) if matches!(target, Target::SystemExcept(_)) => {
+            tracing::info!(
+                "the system's audio cannot leave v6cast's own out ({e}): taking all of it"
+            );
+            Ok((Target::System, Stream::open(Target::System)?))
+        }
+        result => Ok((target, result?)),
+    }
+}
+
+/// `ready` gets the target that opened, or why none did.
 fn run(
     target: Target,
     epoch: MediaEpoch,
     chunks: &SyncSender<AudioChunk>,
-    ready: &mpsc::Sender<Result<(), AudioError>>,
+    ready: &mpsc::Sender<Result<Target, AudioError>>,
     stop: &AtomicBool,
 ) {
     let _com = ComThread::init();
     let mut clock = FrameClock::with_epoch(epoch);
-    let mut stream = match Stream::open(target) {
-        Ok(stream) => stream,
+    let (target, mut stream) = match open_first(target) {
+        Ok(opened) => opened,
         Err(e) => {
             let _ = ready.send(Err(e));
             return;
         }
     };
-    let _ = ready.send(Ok(()));
+    let _ = ready.send(Ok(target));
     tracing::info!(
         "audio capture: {} ({})",
         match target {
             Target::System => "system loopback",
+            Target::SystemExcept(_) => "system loopback without v6cast",
             Target::Process(_) => "process loopback",
         },
         stream.layout.describe()
@@ -289,7 +332,14 @@ impl Stream {
         let event = Event::new()?;
         let (client, layout) = match target {
             Target::System => open_system()?,
-            Target::Process(pid) => (open_process(pid)?, Layout::STEREO),
+            Target::SystemExcept(pid) => (
+                open_process(pid, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE)?,
+                Layout::STEREO,
+            ),
+            Target::Process(pid) => (
+                open_process(pid, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE)?,
+                Layout::STEREO,
+            ),
         };
         // SAFETY: COM calls on an initialized client; the event outlives the
         // stream (it is dropped after the client in `Stream`).
@@ -509,13 +559,15 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for Activation_Impl {
     }
 }
 
-fn open_process(pid: u32) -> Result<IAudioClient, AudioError> {
+/// Process loopback of `pid` and its child processes (`mode` include), or of
+/// everything else (`mode` exclude).
+fn open_process(pid: u32, mode: PROCESS_LOOPBACK_MODE) -> Result<IAudioClient, AudioError> {
     let params = AUDIOCLIENT_ACTIVATION_PARAMS {
         ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
         Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
             ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
                 TargetProcessId: pid,
-                ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+                ProcessLoopbackMode: mode,
             },
         },
     };
@@ -626,11 +678,19 @@ mod tests {
     }
 
     /// On a machine with an output device the system loopback opens; on one
-    /// without (a CI runner) it fails cleanly instead of hanging.
+    /// without (a CI runner) it fails cleanly instead of hanging. Where
+    /// process loopback exists it leaves this process's sound out.
     #[test]
     fn the_system_loopback_opens_or_fails_cleanly() {
         match AudioSession::start(&AudioPlan::SystemLoopback, MediaEpoch::now()) {
-            Ok(session) => drop(session),
+            Ok(session) => {
+                if crate::mf::system::build_number()
+                    .is_some_and(|b| b >= super::super::PROCESS_LOOPBACK_MIN_BUILD)
+                {
+                    assert!(!session.includes_own_output());
+                }
+                drop(session)
+            }
             Err(e) => assert!(matches!(e, AudioError::Wasapi(_)), "{e}"),
         }
     }
