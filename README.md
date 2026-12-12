@@ -442,9 +442,17 @@ loudness (-23.7 LUFS). They play on the default output, which is opened while th
 to play and closed a few seconds after; without an output (Linux without `pipewire`) they pass
 in silence.
 
-There is no settings screen: the application remembers what the user picks (language, name,
-quality, frame rate, audio, the fixed token if one is set, the viewer's volume, mute and
-statistics) in
+**Settings.** The gear next to the user's name, under the sidebar, opens the settings over the
+window; the close button, `Esc` or a click outside closes them. Under System, **Use hardware
+acceleration** (on by default) encodes and decodes the video on the GPU when it can (VA-API on
+Linux, Media Foundation on Windows), and on the processor otherwise. Turned off, both run on the
+processor (openh264): a way out when the GPU's encoder or decoder misbehaves, at the cost of more
+processor time (a host whose encoder cannot keep up lowers the quality by itself, as with any
+encoder). The choice is read when a share or a connection starts: a session that runs keeps what
+it started with, and the panel says so. The window itself is drawn on the GPU either way.
+
+The application remembers what the user picks (language, name, quality, frame rate, audio, the
+fixed token if one is set, the viewer's volume, mute and statistics, hardware acceleration) in
 `~/.config/v6cast/config.toml` on Linux (`$XDG_CONFIG_HOME` when set) and
 `%APPDATA%\v6cast\config.toml` on Windows. A fixed token is stored there in plain text; on Linux
 the file is readable by its owner only. A file that cannot be read is kept as

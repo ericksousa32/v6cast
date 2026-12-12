@@ -16,10 +16,12 @@ pub enum Icon {
     Monitor,
     Window,
     Refresh,
+    Settings,
+    Close,
 }
 
 impl Icon {
-    pub const ALL: [Icon; 11] = [
+    pub const ALL: [Icon; 13] = [
         Icon::Home,
         Icon::Share,
         Icon::Watch,
@@ -31,6 +33,8 @@ impl Icon {
         Icon::Monitor,
         Icon::Window,
         Icon::Refresh,
+        Icon::Settings,
+        Icon::Close,
     ];
 }
 
@@ -131,6 +135,23 @@ pub fn paint(painter: &Painter, rect: Rect, size: f32, icon: Icon, color: Color3
                 end,
                 end + egui::vec2(0.5, -4.0) * scale,
             ]);
+        }
+        Icon::Settings => {
+            // A gear: eight teeth around a ring, and the hole in the middle.
+            const TEETH: usize = 8;
+            let ring: Vec<Pos2> = (0..TEETH)
+                .flat_map(|k| {
+                    let a = k as f32 / TEETH as f32 * std::f32::consts::TAU;
+                    [(7.2, -0.32), (9.8, -0.17), (9.8, 0.17), (7.2, 0.32)]
+                        .map(|(r, da)| p(12.0 + r * (a + da).cos(), 12.0 + r * (a + da).sin()))
+                })
+                .collect();
+            painter.add(egui::Shape::closed_line(ring, stroke));
+            painter.circle_stroke(p(12.0, 12.0), 3.0 * scale, stroke);
+        }
+        Icon::Close => {
+            line(&[p(6.0, 6.0), p(18.0, 18.0)]);
+            line(&[p(18.0, 6.0), p(6.0, 18.0)]);
         }
     }
 }

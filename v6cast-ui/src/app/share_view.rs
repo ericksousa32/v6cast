@@ -577,6 +577,7 @@ impl App {
             token,
             name: self.user_name().to_owned(),
             port: DEFAULT_PORT,
+            encoder: prefs.video_backend(),
         };
         self.share.start(plan);
     }

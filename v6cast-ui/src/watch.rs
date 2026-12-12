@@ -157,11 +157,13 @@ impl Connecting {
     /// pictures; `notify` wakes the window when the connection is made or
     /// fails, and for each picture after that. `echoes`: this computer
     /// shares system audio that carries v6cast's own (the audio then starts
-    /// muted, see [`Watching::guard_echo`]).
+    /// muted, see [`Watching::guard_echo`]). `decoder`: hardware decoding
+    /// when it works, or the CPU alone.
     pub fn start(
         target: Target,
         loudness: Loudness,
         echoes: bool,
+        decoder: BackendPreference,
         generation: u64,
         notify: Notify,
     ) -> Self {
@@ -170,7 +172,14 @@ impl Connecting {
         std::thread::Builder::new()
             .name("v6cast-connect".into())
             .spawn(move || {
-                let connected = connect(target, loudness, echoes, generation, Arc::clone(&notify));
+                let connected = connect(
+                    target,
+                    loudness,
+                    echoes,
+                    decoder,
+                    generation,
+                    Arc::clone(&notify),
+                );
                 // Gone when the user cancelled: the session is dropped here,
                 // which stops it.
                 let _ = tx.send(connected);
@@ -201,6 +210,7 @@ fn connect(
     target: Target,
     loudness: Loudness,
     echoes: bool,
+    decoder: BackendPreference,
     generation: u64,
     notify: Notify,
 ) -> Result<Connected, Notice> {
@@ -208,7 +218,7 @@ fn connect(
         crate::log_error("connecting", &e);
         Notice::Failed
     })?;
-    let decoder = open_decoder(BackendPreference::Auto).map_err(|e| {
+    let decoder = open_decoder(decoder).map_err(|e| {
         crate::log_error("opening the video decoder", &e);
         Notice::NoDecoder
     })?;
@@ -591,8 +601,8 @@ impl Watch {
     }
 
     /// Connects to what the form holds; on bad input, says why on the form.
-    /// `echoes`: see [`Connecting::start`].
-    pub fn connect(&mut self, loudness: Loudness, echoes: bool) {
+    /// `echoes` and `decoder`: see [`Connecting::start`].
+    pub fn connect(&mut self, loudness: Loudness, echoes: bool, decoder: BackendPreference) {
         if !matches!(self.phase, Phase::Form) {
             return;
         }
@@ -605,6 +615,7 @@ impl Watch {
                     target,
                     loudness,
                     echoes,
+                    decoder,
                     generation,
                     Arc::clone(&self.notify),
                 ));
@@ -959,6 +970,7 @@ mod tests {
                 volume: 80,
             },
             false,
+            BackendPreference::Auto,
         );
         assert!(matches!(watch.phase, Phase::Form));
         assert_eq!(

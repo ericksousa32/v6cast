@@ -1,6 +1,8 @@
 //! The application's state and its interface, independent of the window: the
-//! navigation rail, the sidebar and the main area.
+//! navigation rail, the sidebar, the main area and the settings panel over
+//! them.
 
+mod settings_view;
 mod share_view;
 mod watch_view;
 
@@ -56,6 +58,8 @@ pub struct App {
     /// The pointer rests on the control bar: it stays.
     bar_held: bool,
     sounds: Sounds,
+    /// The settings panel covers the window.
+    settings_open: bool,
 }
 
 impl App {
@@ -80,6 +84,7 @@ impl App {
             volume_open: false,
             bar_held: false,
             sounds: Sounds::new(),
+            settings_open: false,
         }
     }
 
@@ -216,6 +221,7 @@ impl App {
         }
         if fullscreen && self.is_watching() {
             // The picture alone, over the whole screen.
+            self.settings_open = false;
             CentralPanel::default()
                 .frame(Frame::NONE.fill(Color32::BLACK))
                 .show(ui, |ui| self.watch_screen(ui, t));
@@ -249,6 +255,8 @@ impl App {
                 Screen::Share => self.share_screen(ui, t),
                 Screen::Watch => self.watch_screen(ui, t),
             });
+        let ctx = ui.ctx().clone();
+        self.settings_panel(&ctx, t);
     }
 
     fn rail(&mut self, ui: &mut Ui, t: &Strings) {
@@ -317,23 +325,31 @@ impl App {
                     .inner_margin(Margin::symmetric(10, 0)),
             )
             .show(ui, |ui| {
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    let name = self.user_name().to_owned();
-                    let live = self.is_watching() || self.is_sharing();
-                    avatar(ui, &name, live);
-                    ui.add_space(10.0);
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 0.0;
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let (gear, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
+                    if settings_view::icon_button(ui, gear, Icon::Settings, t.settings).clicked() {
+                        self.open_settings();
+                    }
+                    ui.add_space(4.0);
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        let name = self.user_name().to_owned();
+                        let live = self.is_watching() || self.is_sharing();
+                        avatar(ui, &name, live);
                         ui.add_space(10.0);
-                        ui.label(RichText::new(&name).font(theme::semibold(13.0)));
-                        let status = if self.is_sharing() {
-                            t.sharing
-                        } else if self.is_watching() {
-                            t.watching
-                        } else {
-                            t.idle
-                        };
-                        ui.label(RichText::new(status).size(12.0).color(theme::MUTED));
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            ui.add_space(10.0);
+                            let name = RichText::new(&name).font(theme::semibold(13.0));
+                            ui.add(egui::Label::new(name).truncate());
+                            let status = if self.is_sharing() {
+                                t.sharing
+                            } else if self.is_watching() {
+                                t.watching
+                            } else {
+                                t.idle
+                            };
+                            ui.label(RichText::new(status).size(12.0).color(theme::MUTED));
+                        });
                     });
                 });
             });
@@ -533,19 +549,132 @@ mod tests {
         theme::apply(&ctx);
         let mut out = None;
         for _ in 0..frames {
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    vec2(1100.0, 700.0),
-                )),
-                ..Default::default()
-            };
-            let mut frame = ctx.run_ui(input, |ui| app.ui(ui));
-            // No GPU here: the textures are not uploaded.
-            frame.textures_delta.clear();
-            out = Some(frame);
+            out = Some(frame(&ctx, app, Vec::new()));
         }
         out.unwrap()
+    }
+
+    /// One frame of the interface on a 1100 x 700 window, with `events`.
+    fn frame(ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                vec2(1100.0, 700.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| app.ui(ui));
+        // No GPU here: the textures are not uploaded.
+        out.textures_delta.clear();
+        out
+    }
+
+    /// The events of a click at `at`: the pointer moves there, presses and
+    /// lets go.
+    fn click(at: egui::Pos2) -> Vec<egui::Event> {
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        vec![egui::Event::PointerMoved(at), button(true), button(false)]
+    }
+
+    fn key(key: egui::Key) -> Vec<egui::Event> {
+        [true, false]
+            .map(|pressed| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            })
+            .into()
+    }
+
+    /// Where the widget named `label` was drawn, from the frame's
+    /// accessibility tree.
+    fn widget_at(ctx: &egui::Context, out: &egui::FullOutput, label: &str) -> egui::Pos2 {
+        let update = out
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accessibility is on");
+        let node = update
+            .nodes
+            .iter()
+            .map(|(_, node)| node)
+            .find(|node| node.label() == Some(label))
+            .unwrap_or_else(|| panic!("no widget named {label:?}"));
+        let b = node.bounds().expect("the widget has bounds");
+        let scale = ctx.pixels_per_point();
+        egui::pos2(
+            ((b.x0 + b.x1) / 2.0) as f32 / scale,
+            ((b.y0 + b.y1) / 2.0) as f32 / scale,
+        )
+    }
+
+    #[test]
+    fn the_gear_opens_the_settings_where_the_switch_turns_the_gpu_off() {
+        let mut app = app(Some(Lang::En), "alex");
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        ctx.enable_accesskit();
+        let t = Lang::En.strings();
+        let out = frame(&ctx, &mut app, Vec::new());
+        let gear = widget_at(&ctx, &out, t.settings);
+        frame(&ctx, &mut app, click(gear));
+        assert!(app.settings_open(), "the gear opens the panel");
+        assert!(app.prefs().get().hardware_acceleration, "on by default");
+
+        let out = frame(&ctx, &mut app, Vec::new());
+        let switch = widget_at(&ctx, &out, t.hardware_acceleration);
+        frame(&ctx, &mut app, click(switch));
+        assert!(!app.prefs().get().hardware_acceleration, "turned off");
+        assert_eq!(
+            app.prefs().get().video_backend(),
+            v6cast_media::codec::BackendPreference::SoftwareOnly
+        );
+        assert!(app.settings_open(), "a click inside keeps it open");
+
+        frame(&ctx, &mut app, key(egui::Key::Escape));
+        assert!(!app.settings_open(), "Esc closes it");
+
+        app.open_settings();
+        let out = frame(&ctx, &mut app, Vec::new());
+        let close = widget_at(&ctx, &out, t.close);
+        frame(&ctx, &mut app, click(close));
+        assert!(!app.settings_open(), "the close button closes it");
+
+        app.open_settings();
+        frame(&ctx, &mut app, Vec::new());
+        frame(&ctx, &mut app, click(egui::pos2(8.0, 8.0)));
+        assert!(!app.settings_open(), "a click outside closes it");
+        assert!(
+            !app.prefs().get().hardware_acceleration,
+            "closing keeps the choice"
+        );
+    }
+
+    #[test]
+    fn the_settings_panel_fits_the_window_in_both_languages() {
+        use crate::share::Phase;
+        for lang in [Lang::En, Lang::Pt] {
+            for live in [false, true] {
+                let mut app = app(Some(lang), "alex");
+                if live {
+                    // The note under the setting shows while a session runs.
+                    app.share.phase = Phase::Sharing(Box::new(offline_sharing()));
+                }
+                app.open_settings();
+                let out = run(&mut app, 3);
+                assert!(app.settings_open());
+                let edge = right_edge(&out);
+                assert!(edge <= 1101.0, "{lang:?} live={live}: drawn up to x={edge}");
+            }
+        }
     }
 
     #[test]
@@ -585,6 +714,7 @@ mod tests {
             token: crate::token::Secret::generate(),
             name: "Alex".into(),
             port: 47600,
+            encoder: v6cast_media::codec::BackendPreference::Auto,
         };
         let shared = Shared {
             kind: CaptureSource::Window,
