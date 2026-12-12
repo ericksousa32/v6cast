@@ -1,6 +1,7 @@
-//! The host session end to end: QUIC on `[::1]`, a synthetic source on the
-//! system clock, a fake encoder (and openh264 where the bytes matter), and
-//! viewers written here from `v6cast-net` parts (the real viewer is S4).
+//! The host session end to end: QUIC on `[::1]` (on `127.0.0.1` where the
+//! system has no IPv6), a synthetic source on the system clock, a fake
+//! encoder (and openh264 where the bytes matter), and viewers written here
+//! from `v6cast-net` parts (the real viewer is S4).
 //!
 //! Tests start with `if !ipv6_or_skip() { return; }`; with
 //! `V6CAST_REQUIRE_IPV6=1` (CI) a missing IPv6 loopback fails them instead.
@@ -36,23 +37,51 @@ const TOKEN: &str = "a group token for the tests";
 /// Longest wait for anything on loopback before a test fails.
 const STEP: Duration = Duration::from_secs(5);
 
+/// Whether the tests can run: on `[::1]`, or where the system has no IPv6
+/// on `127.0.0.1` through the host's dual-stack socket (see [`loopback`]).
+/// With `V6CAST_REQUIRE_IPV6=1` (CI) a missing IPv6 loopback fails instead.
 fn ipv6_or_skip() -> bool {
-    let ok = std::net::UdpSocket::bind(SocketAddr::V6(loopback(0))).is_ok();
-    if !ok {
-        let message = "IPv6 loopback ([::1]) is not available";
-        if std::env::var_os("V6CAST_REQUIRE_IPV6").is_some_and(|v| v != "0") {
-            panic!("{message} and V6CAST_REQUIRE_IPV6 is set");
-        }
-        let _ = writeln!(
-            std::io::stderr(),
-            "SKIPPED: {message}; the test did not run"
-        );
+    if has_ipv6() {
+        return true;
     }
+    let message = "IPv6 loopback ([::1]) is not available";
+    if std::env::var_os("V6CAST_REQUIRE_IPV6").is_some_and(|v| v != "0") {
+        panic!("{message} and V6CAST_REQUIRE_IPV6 is set");
+    }
+    let ok = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).is_ok();
+    let _ = writeln!(
+        std::io::stderr(),
+        "{message}: {}",
+        if ok {
+            "the test runs on 127.0.0.1"
+        } else {
+            "SKIPPED, the test did not run"
+        }
+    );
     ok
 }
 
+fn has_ipv6() -> bool {
+    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS.get_or_init(|| {
+        std::net::UdpSocket::bind(SocketAddr::V6(SocketAddrV6::new(
+            Ipv6Addr::LOCALHOST,
+            0,
+            0,
+            0,
+        )))
+        .is_ok()
+    })
+}
+
+/// `[::1]`, or `127.0.0.1` (mapped) where the system has no IPv6.
 fn loopback(port: u16) -> SocketAddrV6 {
-    SocketAddrV6::new(Ipv6Addr::LOCALHOST, port, 0, 0)
+    let ip = if has_ipv6() {
+        Ipv6Addr::LOCALHOST
+    } else {
+        std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped()
+    };
+    SocketAddrV6::new(ip, port, 0, 0)
 }
 
 fn r(w: u32, h: u32) -> Resolution {
@@ -194,6 +223,8 @@ struct Viewer {
     audio: Option<AudioConfig>,
     /// Whether the `StreamConfig` came before the `AudioConfig`.
     audio_late: bool,
+    /// Every `Audience` count received, in order.
+    audience: Vec<u16>,
 }
 
 impl Viewer {
@@ -208,6 +239,7 @@ impl Viewer {
             reassembler: Reassembler::default(),
             audio: None,
             audio_late: false,
+            audience: Vec::new(),
         })
     }
 
@@ -224,6 +256,7 @@ impl Viewer {
                         return Got::Config(c);
                     }
                     ControlMessage::AudioConfig(a) => self.audio = Some(a),
+                    ControlMessage::Audience(a) => self.audience.push(a.viewers),
                     other => panic!("unexpected control message {other:?}"),
                 },
                 datagram = self.session.recv_datagram() => {
@@ -244,6 +277,19 @@ impl Viewer {
 
     async fn send(&self, msg: ControlMessage) {
         self.session.send_control(&msg).await.expect("send control");
+    }
+
+    /// Reads on until the host says `viewers` watch.
+    async fn audience_of(&mut self, viewers: u16) {
+        let deadline = Instant::now() + STEP;
+        while self.audience.last() != Some(&viewers) {
+            assert!(
+                Instant::now() < deadline,
+                "no audience of {viewers} within {STEP:?}: {:?}",
+                self.audience
+            );
+            self.next().await;
+        }
     }
 
     async fn next_frame(&mut self) -> Frame {
@@ -1044,6 +1090,27 @@ fn a_viewer_leaving_mid_stream_does_not_affect_the_others() {
     let viewers = host.viewers();
     assert_eq!(viewers.len(), 1);
     assert_eq!(viewers[0].name, "stays");
+    host.stop().unwrap();
+}
+
+#[test]
+fn every_viewer_is_told_how_many_watch() {
+    if !ipv6_or_skip() {
+        return;
+    }
+    let host = HostSetup::new().start();
+    let rt = runtime();
+    let addr = host.local_addr();
+    let mut first = rt.block_on(Viewer::connect(addr, TOKEN, "first")).unwrap();
+    rt.block_on(first.audience_of(1));
+    let mut second = rt.block_on(Viewer::connect(addr, TOKEN, "second")).unwrap();
+    rt.block_on(second.audience_of(2));
+    assert_eq!(second.audience, [2], "told once, itself included");
+    rt.block_on(first.audience_of(2));
+    second.session.close();
+    drop(second);
+    rt.block_on(first.audience_of(1));
+    assert_eq!(first.audience, [1, 2, 1]);
     host.stop().unwrap();
 }
 

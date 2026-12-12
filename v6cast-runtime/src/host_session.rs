@@ -103,8 +103,8 @@ use v6cast_net::{
     SubscriberStats, TransportSettings,
 };
 use v6cast_protocol::{
-    AudioConfig, AudioOff, ControlMessage, FrameRate, Preset, PresetRequest, StreamConfig,
-    TelemetryReport,
+    Audience, AudioConfig, AudioOff, ControlMessage, FrameRate, Preset, PresetRequest,
+    StreamConfig, TelemetryReport,
 };
 
 use crate::bitrate_control::{
@@ -401,6 +401,9 @@ struct Shared {
     keyframe_pending: AtomicBool,
     /// A bitrate the host fixed; `None`: adaptive (or the preset's default).
     fixed_bitrate: Mutex<Option<u32>>,
+    /// How many viewers are in the fan-out; each viewer's task tells its
+    /// viewer when it changes ([`ControlMessage::Audience`]).
+    audience: watch::Sender<u16>,
     stop: watch::Sender<bool>,
 }
 
@@ -560,6 +563,7 @@ impl Shared {
             v.sub = Some(sub);
             v.info.joined_at = Some(Instant::now());
         }
+        self.count_audience();
         // The fan-out holds this viewer's video until an IDR.
         self.ask_keyframe();
     }
@@ -581,7 +585,22 @@ impl Shared {
         let reason = viewer.kicked.unwrap_or(reason);
         tracing::info!("{id} left: {reason:?}");
         lock(&self.stats).viewers_left += 1;
+        self.count_audience();
         self.emit(HostEvent::ViewerLeft { viewer: id, reason });
+    }
+
+    /// Counts the viewers in the fan-out again, for [`Shared::audience`].
+    fn count_audience(&self) {
+        let count = lock(&self.viewers)
+            .values()
+            .filter(|v| v.sub.is_some())
+            .count();
+        let count = u16::try_from(count).unwrap_or(u16::MAX);
+        self.audience.send_if_modified(|n| {
+            let changed = *n != count;
+            *n = count;
+            changed
+        });
     }
 
     fn on_control(&self, id: ViewerId, session: &Session, msg: ControlMessage) {
@@ -774,6 +793,7 @@ impl HostSession {
             commands: thread.commands(),
             keyframe_pending: AtomicBool::new(false),
             fixed_bitrate: Mutex::new(None),
+            audience: watch::channel(0).0,
             stop,
         });
 
@@ -1272,9 +1292,35 @@ async fn serve(shared: Arc<Shared>, session: Arc<Session>, mut stop: watch::Rece
         },
     );
 
+    // The count this viewer was last told; it is told on joining, then on
+    // every change.
+    let mut audience = shared.audience.subscribe();
+    let mut told = None;
     let reason = match shared.join(id, &session).await {
         Err(reason) => reason,
         Ok(()) => loop {
+            // Here, not in the select's branch: its outputs hold a lock guard
+            // that cannot be kept across an await.
+            //
+            // No timeout of its own: a viewer that stopped reading waits here
+            // until the next stream change finds it slow, with every other
+            // such viewer at once (see `Shared::announce`).
+            let viewers = *audience.borrow_and_update();
+            if told != Some(viewers) {
+                told = Some(viewers);
+                let msg = ControlMessage::Audience(Audience { viewers });
+                tokio::select! {
+                    sent = session.send_control(&msg) => {
+                        if sent.is_err() {
+                            break LeaveReason::Disconnected;
+                        }
+                    }
+                    _ = stop.wait_for(|stopped| *stopped) => {
+                        session.close();
+                        break LeaveReason::HostStopped;
+                    }
+                }
+            }
             let held_preset = shared.preset_due_at(id);
             let report_at =
                 tokio::time::Instant::from_std(held_preset.unwrap_or_else(Instant::now));
@@ -1287,6 +1333,7 @@ async fn serve(shared: Arc<Shared>, session: Arc<Session>, mut stop: watch::Rece
                 _ = tokio::time::sleep_until(report_at), if held_preset.is_some() => {
                     shared.report_held_preset(id);
                 }
+                Ok(()) = audience.changed() => {}
                 _ = stop.wait_for(|stopped| *stopped) => {
                     session.close();
                     break LeaveReason::HostStopped;

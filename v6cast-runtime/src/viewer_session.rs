@@ -142,6 +142,9 @@ pub enum ViewerEvent {
     /// The host's audio cannot be played here, and why; the session goes
     /// on without it.
     AudioUnavailable(String),
+    /// How many viewers watch the host, this one included: sent on joining
+    /// and whenever someone joins or leaves.
+    Audience(u16),
     /// The session ended; nothing more comes. Not sent for a stop.
     Ended(EndReason),
 }
@@ -693,6 +696,10 @@ impl<L: Link> Receiving<L> {
                 if let AudioConfig::Opus(opus) = config {
                     self.start_audio(&opus);
                 }
+            }
+            ControlMessage::Audience(audience) => {
+                tracing::debug!("{} watching", audience.viewers);
+                self.shared.emit(ViewerEvent::Audience(audience.viewers));
             }
             other => {
                 tracing::debug!("ignored control message {other:?}");

@@ -10,7 +10,8 @@ use crate::error::{invalid, ProtocolError, Result};
 /// Version negotiated in [`Hello`]; a peer with another version is rejected.
 ///
 /// 2: [`AudioConfig`] added (a version 1 peer would drop the connection on it).
-pub const CONTROL_VERSION: u16 = 2;
+/// 3: [`Audience`] added.
+pub const CONTROL_VERSION: u16 = 3;
 
 /// Largest control frame body in bytes.
 pub const MAX_CONTROL_FRAME: usize = 16 * 1024;
@@ -31,6 +32,7 @@ mod msg_type {
     pub const PRESET_REQUEST: u8 = 0x11;
     pub const KEYFRAME_REQUEST: u8 = 0x12;
     pub const AUDIO_CONFIG: u8 = 0x13;
+    pub const AUDIENCE: u8 = 0x14;
     pub const TELEMETRY_REPORT: u8 = 0x20;
 }
 
@@ -172,6 +174,14 @@ pub enum AudioConfig {
     Opus(OpusConfig),
 }
 
+/// How many viewers watch the host, the receiver included. Sent by the host
+/// to every viewer watching whenever one joins or leaves, so each can tell
+/// when someone comes or goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Audience {
+    pub viewers: u16,
+}
+
 /// First message of a connection, from the connecting peer. Carries the group token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hello {
@@ -237,6 +247,7 @@ pub enum ControlMessage {
     KeyframeRequest(KeyframeRequest),
     TelemetryReport(TelemetryReport),
     AudioConfig(AudioConfig),
+    Audience(Audience),
 }
 
 fn check_opus(c: &OpusConfig) -> Result<()> {
@@ -344,6 +355,10 @@ impl ControlMessage {
                     }
                 }
             }
+            ControlMessage::Audience(m) => {
+                w.u8(msg_type::AUDIENCE);
+                w.u16(m.viewers);
+            }
         }
         let body_len = w.buf.len() - FRAME_PREFIX_LEN;
         // Every message above is far below the limit; keep the check as a guard.
@@ -440,6 +455,7 @@ impl ControlMessage {
                 }
                 _ => return Err(invalid("audio_codec", "unknown value")),
             }),
+            msg_type::AUDIENCE => ControlMessage::Audience(Audience { viewers: r.u16()? }),
             other => return Err(ProtocolError::UnknownMessageType(other)),
         };
         r.finish()?;
@@ -517,6 +533,8 @@ mod tests {
             ControlMessage::AudioConfig(AudioConfig::Off(AudioOff::Disabled)),
             ControlMessage::AudioConfig(AudioConfig::Off(AudioOff::WindowAudioUnavailable)),
             ControlMessage::AudioConfig(AudioConfig::Off(AudioOff::Failed)),
+            ControlMessage::Audience(Audience { viewers: 0 }),
+            ControlMessage::Audience(Audience { viewers: u16::MAX }),
         ]
     }
 

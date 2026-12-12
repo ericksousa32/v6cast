@@ -33,3 +33,5 @@ codec_check-*.log
 !vendor/cros-libva/src/test_frame.nv12
 *.wav
 *.opus
+# The application's own sounds, made for it, not recorded.
+!v6cast-ui/assets/sounds/*.opus

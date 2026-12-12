@@ -418,6 +418,18 @@ When the host is on the same computer, the audio starts muted: the host would ca
 send it back, an echo that grows. If the session ends (the host stops, the connection drops),
 the window returns to the form and says why.
 
+**Sounds.** Short sounds mark what happens in a session: one when this computer starts sharing;
+one when someone joins (a viewer of this computer's share, this computer joining a host, or
+another viewer joining the host being watched); one when someone leaves or the session ends
+(Stop or Leave, a viewer leaving, another viewer of the same host leaving, the host stopping,
+the window closed during a session, which waits up to 1.5 s for it). The host tells each viewer
+how many watch, so viewers hear one another come and go: a host and a viewer must both be this
+version or later (control protocol version 3); an older one is refused when it connects. The
+sounds are Ogg Opus files in `v6cast-ui/assets/sounds`, built into the program and matched in
+loudness (-23.7 LUFS). They play on the default output, which is opened while there is something
+to play and closed a few seconds after; without an output (Linux without `pipewire`) they pass
+in silence.
+
 There is no settings screen: the application remembers what the user picks (language, name,
 quality, frame rate, audio, the fixed token if one is set, the viewer's volume, mute and
 statistics) in

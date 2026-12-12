@@ -35,11 +35,13 @@
 //!
 //! [`opus`] encodes them for the network, in 10 ms frames, and decodes them
 //! on the viewer; [`playback`] plays them on the viewer's output device.
+//! [`ogg`] reads the application's own sounds, kept as Ogg Opus files.
 
 #[cfg(all(target_os = "linux", feature = "pipewire"))]
 mod linux;
 #[cfg(all(target_os = "linux", feature = "pipewire"))]
 mod linux_play;
+pub mod ogg;
 pub mod opus;
 pub mod playback;
 #[cfg(windows)]

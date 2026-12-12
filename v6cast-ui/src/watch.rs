@@ -24,6 +24,7 @@ use v6cast_runtime::{
 };
 
 use crate::invite::{parse_address, Invite, InviteError};
+use crate::sounds::Cue;
 use crate::token::{Secret, TokenError};
 
 /// What the threads of a session send the window.
@@ -364,6 +365,10 @@ pub struct Watching {
     pub audio: AudioState,
     shown: RateMeter,
     bitrate: Bitrate,
+    /// How many watch the host, this viewer included, as last told.
+    pub audience: Option<u16>,
+    /// Sounds for the other viewers that came and went, not yet played.
+    cues: Vec<Cue>,
 }
 
 /// Figures for the statistics panel.
@@ -390,6 +395,8 @@ impl Watching {
             audio: AudioState::Waiting,
             shown: RateMeter::default(),
             bitrate: Bitrate::default(),
+            audience: None,
+            cues: Vec::new(),
         }
     }
 
@@ -421,6 +428,10 @@ impl Watching {
                 }
                 ViewerEvent::AudioStarted(backend) => self.audio = AudioState::Playing(backend),
                 ViewerEvent::AudioUnavailable(_) => self.audio = AudioState::Unavailable,
+                ViewerEvent::Audience(viewers) => {
+                    let before = self.audience.replace(viewers);
+                    self.cues.extend(audience_cue(before, viewers));
+                }
                 ViewerEvent::Ended(reason) => return Some(reason),
             }
         }
@@ -473,6 +484,16 @@ impl Drop for Watching {
     }
 }
 
+/// The sound for a new count of viewers: none for the first, the one this
+/// viewer joined into (its own arrival has a sound already).
+fn audience_cue(before: Option<u16>, now: u16) -> Option<Cue> {
+    match before {
+        Some(before) if now > before => Some(Cue::Joined),
+        Some(before) if now < before => Some(Cue::Left),
+        _ => None,
+    }
+}
+
 fn sends_audio(config: &AudioConfig) -> bool {
     matches!(config, AudioConfig::Opus(_))
 }
@@ -492,6 +513,8 @@ pub struct Watch {
     notify: Notify,
     /// The picture on the GPU belongs to a session that is over.
     video_stale: bool,
+    /// Sounds for what happened, not yet played ([`Watch::take_cues`]).
+    cues: Vec<Cue>,
 }
 
 impl Watch {
@@ -505,6 +528,7 @@ impl Watch {
             next_generation: 1,
             notify,
             video_stale: false,
+            cues: Vec::new(),
         }
     }
 
@@ -533,9 +557,20 @@ impl Watch {
     pub fn leave(&mut self) {
         if matches!(self.phase, Phase::Watching(_)) {
             self.video_stale = true;
+            self.cues.push(Cue::Left);
         }
         // Dropping a Watching stops its session in the background.
         self.phase = Phase::Form;
+    }
+
+    /// Whether a connection is being made.
+    pub fn connecting(&self) -> bool {
+        matches!(self.phase, Phase::Connecting(_))
+    }
+
+    /// The sounds for what happened since the last call, oldest first.
+    pub fn take_cues(&mut self) -> Vec<Cue> {
+        std::mem::take(&mut self.cues)
     }
 
     /// Ends the session as the application closes: waits for it to stop,
@@ -555,6 +590,7 @@ impl Watch {
                 None => {}
                 Some(Ok(connected)) => {
                     let watching = Watching::new(connected, connecting.addr, connecting.generation);
+                    self.cues.push(Cue::Joined);
                     self.video_stale = true;
                     self.phase = Phase::Watching(Box::new(watching));
                 }
@@ -564,7 +600,9 @@ impl Watch {
                 }
             },
             Phase::Watching(watching) => {
-                if let Some(reason) = watching.poll() {
+                let ended = watching.poll();
+                self.cues.append(&mut watching.cues);
+                if let Some(reason) = ended {
                     self.form.notice =
                         (reason != EndReason::Stopped).then_some(Notice::Ended(reason));
                     self.leave();
@@ -750,6 +788,14 @@ mod tests {
         ));
         assert!(!Notice::Ended(EndReason::HostClosed).is_error());
         assert!(Notice::Ended(EndReason::Disconnected).is_error());
+    }
+
+    #[test]
+    fn others_coming_and_going_sound_not_the_first_count() {
+        assert_eq!(audience_cue(None, 3), None);
+        assert_eq!(audience_cue(Some(1), 2), Some(Cue::Joined));
+        assert_eq!(audience_cue(Some(2), 1), Some(Cue::Left));
+        assert_eq!(audience_cue(Some(2), 2), None);
     }
 
     #[test]

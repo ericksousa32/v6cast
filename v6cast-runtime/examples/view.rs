@@ -467,6 +467,9 @@ impl App {
                 ViewerEvent::AudioUnavailable(why) => {
                     println!("audio not played: {why}");
                 }
+                ViewerEvent::Audience(viewers) => {
+                    println!("{viewers} watching");
+                }
                 ViewerEvent::Ended(reason) => {
                     println!("the session ended: {reason:?}");
                     self.ended = Some(reason);

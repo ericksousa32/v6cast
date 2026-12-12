@@ -51,6 +51,7 @@ use v6cast_runtime::{
 use crate::invite::Invite;
 use crate::prefs::AudioChoice;
 use crate::setup_preview::{self, Closing, SetupPreview, Step};
+use crate::sounds::Cue;
 use crate::token::Secret;
 use crate::watch::{Bitrate, Notify, Wake};
 
@@ -748,6 +749,8 @@ pub struct Feed {
     pub activity: VecDeque<Activity>,
     started_at: Instant,
     names: HashMap<ViewerId, String>,
+    /// Sounds for the viewers that came and went, not yet played.
+    pub cues: Vec<Cue>,
 }
 
 impl Feed {
@@ -760,6 +763,7 @@ impl Feed {
             activity: VecDeque::new(),
             started_at,
             names: HashMap::new(),
+            cues: Vec::new(),
         }
     }
 
@@ -798,11 +802,13 @@ impl Feed {
             HostEvent::ViewerJoined { viewer, name, .. } => {
                 self.names.insert(viewer, name.clone());
                 self.note(now, Happened::Joined(name));
+                self.cues.push(Cue::Joined);
             }
             HostEvent::ViewerLeft { viewer, reason } => {
                 let name = self.name_of(viewer);
                 self.names.remove(&viewer);
                 self.note(now, Happened::Left(name, reason));
+                self.cues.push(Cue::Left);
             }
             HostEvent::PresetRequested {
                 viewer,
@@ -1160,6 +1166,8 @@ pub struct Share {
     pub next_token: Secret,
     next_generation: u64,
     notify: Notify,
+    /// Sounds for what happened, not yet played ([`Share::take_cues`]).
+    cues: Vec<Cue>,
     /// The preview on the GPU belongs to a session that is over.
     preview_stale: bool,
     /// A listing of the sources on its way.
@@ -1190,6 +1198,7 @@ impl Share {
             next_token: Secret::generate(),
             next_generation: 1,
             notify,
+            cues: Vec::new(),
             preview_stale: false,
             listing: None,
             listed_at: None,
@@ -1445,6 +1454,7 @@ impl Share {
     /// Back to the setup: cancels a start or stops the session.
     pub fn stop(&mut self) {
         if matches!(self.phase, Phase::Sharing(_)) {
+            self.cues.push(Cue::Left);
             self.preview_stale = true;
             // Its invites were sent: the next session gets a new token.
             self.next_token = Secret::generate();
@@ -1454,6 +1464,11 @@ impl Share {
         }
         // Dropping a Sharing stops its session in the background.
         self.phase = Phase::Setup;
+    }
+
+    /// The sounds for what happened since the last call, oldest first.
+    pub fn take_cues(&mut self) -> Vec<Cue> {
+        std::mem::take(&mut self.cues)
     }
 
     /// Stops the session as the application closes, and waits for it, so
@@ -1473,6 +1488,7 @@ impl Share {
                 None => {}
                 Some(Ok(started)) => {
                     let sharing = Sharing::new(started, starting.plan.clone(), starting.generation);
+                    self.cues.push(Cue::Started);
                     self.preview_stale = true;
                     self.phase = Phase::Sharing(Box::new(sharing));
                 }
@@ -1482,7 +1498,9 @@ impl Share {
                 }
             },
             Phase::Sharing(sharing) => {
-                if let Some(error) = sharing.poll() {
+                let ended = sharing.poll();
+                self.cues.append(&mut sharing.feed.cues);
+                if let Some(error) = ended {
                     if let Some(error) = error {
                         crate::log_error("the capture ended", &error);
                     }
@@ -2291,6 +2309,28 @@ mod tests {
             name: name.into(),
             address: "[2001:db8::2]:50000".parse().unwrap(),
         }
+    }
+
+    #[test]
+    fn viewers_coming_and_going_and_the_end_are_cued() {
+        let mut share = Share::new(quiet());
+        share.stop();
+        assert!(share.take_cues().is_empty(), "nothing ended");
+        share.phase = Phase::Sharing(Box::new(sharing(AudioChoice::Off)));
+        if let Phase::Sharing(sharing) = &mut share.phase {
+            let now = Instant::now();
+            sharing.feed.apply(now, joined(1, "Ana"));
+            let left = HostEvent::ViewerLeft {
+                viewer: ViewerId(1),
+                reason: LeaveReason::Disconnected,
+            };
+            sharing.feed.apply(now, left);
+        }
+        share.poll();
+        assert_eq!(share.take_cues(), [Cue::Joined, Cue::Left]);
+        share.stop();
+        assert_eq!(share.take_cues(), [Cue::Left]);
+        assert!(share.take_cues().is_empty(), "taken once");
     }
 
     #[test]
