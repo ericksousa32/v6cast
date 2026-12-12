@@ -3,9 +3,11 @@
 //! The rule from the plan:
 //!
 //! * **Desktop** ([`CaptureSource::Monitor`]): the full system output, through
-//!   a loopback of the default output device. On Windows with process
-//!   loopback, everything but v6cast's own sound; elsewhere v6cast's sound is
-//!   in it ([`AudioCapture::includes_own_output`]).
+//!   a loopback of the default output device. That carries v6cast's own
+//!   sound too ([`AudioCapture::includes_own_output`]). Windows' process
+//!   loopback could leave v6cast out (exclude mode), but it is not used: it
+//!   also leaves out audio of the communications category, such as the other
+//!   side of a call, which the system's audio is expected to carry.
 //! * **Window** ([`CaptureSource::Window`]): only the audio of that window's
 //!   application. When the window cannot be tied to an application, or its
 //!   audio cannot be taken apart from the rest, the stream goes on **without
@@ -338,7 +340,6 @@ use win::AudioSession;
 /// Audio that goes with a capture. Silent captures yield no chunks.
 pub struct AudioCapture {
     plan: AudioPlan,
-    own_output: bool,
     #[cfg(any(windows, all(target_os = "linux", feature = "pipewire")))]
     session: Option<AudioSession>,
 }
@@ -418,11 +419,6 @@ impl AudioCapture {
         }
         match AudioSession::start(&plan, epoch) {
             Ok(session) => Self {
-                // PipeWire's system loopback is the sink's monitor: all of it.
-                #[cfg(windows)]
-                own_output: session.includes_own_output(),
-                #[cfg(not(windows))]
-                own_output: plan == AudioPlan::SystemLoopback,
                 plan,
                 session: Some(session),
             },
@@ -442,7 +438,6 @@ impl AudioCapture {
         tracing::info!("sending without audio: {reason}");
         Self {
             plan: AudioPlan::Silent(reason),
-            own_output: false,
             #[cfg(any(windows, all(target_os = "linux", feature = "pipewire")))]
             session: None,
         }
@@ -453,12 +448,11 @@ impl AudioCapture {
     }
 
     /// Whether the audio carries what this process itself plays: its sounds,
-    /// and the audio of a stream it shows. A system loopback that cannot leave
-    /// this process out does (Linux; Windows without process loopback); a
-    /// viewer that hears it would hear its own audio come back, and two
-    /// computers that watch each other would echo.
+    /// and the audio of a stream it shows. The system loopback does, on Linux
+    /// and Windows alike; a viewer that hears it would hear its own audio come
+    /// back, and two computers that watch each other would echo.
     pub fn includes_own_output(&self) -> bool {
-        self.own_output
+        self.plan == AudioPlan::SystemLoopback
     }
 
     pub fn is_silent(&self) -> bool {
