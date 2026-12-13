@@ -426,14 +426,7 @@ fn header(ui: &mut Ui, title: &str) {
 
 fn logo(ui: &mut Ui) {
     let (rect, _) = ui.allocate_exact_size(vec2(48.0, 48.0), Sense::hover());
-    ui.painter().rect_filled(rect, 16.0, theme::ACCENT);
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        "v6",
-        theme::semibold(17.0),
-        Color32::WHITE,
-    );
+    crate::logo::paint_badge(ui.painter(), rect);
 }
 
 /// A square button of the rail, with its label as a tooltip.

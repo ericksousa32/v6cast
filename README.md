@@ -188,7 +188,8 @@ GBM, DRM, PipeWire and clang development packages and runs clippy and the tests 
 `v6cast-media` with the `vaapi` and `pipewire` features. Tests that need `/dev/dri` skip
 themselves on runners without it. It also builds the Linux application, and the `host` and `view`
 programs with VA-API and PipeWire, and publishes them as `v6cast-linux`, a tarball that keeps
-the executable bits.
+the executable bits, with the install script, the menu entry and the icons
+(see [Application](#application)).
 
 ## Media pipeline
 
@@ -488,6 +489,23 @@ The CI builds it as `v6cast-app-windows` (`v6cast.exe`) and inside the `v6cast-l
 (`v6cast`, with VA-API decoding and PipeWire audio). It needs a GPU the window can draw with
 (Vulkan, Metal, DirectX 12 or OpenGL). Built with cargo on Linux, `--features vaapi,pipewire`
 adds hardware decoding and the host's audio; without `pipewire` the picture plays silent.
+
+**Installing on Linux.** `./install.sh` in the unpacked tarball (or `packaging/linux/install.sh`
+in a clone, after a release build) puts `v6cast` in `~/.local/bin` and in the application menu,
+with its icon; `./install.sh --uninstall` removes them and keeps the settings. The desktop takes
+the window's icon and its name in the task bar from that menu entry, matched by the window's
+app id (`v6cast`): on Wayland a program has no other way to give its window an icon, so without
+the install the desktop shows a generic one. `PREFIX=/usr/local` (with `sudo`) installs for every
+user.
+
+**Icon.** The mark is a V and a slanted I, "VI" (six), in the theme's colours. Its sources are in
+`v6cast-ui/assets/icon`: `generate.py` writes the SVGs, the PNG sizes and the Windows `.ico`
+(it needs `resvg`), with a glyph drawn larger for 32 px and below so it still reads at 16 px. The
+badge at the top of the rail draws the same mark with the painter. On Windows, the build scripts
+of `v6cast-ui` and `v6cast-runtime` put the icon into `v6cast.exe` (with its name and version)
+and into `host.exe` and `view.exe`, through the Windows SDK's `rc.exe` (MSVC) or `windres` (GNU);
+the window loads it from there at the sizes of the display's scale. On X11 the window gets a
+64 px picture.
 
 ## Sharing a screen (test programs)
 

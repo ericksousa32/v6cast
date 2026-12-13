@@ -18,6 +18,7 @@ pub mod app;
 pub mod i18n;
 pub mod icons;
 pub mod invite;
+pub mod logo;
 pub mod prefs;
 pub mod setup_preview;
 pub mod share;
