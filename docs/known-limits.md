@@ -15,19 +15,18 @@
   late.
 - **No overlay fallback.** If IPv6 is not reachable end to end, v6cast does not connect.
   There is no relay or alternative transport.
-- **The Windows host is tested on one machine only.** It works with a viewer on the same
-  machine (Desktop Duplication, NVIDIA's encoder, DXVA decoding); a viewer on another network
-  is still to be tested. Only the main GPU's encoder is used: NVIDIA's did not start on a GPU
-  that drives no display. A captured window shows a yellow border on
-  Windows 10. See [Windows hardware acceleration](windows-hardware-acceleration.md).
-- **The application is not yet tested end to end.** Watching and sharing from the `v6cast`
-  window are not yet tested by hand between two machines (the CI machines have no IPv6 between
-  two programs). The Share screen has no fixed bitrate and no keyframe button (the `host`
-  program has them). On Linux it sends the whole system's audio or none, for a window too: a
-  window is not tied to its application there (`host --audio-app` names it by hand). On Windows
-  a release build has no console, so an error at start (no GPU for the window) is not shown.
-  Audio captured on a Windows host is not yet tested by hand. A Windows viewer needs no inbound
-  firewall rule; a Windows host does.
+- **Intel GPUs are not tested.** Neither VA-API with Intel's driver (`intel-media-driver`) on
+  Linux nor Media Foundation on an Intel GPU on Windows has been tried; the host falls back to
+  openh264 if the GPU's encoder does not work. Measurements are welcome, see
+  [Windows hardware acceleration](windows-hardware-acceleration.md#9-contributions).
+- **Only the main GPU's encoder is used on Windows.** NVIDIA's did not start on a GPU that
+  drives no display. A captured window shows a yellow border on Windows 10. See
+  [Windows hardware acceleration](windows-hardware-acceleration.md).
+- **The application's Share screen has fewer controls than the `host` program.** It has no
+  fixed bitrate and no keyframe button. On Linux it sends the whole system's audio or none, for
+  a window too: a window is not tied to its application there (`host --audio-app` names it by
+  hand). On Windows a release build has no console, so an error at start (no GPU for the
+  window) is not shown. A Windows viewer needs no inbound firewall rule; a Windows host does.
 - **The icon of a Wayland window comes from the menu entry.** A Wayland program cannot give its
   window an icon: the desktop takes it from `v6cast.desktop`, which `install.sh` installs (see
   [Installing on Linux](application.md#installing-on-linux)). Without the install the window

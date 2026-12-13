@@ -23,14 +23,14 @@ Written in Rust, for Linux and Windows. The application is in English and Portug
 
 | Stage | Scope | State |
 |---|---|---|
-| 1 | Network engine: QUIC over IPv6, group-token authentication, IPv6 discovery, telemetry | Done, validated between a Fedora host and a Windows viewer over the internet |
-| 2A | Linux media: capture, scaling, H.264, rendering, audio | Done, tested live on Fedora with an AMD GPU |
-| 2B | Windows media: hardware H.264 and capture (NVIDIA, Intel, AMD) | Done in code; a Windows host across the internet is still to be tested ([details](docs/windows-hardware-acceleration.md)) |
+| 1 | Network engine: QUIC over IPv6, group-token authentication, IPv6 discovery, telemetry | Done |
+| 2A | Linux media: capture, scaling, H.264, rendering, audio | Done |
+| 2B | Windows media: hardware H.264 and capture (NVIDIA, Intel, AMD) | Done ([details](docs/windows-hardware-acceleration.md)) |
 | 3 | Runtime: host and viewer sessions, bitrate control, audio | Done |
 | 4 | Graphical application | The `v6cast` application watches and shares, with settings, sounds and an icon |
 
-Supported: Fedora Linux, and Windows as a host and as a viewer. What is not tested yet is in the
-[known limits](docs/known-limits.md).
+Supported: Fedora Linux, and Windows as a host and as a viewer. Not tested yet: Intel GPUs. The
+[known limits](docs/known-limits.md) list the rest.
 
 ## Get v6cast
 

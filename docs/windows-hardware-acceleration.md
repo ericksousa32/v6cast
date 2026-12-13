@@ -8,8 +8,7 @@ repository knows what exists, what does not, and what is needed to continue.
 Stage 2B is **done in code**. A Media Foundation backend (`v6cast_media::mf`) was measured on
 real GPUs with `codec_check` (below) before it was wired into the programs, in this order:
 hardware decode in the viewer, then hardware encode, then Windows capture (Desktop Duplication
-and Windows Graphics Capture). The Windows host has run with a viewer on the same machine; a
-Windows host across the internet is still to be tested.
+and Windows Graphics Capture). The Windows host runs with a viewer on the same machine and on another network.
 
 - **Decode: in use.** On Windows, `open_decoder` gives the viewer Microsoft's H.264 decoder with
   DXVA on the first real GPU in DXGI order (the GPU of the main display comes first; Microsoft's
@@ -196,8 +195,6 @@ codec_check.exe --quick   (1080p60 only, about a minute)
 - The `view` program on Windows (RTX 3060) watching a Fedora host over the internet, with
   audio through WASAPI: the sound stayed 30 to 42 ms after the pictures. A keyframe took about
   36 ms to decode against 9 ms on average.
-- Not yet: a Windows host watched from another network (blocked by the host's router so far);
-  audio captured on a Windows host.
 
 ## 8. How to continue
 
@@ -209,7 +206,6 @@ with Desktop Duplication and Windows Graphics Capture.
 
 What is left:
 
-- testing a Windows host watched from another network, and audio captured on a Windows host;
 - running `codec_check` on more GPUs, Intel's in particular (none has been tested);
 - if the copy through system memory shows in the measurements, feeding captured textures to
   the encoder on the GPU (only when the captured monitor and the encoder share a GPU).
