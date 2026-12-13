@@ -21,3 +21,9 @@ authors = ["Erick Sousa"]
 [patch.crates-io]
 cros-libva = { path = "vendor/cros-libva" }
 cros-codecs = { path = "vendor/cros-codecs" }
+
+# openh264's build adds `-g` to nasm when the profile has debug info, and
+# nasm 3.02 crashes on some of its files with `-fwin64 -g`; openh264 then
+# quietly drops its SIMD assembly. Its debug info is of no use here.
+[profile.dev.package.openh264-sys2]
+debug = false

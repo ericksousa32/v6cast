@@ -251,6 +251,8 @@ pub struct Plan {
     /// The name viewers see.
     pub name: String,
     pub port: u16,
+    /// Hardware encoding when it works, or the CPU alone.
+    pub encoder: BackendPreference,
 }
 
 /// Something to tell the user on the share screen. Translated when drawn.
@@ -535,7 +537,7 @@ fn start(plan: &Plan, generation: u64, notify: Notify) -> Result<Started, Option
     config.source = plan.choice.kind;
     config.preset = plan.preset;
     config.frame_rate = plan.frame_rate;
-    config.encoder = BackendPreference::Auto;
+    config.encoder = plan.encoder;
     config.validate().map_err(|e| fail(e.to_string()))?;
 
     let clock: SharedClock = Arc::new(SystemClock);
@@ -2049,6 +2051,7 @@ mod tests {
             token: Secret::generate(),
             name: "Ana".into(),
             port: 47600,
+            encoder: BackendPreference::Auto,
         };
         let shared = Shared {
             kind: CaptureSource::Monitor,
@@ -2456,6 +2459,7 @@ mod tests {
             token: first.clone(),
             name: "Ana".into(),
             port: 47600,
+            encoder: BackendPreference::Auto,
         };
         let shared = Shared {
             kind: CaptureSource::Monitor,

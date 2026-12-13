@@ -2,8 +2,8 @@
 //! `$XDG_CONFIG_HOME/v6cast/config.toml` (else `~/.config/v6cast/config.toml`)
 //! on Linux, `%APPDATA%\v6cast\config.toml` on Windows.
 //!
-//! There is no settings screen: what the user picks in the interface is
-//! saved as they pick it. A missing file gives the defaults. A file that
+//! What the user picks in the interface, or in the settings panel, is saved
+//! as they pick it. A missing file gives the defaults. A file that
 //! cannot be read also gives the defaults; it is kept beside the new one as
 //! `config.toml.bad` the first time the new one is written. A value that
 //! makes no sense (an unknown preset, a volume of 300) falls back to its
@@ -17,6 +17,7 @@ use std::net::{IpAddr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use v6cast_media::codec::BackendPreference;
 use v6cast_protocol::{FrameRate, Preset};
 
 use crate::i18n::Lang;
@@ -63,6 +64,9 @@ pub struct Prefs {
     pub volume: u8,
     pub muted: bool,
     pub show_stats: bool,
+    /// Encode and decode video on the GPU when it can; off, on the CPU
+    /// (openh264). Read when a share or a connection starts.
+    pub hardware_acceleration: bool,
 }
 
 impl Default for Prefs {
@@ -79,6 +83,7 @@ impl Default for Prefs {
             volume: 80,
             muted: false,
             show_stats: false,
+            hardware_acceleration: true,
         }
     }
 }
@@ -98,6 +103,7 @@ impl fmt::Debug for Prefs {
             .field("volume", &self.volume)
             .field("muted", &self.muted)
             .field("show_stats", &self.show_stats)
+            .field("hardware_acceleration", &self.hardware_acceleration)
             .finish()
     }
 }
@@ -111,6 +117,7 @@ struct File {
     name: Option<String>,
     share: ShareFile,
     watch: WatchFile,
+    system: SystemFile,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -132,7 +139,23 @@ struct WatchFile {
     stats: Option<bool>,
 }
 
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct SystemFile {
+    hardware_acceleration: Option<bool>,
+}
+
 impl Prefs {
+    /// Where video is encoded and decoded: the GPU when it works (else the
+    /// CPU), or the CPU alone.
+    pub fn video_backend(&self) -> BackendPreference {
+        if self.hardware_acceleration {
+            BackendPreference::Auto
+        } else {
+            BackendPreference::SoftwareOnly
+        }
+    }
+
     /// Reads the file's text. `None` when it is not valid TOML.
     pub fn from_toml(text: &str) -> Option<Self> {
         let file: File = toml::from_str(text).ok()?;
@@ -188,6 +211,10 @@ impl Prefs {
                 .map_or(d.volume, |v| v as u8),
             muted: file.watch.muted.unwrap_or(d.muted),
             show_stats: file.watch.stats.unwrap_or(d.show_stats),
+            hardware_acceleration: file
+                .system
+                .hardware_acceleration
+                .unwrap_or(d.hardware_acceleration),
         })
     }
 
@@ -235,6 +262,9 @@ impl Prefs {
                 volume: Some(u32::from(self.volume.min(100))),
                 muted: Some(self.muted),
                 stats: Some(self.show_stats),
+            },
+            system: SystemFile {
+                hardware_acceleration: Some(self.hardware_acceleration),
             },
         };
         let body = toml::to_string(&file).expect("the preferences always serialise");
@@ -415,6 +445,7 @@ mod tests {
             volume: 35,
             muted: true,
             show_stats: true,
+            hardware_acceleration: false,
         }
     }
 
@@ -437,6 +468,7 @@ mod tests {
         assert_eq!(p.lang, Some(Lang::Pt));
         assert_eq!(p.volume, 10);
         assert_eq!(p.preset, Prefs::default().preset);
+        assert!(p.hardware_acceleration, "on unless turned off");
     }
 
     #[test]
@@ -454,6 +486,24 @@ mod tests {
         // Fixed without a usable token is a new token each session.
         assert_eq!(p.token_mode, TokenMode::Auto);
         assert_eq!(p.volume, d.volume);
+    }
+
+    #[test]
+    fn hardware_acceleration_picks_the_video_backend() {
+        let mut p = Prefs::default();
+        assert_eq!(p.video_backend(), BackendPreference::Auto);
+        p.hardware_acceleration = false;
+        assert_eq!(p.video_backend(), BackendPreference::SoftwareOnly);
+    }
+
+    #[test]
+    fn a_value_of_the_wrong_type_makes_the_file_unreadable() {
+        // serde refuses the whole file, as for any other field: it is kept
+        // aside and the defaults are used (see the store).
+        assert_eq!(
+            Prefs::from_toml("[system]\nhardware_acceleration = \"off\"\n"),
+            None
+        );
     }
 
     #[test]

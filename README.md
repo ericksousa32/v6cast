@@ -135,6 +135,17 @@ The audio codec builds libopus from source with CMake, so `cmake` must be instal
 (`sudo dnf install cmake` on Fedora; on Windows, the CMake that comes with the Visual Studio
 build tools or `winget install Kitware.CMake`).
 
+The software video encoder, openh264, is also built from source, and its SIMD routines need
+`nasm` (`sudo dnf install nasm` on Fedora; on Windows `winget install NASM.NASM`, then add
+`C:\Program Files\NASM` to the `PATH` or set `NASM` to the full path of `nasm.exe`). Without it
+the build still succeeds, with a warning, but openh264 is about three times slower (in a test
+with scrolling text, about 40 ms instead of 15 ms per 1080p frame), so a share on the processor
+falls to 720p 30. Once nasm is installed, rebuild openh264 so it picks it up:
+
+```bash
+cargo clean -p openh264-sys2 -p v6cast-media
+```
+
 ### Build, test and lint
 
 Run these from the repository root:
@@ -163,6 +174,7 @@ and executes, in order:
 1. `cargo fmt --all --check`
 2. `cargo clippy --workspace --all-targets -- -D warnings`
 3. `cargo test --workspace`
+4. a check that openh264 was built with its nasm assembly (both jobs install nasm first)
 
 On Windows it then builds the application and the `view` and `host` programs in release mode
 and publishes them as the `v6cast-app-windows`, `v6cast-view-windows` and `v6cast-host-windows`
@@ -442,9 +454,17 @@ loudness (-23.7 LUFS). They play on the default output, which is opened while th
 to play and closed a few seconds after; without an output (Linux without `pipewire`) they pass
 in silence.
 
-There is no settings screen: the application remembers what the user picks (language, name,
-quality, frame rate, audio, the fixed token if one is set, the viewer's volume, mute and
-statistics) in
+**Settings.** The gear next to the user's name, under the sidebar, opens the settings over the
+window; the close button, `Esc` or a click outside closes them. Under System, **Use hardware
+acceleration** (on by default) encodes and decodes the video on the GPU when it can (VA-API on
+Linux, Media Foundation on Windows), and on the processor otherwise. Turned off, both run on the
+processor (openh264): a way out when the GPU's encoder or decoder misbehaves, at the cost of more
+processor time (a host whose encoder cannot keep up lowers the quality by itself, as with any
+encoder). The choice is read when a share or a connection starts: a session that runs keeps what
+it started with. The window itself is drawn on the GPU either way.
+
+The application remembers what the user picks (language, name, quality, frame rate, audio, the
+fixed token if one is set, the viewer's volume, mute and statistics, hardware acceleration) in
 `~/.config/v6cast/config.toml` on Linux (`$XDG_CONFIG_HOME` when set) and
 `%APPDATA%\v6cast\config.toml` on Windows. A fixed token is stored there in plain text; on Linux
 the file is readable by its owner only. A file that cannot be read is kept as
@@ -526,11 +546,13 @@ instead of Main on a hardware encoder (if a viewer cannot decode Main), `--keyfr
 SECONDS` sets the periodic IDR (2 s by default, 1 to 10 s), `--software` uses openh264 only.
 
 **A slow encoder lowers the profile.** When the encoder takes longer than a frame period on
-average over 5 seconds (openh264 at 1080p60 and above), the host lowers the preset one step,
-keeping the frame rate (native and 1440p to 1080p, then 720p), and at the smallest size goes
-from 60 to 30 fps. It prints each step with the encode time and the command to go back
-(`1080p 60`); it never raises the profile again by itself, and at 720p 30 it only reports that
-the encoder does not keep up. `--fixed-profile` keeps the preset and frame rate chosen.
+average over 5 seconds (openh264 at 1080p60 and above), the host first goes from 60 to 30 fps,
+keeping the size, which halves the encoder's work and keeps text sharp. Only if the encoder
+still does not keep up at 30 fps does it lower the preset one step at a time (native and 1440p
+to 1080p, then 720p), so 1080p 30 comes before 720p 30. It prints each step with the encode
+time and the command to go back (`1080p 60`); it never raises the profile again by itself, and
+at 720p 30 it only reports that the encoder does not keep up. `--fixed-profile` keeps the preset
+and frame rate chosen.
 
 **Audio.** The host sends audio with the video, encoded with Opus at 128 kbit/s in 10 ms frames;
 the video's bitrate ceiling is lowered by as much. A monitor sends the whole system's audio
@@ -787,7 +809,7 @@ ZeroTier) works as well: its address shows in the list as a private IPv6 address
   keyframe period, rarely visible. `--keyframe-interval 4` on the host makes it half as
   frequent.
 - **A lowered profile stays lowered.** When the encoder cannot keep the frame rate, the host
-  lowers the preset (then the frame rate) but does not raise it again when the encoder would
+  lowers the frame rate (then the preset) but does not raise it again when the encoder would
   have room; the host types the profile to go back.
 
 ## Development

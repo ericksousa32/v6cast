@@ -1086,21 +1086,15 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_slow_encoder_lowers_the_size_and_keeps_the_rate() {
-        // 20 ms a frame at 1080p (over 16.7 ms), 6 ms at 720p.
-        let (mut rig, log) = slow_rig(
-            true,
-            vec![
-                (r(1920, 1080), Duration::from_millis(20)),
-                (r(1280, 720), Duration::from_millis(6)),
-            ],
-        );
+    fn a_slow_encoder_lowers_the_rate_and_keeps_the_size() {
+        // 20 ms a frame at 1080p: over 16.7 ms, well within 33.3 ms.
+        let (mut rig, log) = slow_rig(true, vec![(r(1920, 1080), Duration::from_millis(20))]);
         let events = rig.run(Duration::from_secs(20));
         assert_eq!(
             lowered(&events),
             vec![(
                 (Preset::P1080, FrameRate::Fps60),
-                (Preset::P720, FrameRate::Fps60)
+                (Preset::P1080, FrameRate::Fps30)
             )]
         );
         let event = events
@@ -1118,22 +1112,28 @@ pub(crate) mod tests {
             .lock()
             .unwrap()
             .iter()
-            .map(|c| c.resolution)
+            .map(|c| (c.resolution, c.frame_rate))
             .collect();
-        assert_eq!(opened, vec![r(1920, 1080), r(1280, 720)]);
-        assert_eq!(rig.video.profile(), (Preset::P720, FrameRate::Fps60));
+        assert_eq!(
+            opened,
+            vec![
+                (r(1920, 1080), FrameRate::Fps60),
+                (r(1920, 1080), FrameRate::Fps30)
+            ]
+        );
+        assert_eq!(rig.video.profile(), (Preset::P1080, FrameRate::Fps30));
         assert_eq!(rig.video.stats().profiles_lowered, 1);
         assert_increasing(&events);
     }
 
     #[test]
-    fn an_encoder_too_slow_at_720p_goes_to_30_fps_then_stays() {
-        // 25 ms a frame at any size: too slow for 60 fps, fine for 30.
+    fn an_encoder_too_slow_for_1080p_30_goes_to_720p_then_stays() {
+        // 40 ms a frame at 1080p: too slow even for 30 fps; 720p is fine.
         let (mut rig, _) = slow_rig(
             true,
             vec![
-                (r(1920, 1080), Duration::from_millis(25)),
-                (r(1280, 720), Duration::from_millis(25)),
+                (r(1920, 1080), Duration::from_millis(40)),
+                (r(1280, 720), Duration::from_millis(18)),
             ],
         );
         let events = rig.run(Duration::from_secs(30));
@@ -1142,10 +1142,10 @@ pub(crate) mod tests {
             vec![
                 (
                     (Preset::P1080, FrameRate::Fps60),
-                    (Preset::P720, FrameRate::Fps60)
+                    (Preset::P1080, FrameRate::Fps30)
                 ),
                 (
-                    (Preset::P720, FrameRate::Fps60),
+                    (Preset::P1080, FrameRate::Fps30),
                     (Preset::P720, FrameRate::Fps30)
                 ),
             ]

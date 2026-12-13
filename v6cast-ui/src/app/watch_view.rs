@@ -57,7 +57,8 @@ impl App {
         self.prefs.get_mut().name = (!name.is_empty() && name != self.login_name).then_some(name);
         let loudness = self.loudness();
         let echoes = self.share.echoes();
-        self.watch.connect(loudness, echoes);
+        let decoder = self.prefs.get().video_backend();
+        self.watch.connect(loudness, echoes, decoder);
         self.controls.poke(Instant::now());
     }
 
@@ -191,15 +192,17 @@ impl App {
             watching.local_host.then_some(t.local_host_muted)
         };
 
-        // Keys and activity.
+        // Keys and activity; the keys belong to the settings panel while it
+        // is open.
+        let keys = !self.settings_open;
         let (moved, f11, esc, m) = ui.input_mut(|i| {
             (
                 i.pointer.delta() != egui::Vec2::ZERO
                     || i.pointer.any_pressed()
                     || i.smooth_scroll_delta != egui::Vec2::ZERO,
-                i.consume_key(Modifiers::NONE, Key::F11),
-                i.consume_key(Modifiers::NONE, Key::Escape),
-                i.consume_key(Modifiers::NONE, Key::M),
+                keys && i.consume_key(Modifiers::NONE, Key::F11),
+                keys && i.consume_key(Modifiers::NONE, Key::Escape),
+                keys && i.consume_key(Modifiers::NONE, Key::M),
             )
         });
         if moved || f11 || esc || m {
