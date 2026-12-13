@@ -28,6 +28,10 @@ pollster = "1.0.3"
 # The `host` example: Ctrl+C stops the session cleanly.
 ctrlc = "3.5.3"
 
+[build-dependencies]
+# The icon of the Windows host and view programs.
+embed-resource = "3.0.12"
+
 [features]
 default = []
 # Passed through to v6cast-media: VA-API hardware H.264 (Linux; libva, libgbm

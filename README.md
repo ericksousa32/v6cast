@@ -469,6 +469,15 @@ The CI builds it as `v6cast-app-windows` (`v6cast.exe`) and inside the `v6cast-l
 (Vulkan, Metal, DirectX 12 or OpenGL). Built with cargo on Linux, `--features vaapi,pipewire`
 adds hardware decoding and the host's audio; without `pipewire` the picture plays silent.
 
+**Icon.** The mark is a V and a slanted I, "VI" (six), in the theme's colours. Its sources are in
+`v6cast-ui/assets/icon`: `generate.py` writes the SVGs, the PNG sizes and the Windows `.ico`
+(it needs `resvg`), with a glyph drawn larger for 32 px and below so it still reads at 16 px. The
+badge at the top of the rail draws the same mark with the painter. On Windows, the build scripts
+of `v6cast-ui` and `v6cast-runtime` put the icon into `v6cast.exe` (with its name and version)
+and into `host.exe` and `view.exe`, through the Windows SDK's `rc.exe` (MSVC) or `windres` (GNU);
+the window loads it from there at the sizes of the display's scale. On X11 the window gets a
+64 px picture.
+
 ## Sharing a screen (test programs)
 
 Two programs in `v6cast-runtime/examples` run a real session until the interface exists:

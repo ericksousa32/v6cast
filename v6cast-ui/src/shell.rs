@@ -12,6 +12,12 @@
 //! system asks for no frames, and uploading every picture then would pile
 //! up GPU copies that only a drawn frame frees.
 //!
+//! The window's icon: on Windows, the drawings in `v6cast.exe`'s resources
+//! (see `build.rs`) at the sizes of the display's scale; on X11, a 64 px
+//! picture. Wayland has no way to hand a window its icon: the desktop takes
+//! it, and the name in the task bar, from the menu entry named by the
+//! window's app id, [`APP_ID`] (`packaging/linux/install.sh` installs it).
+//!
 //! Everything that talks to the display server is dropped in
 //! [`ApplicationHandler::exiting`], while the event loop still holds the
 //! connection: the Wayland clipboard keeps a raw pointer to it, and freeing
@@ -25,7 +31,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::window::{Window, WindowId};
+use winit::window::{Icon, Window, WindowId};
 
 use crate::app::App;
 use crate::i18n::Lang;
@@ -34,6 +40,14 @@ use crate::theme;
 use crate::video::{self, Layer};
 use crate::watch::{Notify, Wake};
 use v6cast_media::YuvFrame;
+
+/// The Wayland app id and the X11 window class: the menu entry
+/// `v6cast.desktop` gives the window its icon and name there.
+pub const APP_ID: &str = "v6cast";
+
+/// The window icon where the system takes a picture (X11; Windows when its
+/// resources are missing).
+const ICON_PNG: &[u8] = include_bytes!("../assets/icon/png/v6cast-64.png");
 
 /// How often the sessions are followed between frames while one runs.
 const TICK_EVERY: Duration = Duration::from_millis(250);
@@ -127,13 +141,22 @@ impl Shell {
     fn open(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
         let attributes = Window::default_attributes()
             .with_title("v6cast")
+            .with_window_icon(window_icon())
             .with_inner_size(LogicalSize::new(1100.0, 700.0))
             .with_min_inner_size(LogicalSize::new(800.0, 520.0));
+        #[cfg(target_os = "linux")]
+        let attributes = {
+            // The same name for X11's window class.
+            use winit::platform::wayland::WindowAttributesExtWayland;
+            attributes.with_name(APP_ID, APP_ID)
+        };
         let window = Arc::new(
             event_loop
                 .create_window(attributes)
                 .map_err(|e| format!("cannot open a window: {e}"))?,
         );
+        #[cfg(windows)]
+        set_windows_icons(&window);
         let gpu = Gpu::new(window.clone())?;
         let egui = egui_winit::State::new(
             self.ctx.clone(),
@@ -243,6 +266,8 @@ impl ApplicationHandler<Wake> for Shell {
                 window.request_redraw();
             }
             WindowEvent::RedrawRequested => self.redraw(),
+            #[cfg(windows)]
+            WindowEvent::ScaleFactorChanged { .. } => set_windows_icons(window),
             _ => {}
         }
         if response.repaint {
@@ -490,6 +515,45 @@ impl Gpu {
     }
 }
 
+/// [`ICON_PNG`] as a window icon.
+fn window_icon() -> Option<Icon> {
+    let (rgba, width, height) = decode_rgba(ICON_PNG)?;
+    Icon::from_rgba(rgba, width, height).ok()
+}
+
+/// The pixels and size of an 8-bit RGBA PNG.
+fn decode_rgba(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
+    let mut reader = png::Decoder::new(std::io::Cursor::new(bytes))
+        .read_info()
+        .ok()?;
+    let mut pixels = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut pixels).ok()?;
+    if (info.color_type, info.bit_depth) != (png::ColorType::Rgba, png::BitDepth::Eight) {
+        return None;
+    }
+    pixels.truncate(info.buffer_size());
+    Some((pixels, info.width, info.height))
+}
+
+/// Gives the window the icons of `v6cast.exe`'s resources at the sizes of its
+/// display's scale (16 and 32 px at 100 %), so Windows shows the drawing
+/// made for that size rather than a shrunken larger one. Without the
+/// resources, the window keeps [`window_icon`].
+#[cfg(windows)]
+fn set_windows_icons(window: &Window) {
+    use winit::platform::windows::{IconExtWindows, WindowExtWindows};
+    let side = |points: f64| {
+        let pixels = (points * window.scale_factor()).round() as u32;
+        PhysicalSize::new(pixels, pixels)
+    };
+    // Ordinal 1: the icon of the resource script `build.rs` writes.
+    if let Ok(small) = Icon::from_resource(1, Some(side(16.0))) {
+        window.set_window_icon(Some(small));
+    }
+    let big = Icon::from_resource(1, Some(side(32.0))).ok();
+    window.set_taskbar_icon(big.or_else(window_icon));
+}
+
 /// A gamma-encoded colour as the clear colour of a non-sRGB target.
 fn color(c: egui::Color32) -> wgpu::Color {
     let [r, g, b, a] = c.to_array();
@@ -499,5 +563,36 @@ fn color(c: egui::Color32) -> wgpu::Color {
         g: f(g),
         b: f(b),
         a: f(a),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_window_icon_is_a_64_px_picture() {
+        let (pixels, width, height) = decode_rgba(ICON_PNG).unwrap();
+        assert_eq!((width, height), (64, 64));
+        assert_eq!(pixels.len(), 64 * 64 * 4);
+        // Clear corners (the rounding), an opaque middle.
+        assert_eq!(pixels[3], 0);
+        assert_eq!(pixels[(32 * 64 + 32) * 4 + 3], 255);
+        assert!(window_icon().is_some());
+    }
+
+    #[test]
+    fn a_picture_that_is_not_rgba_is_refused() {
+        assert!(decode_rgba(b"not a picture").is_none());
+        // A 1 x 1 grey PNG.
+        let mut grey = Vec::new();
+        let mut encoder = png::Encoder::new(&mut grey, 1, 1);
+        encoder.set_color(png::ColorType::Grayscale);
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&[128])
+            .unwrap();
+        assert!(decode_rgba(&grey).is_none());
     }
 }
