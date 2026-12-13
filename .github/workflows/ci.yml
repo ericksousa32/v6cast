@@ -149,8 +149,14 @@ jobs:
         run: |
           cargo build --release -p v6cast-runtime --features vaapi,pipewire --example host --example view
           cargo build --release -p v6cast-ui --features vaapi,pipewire
-          # A tarball keeps the executable bits, which artifacts drop.
-          tar -czf v6cast-linux.tar.gz -C target/release v6cast -C examples host view
+          # A tarball keeps the executable bits, which artifacts drop. The
+          # install script, the menu entry and the icons go with them.
+          mkdir -p dist/icons/png
+          cp target/release/v6cast target/release/examples/host target/release/examples/view dist/
+          cp packaging/linux/install.sh packaging/linux/v6cast.desktop dist/
+          cp v6cast-ui/assets/icon/png/*.png dist/icons/png/
+          cp v6cast-ui/assets/icon/v6cast.svg dist/icons/
+          tar -czf v6cast-linux.tar.gz -C dist .
 
       - name: Upload the Linux application and the host and view programs
         uses: actions/upload-artifact@v4

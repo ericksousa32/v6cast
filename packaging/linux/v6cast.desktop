@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=v6cast
+GenericName=Screen sharing
+GenericName[pt_BR]=Compartilhamento de tela
+Comment=Share a screen or a window directly with a few people
+Comment[pt_BR]=Compartilhe a tela ou uma janela diretamente com algumas pessoas
+Exec=v6cast
+TryExec=v6cast
+Icon=v6cast
+Terminal=false
+Categories=Network;VideoConference;
+Keywords=screen;share;stream;
+Keywords[pt_BR]=tela;compartilhar;transmitir;
+StartupWMClass=v6cast
