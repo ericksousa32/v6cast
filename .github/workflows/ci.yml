@@ -101,7 +101,7 @@ jobs:
           retention-days: 14
 
       # codec_check measures the Media Foundation encoders and decoders of a
-      # Windows machine and writes one log (see the README).
+      # Windows machine and writes one log (see docs/windows-hardware-acceleration.md).
       - name: Build codec_check
         if: runner.os == 'Windows'
         env:

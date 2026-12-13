@@ -41,8 +41,8 @@
 //! else none unless `--system-audio` asks for the whole system's. `--no-audio`
 //! sends none.
 //!
-//! The UDP port must be open in the firewall and the router (see the
-//! README, Network setup).
+//! The UDP port must be open in the firewall and the router (see
+//! `docs/network-setup.md`).
 
 #[path = "common/mod.rs"]
 mod common;
@@ -577,8 +577,8 @@ fn print_viewers(
                 ": try a smaller preset or 30 fps ('720p 30')"
             },
             if stats.encoder == Some(Backend::Software) {
-                "; software encoding (openh264) is slow at large sizes, see the README \
-                 (Hardware encode on Fedora)"
+                "; software encoding (openh264) is slow at large sizes, see \
+                 docs/media-pipeline.md (Hardware encode on Fedora)"
             } else {
                 ""
             }
