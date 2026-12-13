@@ -51,7 +51,7 @@ NVIDIA GeForce RTX 3060.
   with both.
 - **Linux with VA-API**, behind the opt-in `vaapi` feature of `v6cast-media`. Tested on an AMD
   GPU, in the container and live on Fedora (1080p60 to a viewer over the internet); Intel's
-  driver is not tested. See the [media pipeline](../README.md#media-pipeline).
+  driver is not tested. See the [media pipeline](media-pipeline.md).
 - **Software H.264 with openh264** on all platforms, including Windows. It is built from the
   bundled source and is the automatic fallback whenever a hardware backend is missing or fails.
 - The Windows build compiles and runs the unit tests in CI (`windows-latest`).

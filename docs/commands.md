@@ -1,7 +1,7 @@
 # Command reference
 
 Every command-line program of v6cast, with its options and examples for Linux and Windows. The
-README explains what each one prints and how to read it; this page is the quick reference.
+[host and view guide](test-programs.md) explains what each one prints and how to read it; this page is the quick reference.
 
 | Program | What it does | Linux | Windows |
 |---|---|---|---|
@@ -17,6 +17,7 @@ README explains what each one prints and how to read it; this page is the quick 
 | | Linux | Windows |
 |---|---|---|
 | Download (no Rust needed) | Artifact `v6cast-linux` of the latest CI run (GitHub, Actions tab), then `tar -xzf v6cast-linux.tar.gz` (`v6cast`, `host`, `view`). Needs glibc 2.39+ (Fedora 40+) | Artifacts `v6cast-app-windows`, `v6cast-host-windows`, `v6cast-view-windows` and `v6cast-codec-check-windows` of the latest CI run |
+| Install for the menu and the icon | `./install.sh` in the unpacked tarball (see [the application](application.md#installing-on-linux)) | - |
 | Build in the dev container | `dev/build-manual-tests.sh` (writes `target/manual/host`, `view`, `capture_portal`, `host_pipeline`) | - |
 | Build with cargo | `cargo build --release -p v6cast-runtime --features vaapi,pipewire --example host --example view` | `cargo build --release -p v6cast-runtime --example host --example view` |
 | Build the application | `cargo build --release -p v6cast-ui --features vaapi,pipewire` | `cargo build --release -p v6cast-ui` |
@@ -64,8 +65,11 @@ Keys while watching:
 The controls over the picture hide after three seconds without a mouse move. Volume, mute and
 whether the statistics show are remembered.
 
+The gear next to the user's name opens the [settings](application.md#settings): **Use hardware
+acceleration** turns the GPU's encoder and decoder off (openh264 on the processor is used).
+
 Its choices are saved in `~/.config/v6cast/config.toml` (Linux) or `%APPDATA%\v6cast\config.toml`
-(Windows); see the README's Application section for the invite format.
+(Windows); see [the application](application.md#saved-choices-and-the-invite) for the invite format.
 
 ## `host`
 
@@ -271,5 +275,5 @@ Examples: `target/manual/host_pipeline`, then `mpv v6cast-host/host.h264`;
 
 v6cast connects over IPv6 only. Across the internet the router must also let the host's UDP
 port in for IPv6: when a viewer on the host's machine connects and one on another network does
-not, the router is the usual cause. See the README, [Network setup](../README.md#network-setup),
+not, the router is the usual cause. See [Network setup](network-setup.md)
 for these cases in detail.

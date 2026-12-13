@@ -2,7 +2,7 @@
 //! without its SIMD assembly. Its build needs `nasm` for that and quietly
 //! leaves the assembly out when `nasm` is missing, which makes the encoder
 //! about three times slower: a share on the processor then falls from 1080p
-//! to 720p (see the README, "Install Rust").
+//! to 720p (see docs/development.md, "Install the tools").
 
 use std::env;
 use std::process::Command;
