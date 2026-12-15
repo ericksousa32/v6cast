@@ -66,8 +66,8 @@ use v6cast_protocol::{AudioConfig, AudioOff, FrameRate, Preset};
 use v6cast_runtime::pacer::PacerStats;
 use v6cast_runtime::source::output_for;
 use v6cast_runtime::{
-    AudioSetup, AutoEncoders, BitrateReason, HostAudioStats, HostConfig, HostEvent, HostSession,
-    HostVideo, SessionSettings, SharedClock, SystemClock,
+    AudioSetup, AutoEncoders, BitrateReason, EncodeTimes, HostAudioStats, HostConfig, HostEvent,
+    HostSession, HostVideo, SessionSettings, SharedClock, SystemClock,
 };
 
 const DEFAULT_PORT: u16 = 47600;
@@ -453,6 +453,32 @@ struct Last {
     capture: CaptureStats,
     audio: HostAudioStats,
     audio_bytes: u64,
+    new_frames: EncodeTimes,
+    repeats: EncodeTimes,
+}
+
+/// Average time per encode call since `before`: the whole call and, where the
+/// encoder measures it, the upload (with the wait to map its texture), the
+/// encoder itself and the hand-over between threads.
+fn encode_line(what: &str, now: &EncodeTimes, before: &EncodeTimes) -> String {
+    let calls = now.calls.saturating_sub(before.calls);
+    if calls == 0 {
+        return format!("{what} -");
+    }
+    let ms = |d: Duration, n: u64| d.as_secs_f64() * 1000.0 / n as f64;
+    let total = ms(now.total.saturating_sub(before.total), calls);
+    let measured = now.measured.saturating_sub(before.measured);
+    if measured == 0 {
+        return format!("{what} {total:.1} ms avg ({calls})");
+    }
+    let prepare = ms(now.prepare.saturating_sub(before.prepare), measured);
+    let map = ms(now.map.saturating_sub(before.map), measured);
+    let encode = ms(now.encode.saturating_sub(before.encode), measured);
+    let handover = (total - prepare - encode).max(0.0);
+    format!(
+        "{what} {total:.1} ms avg ({calls}): upload {prepare:.1} (map wait {map:.1}), \
+         encoder {encode:.1}, hand-over {handover:.1}"
+    )
 }
 
 /// `60/1` as `60`, `30000/1001` as `29.97`, `0/1` as `any`.
@@ -523,7 +549,14 @@ fn print_viewers(
             a.encode_errors,
         )
     });
+    let encode_text = format!(
+        "encode: {}; {}",
+        encode_line("new frames", &video.video.new_frames, &last.new_frames),
+        encode_line("repeats", &video.video.repeats, &last.repeats),
+    );
     *last = Last {
+        new_frames: video.video.new_frames,
+        repeats: video.video.repeats,
         at: now,
         bytes,
         frames,
@@ -565,6 +598,7 @@ fn print_viewers(
         c.buffer_kind.unwrap_or("-"),
         c.convert_max.as_secs_f64() * 1000.0,
     );
+    println!("  {encode_text}");
     if let Some(line) = audio_line {
         println!("{line}");
     }
@@ -706,6 +740,8 @@ fn main() -> ExitCode {
         capture: CaptureStats::default(),
         audio: HostAudioStats::default(),
         audio_bytes: 0,
+        new_frames: EncodeTimes::default(),
+        repeats: EncodeTimes::default(),
     };
     let mut last_address_check = Instant::now();
     let failed = loop {

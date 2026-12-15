@@ -46,8 +46,8 @@ use super::inventory::{self, Scope, TransformInfo, TransformKind};
 use super::system::Adapter;
 use super::{backend_error, describe, describe_code, win_error, MfThread, Worker};
 use crate::codec::{
-    h264, keyframe_still_pending, nv12, CodecError, EncodedFrame, EncoderConfig, H264Profile,
-    VideoEncoder,
+    h264, keyframe_still_pending, nv12, CodecError, EncodeTiming, EncodedFrame, EncoderConfig,
+    H264Profile, VideoEncoder,
 };
 use crate::frame::YuvFrame;
 use crate::scale::Resolution;
@@ -154,6 +154,8 @@ pub struct EncoderCounters {
     pub max_queued: usize,
     /// Encodes that returned no frame.
     pub empty_returns: u32,
+    /// Where the last encode spent its time.
+    pub last_timing: EncodeTiming,
 }
 
 enum Job {
@@ -294,6 +296,10 @@ impl VideoEncoder for MfEncoder {
             Reply::Encoded(..) => Err(backend_error("worker answered the wrong job")),
         }
     }
+
+    fn last_timing(&self) -> Option<EncodeTiming> {
+        Some(self.counters.last_timing)
+    }
 }
 
 const TEXTURE_RING: usize = 8;
@@ -337,6 +343,8 @@ struct Core {
     output_wait: Duration,
     last_timestamp_us: u64,
     counters: EncoderCounters,
+    /// Wait to map the staging texture in the last encode.
+    last_map: Duration,
 }
 
 impl Core {
@@ -619,6 +627,7 @@ impl Core {
             output_wait: options.output_wait,
             last_timestamp_us: 0,
             counters: EncoderCounters::default(),
+            last_map: Duration::ZERO,
         };
         let texture_bind_flags = if core.mode == InputMode::Texture {
             Some(core.create_textures()?)
@@ -755,9 +764,11 @@ impl Core {
                         .as_ref()
                         .ok_or_else(|| backend_error("no staging texture"))?;
                     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                    let map_started = Instant::now();
                     d3d.context
                         .Map(staging, 0, D3D11_MAP_WRITE, 0, Some(&mut mapped))
                         .map_err(|e| win_error("Map (staging)", &e))?;
+                    self.last_map = map_started.elapsed();
                     let pitch = mapped.RowPitch as usize;
                     if pitch >= w && !mapped.pData.is_null() {
                         let dst = std::slice::from_raw_parts_mut(
@@ -809,7 +820,10 @@ impl Core {
                 self.counters.force_keyframe_errors += 1;
             }
         }
+        let prepare_started = Instant::now();
+        self.last_map = Duration::ZERO;
         let sample = self.input_sample(frame, timestamp_us)?;
+        let encode_started = Instant::now();
         self.last_timestamp_us = timestamp_us;
         if self.events.is_some() {
             let deadline =
@@ -843,6 +857,11 @@ impl Core {
             input.map_err(|e| win_error("ProcessInput", &e))?;
             self.drain_sync()?;
         }
+        self.counters.last_timing = EncodeTiming {
+            prepare: encode_started.saturating_duration_since(prepare_started),
+            map: self.last_map,
+            encode: encode_started.elapsed(),
+        };
         self.counters.max_queued = self.counters.max_queued.max(self.pending.len());
         let out = self.pending.pop_front();
         if out.is_none() {

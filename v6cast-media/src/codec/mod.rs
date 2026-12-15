@@ -209,6 +209,19 @@ impl std::fmt::Debug for EncodedFrame {
     }
 }
 
+/// Where one encode call spent its time, for a backend that measures it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EncodeTiming {
+    /// Putting the frame where the encoder reads it: the conversion to the
+    /// encoder's format and the upload.
+    pub prepare: Duration,
+    /// Of `prepare`, the wait to map the upload texture (the GPU still
+    /// using it).
+    pub map: Duration,
+    /// Handing the frame to the encoder and waiting for its output.
+    pub encode: Duration,
+}
+
 pub trait VideoEncoder: Send {
     fn backend(&self) -> Backend;
     fn config(&self) -> &EncoderConfig;
@@ -225,6 +238,11 @@ pub trait VideoEncoder: Send {
     fn request_keyframe(&mut self);
     /// Changes the target bitrate. The next frame may be an IDR.
     fn set_bitrate(&mut self, bps: u32) -> Result<(), CodecError>;
+    /// Where the last [`VideoEncoder::encode`] spent its time, when the
+    /// backend measures it.
+    fn last_timing(&self) -> Option<EncodeTiming> {
+        None
+    }
 }
 
 pub trait VideoDecoder: Send {
@@ -511,6 +529,10 @@ impl VideoEncoder for FallbackEncoder {
 
     fn set_bitrate(&mut self, bps: u32) -> Result<(), CodecError> {
         self.inner.set_bitrate(bps)
+    }
+
+    fn last_timing(&self) -> Option<EncodeTiming> {
+        self.inner.last_timing()
     }
 }
 
