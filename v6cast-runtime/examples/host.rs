@@ -93,6 +93,9 @@ struct Args {
     fixed_profile: bool,
     /// `--no-audio`: send no audio.
     no_audio: bool,
+    /// `--graphics-capture`: a monitor through Windows Graphics Capture
+    /// instead of Desktop Duplication.
+    graphics_capture: bool,
     /// `--system-audio`: the whole system's audio, even for a window.
     system_audio: bool,
     /// `--audio-app`: the application whose audio goes with a window (Linux).
@@ -102,7 +105,7 @@ struct Args {
 const USAGE: &str = "usage: host [--port N] [--token T] [--name NAME] [--monitor|--window] \
     [--source NUMBER|TITLE] [--list-sources] [--preset 720p|1080p|1440p|native] [--fps 30|60] \
     [--software] [--bitrate MBIT] [--baseline] [--keyframe-interval SECONDS] [--fixed-profile] \
-    [--no-audio|--system-audio|--audio-app NAME]\n\
+    [--no-audio|--system-audio|--audio-app NAME] [--graphics-capture]\n\
     The group token can also come from V6CAST_TOKEN.\n\
     --list-sources (Windows) lists the monitors and windows; --source picks one by its number \
     or a part of a window's title (default: the primary monitor). On Linux the desktop's \
@@ -115,7 +118,9 @@ const USAGE: &str = "usage: host [--port N] [--token T] [--name NAME] [--monitor
     Audio: a monitor sends the whole system's audio; a window only its application's, where \
     it can be taken (Windows 11; on Linux name the application with --audio-app, e.g. \
     firefox), else none. --system-audio sends the whole system's audio for a window too; \
-    --no-audio sends none.";
+    --no-audio sends none.\n\
+    --graphics-capture (Windows) captures a monitor with Windows Graphics Capture instead of \
+    Desktop Duplication, to compare the two.";
 
 /// `15` or `7.5`: Mbit/s, as bit/s.
 fn mbit(text: &str) -> Result<u32, String> {
@@ -144,6 +149,7 @@ fn parse_args() -> Result<Args, String> {
         keyframe_interval: None,
         fixed_profile: false,
         no_audio: false,
+        graphics_capture: false,
         system_audio: false,
         audio_app: None,
     };
@@ -179,6 +185,7 @@ fn parse_args() -> Result<Args, String> {
             }
             "--fixed-profile" => args.fixed_profile = true,
             "--no-audio" => args.no_audio = true,
+            "--graphics-capture" => args.graphics_capture = true,
             "--system-audio" => args.system_audio = true,
             "--audio-app" => args.audio_app = Some(value()?),
             "-h" | "--help" => return Err(USAGE.into()),
@@ -686,6 +693,7 @@ fn main() -> ExitCode {
     let mut request = CaptureRequest::new(source, output_for(args.preset));
     request.epoch = Some(epoch);
     request.source_id = source_id;
+    request.force_graphics_capture = args.graphics_capture;
     if cfg!(windows) {
         println!("Starting the capture ({source:?})...");
     } else {
