@@ -19,6 +19,11 @@ The code is a Cargo workspace with five crates:
 - **Media uses QUIC datagrams** (unreliable). A late fragment is dropped rather than
   delaying the queue. Each datagram stays within `IPV6_SAFE_DATAGRAM` (1150 bytes), and
   frames are split across datagrams with a 28-byte media header.
+- **4 MB UDP socket buffers.** Both ends ask the system for 4 MB per direction, so a keyframe
+  that arrives as a burst of datagrams over a fast path (the same machine, a local network)
+  fits. With Windows' default buffer, a viewer on the host's own machine lost up to a third
+  of its packets, lost the keyframes it asked for and stalled for seconds. Linux caps the
+  request at `net.core.rmem_max` / `wmem_max`.
 - **Control uses one reliable QUIC stream.** It carries the handshake, preset and frame-rate
   negotiation, keyframe requests and telemetry reports.
 - **Fan-out:** one encoded stream is copied to every viewer. A slow viewer skips frames

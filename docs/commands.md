@@ -77,7 +77,7 @@ Its choices are saved in `~/.config/v6cast/config.toml` (Linux) or `%APPDATA%\v6
 host [--port N] [--token T] [--name NAME] [--monitor|--window] [--source NUMBER|TITLE]
      [--list-sources] [--preset 720p|1080p|1440p|native] [--fps 30|60] [--software]
      [--bitrate MBIT] [--baseline] [--keyframe-interval SECONDS] [--fixed-profile]
-     [--no-audio|--system-audio|--audio-app NAME] [--graphics-capture]
+     [--no-audio|--system-audio|--audio-app NAME] [--graphics-capture] [--udp-buffer KB]
 ```
 
 ### Options
@@ -101,6 +101,7 @@ host [--port N] [--token T] [--name NAME] [--monitor|--window] [--source NUMBER|
 | `--no-audio` | Sends no audio | Audio on | Yes | Yes |
 | `--system-audio` | Sends the whole system's audio for a window too | A monitor: the system's audio; a window: its application's | Yes | Yes |
 | `--audio-app NAME` | The application whose audio goes with a shared window (its PipeWire application name, id or binary, e.g. `firefox`); its streams are looked up when the host starts | - (a window is sent without audio) | Yes | No (Windows finds the window's application itself; Windows 11 or Windows 10 build 20348+) |
+| `--udp-buffer KB` | UDP socket buffers to ask for, in KB (0 keeps the system's), to compare | `4096` | Yes | Yes |
 | `--graphics-capture` | Captures a monitor with Windows Graphics Capture instead of Desktop Duplication, to compare the two (Windows 10 draws a yellow border around the monitor) | Desktop Duplication | No | Yes |
 | `--help` | Prints the usage | - | Yes | Yes |
 
@@ -142,7 +143,7 @@ Type a line in the host's terminal and press Enter:
 ## `view`
 
 ```text
-view ADDRESS [--token T] [--name NAME] [--software] [--mute|--no-audio]
+view ADDRESS [--token T] [--name NAME] [--software] [--mute|--no-audio] [--udp-buffer KB]
 view --test-pattern
 ```
 
@@ -157,6 +158,7 @@ view --test-pattern
 | `--test-pattern` | Opens the window with a moving test pattern, no network: checks the window and the GPU | - |
 | `--mute` | Starts with the host's audio muted (`M` unmutes it) | Audio on, except with a host on the same machine |
 | `--no-audio` | Does not play the host's audio or open the sound device | Audio on |
+| `--udp-buffer KB` | UDP socket buffers to ask for, in KB (0 keeps the system's), to compare | `4096` |
 | `--help` | Prints the usage | - |
 
 When it joins, the viewer prints what audio the host sends (`audio: Opus 128 kbit/s, 2 channels,

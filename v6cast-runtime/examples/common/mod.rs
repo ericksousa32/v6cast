@@ -2,7 +2,7 @@
 
 #![allow(dead_code)]
 
-use v6cast_net::{GroupToken, MIN_TOKEN_LEN};
+use v6cast_net::{GroupToken, SocketBuffers, MIN_TOKEN_LEN};
 use v6cast_protocol::{AudioConfig, AudioOff, FrameRate, Preset};
 
 /// Environment variable read when `--token` is not given, so the secret
@@ -39,6 +39,27 @@ pub fn profile(text: &str) -> Result<(Preset, FrameRate), String> {
 }
 
 /// The group token from `--token`, or else from `V6CAST_TOKEN`.
+/// `--udp-buffer KB`: the UDP socket buffer to ask for, in bytes (0: the
+/// system's).
+pub fn udp_buffer(text: &str) -> Result<usize, String> {
+    let kb: usize = text
+        .parse()
+        .map_err(|_| format!("--udp-buffer needs kilobytes, not {text}"))?;
+    if kb > 64 * 1024 {
+        return Err("--udp-buffer is at most 65536 KB".into());
+    }
+    Ok(kb * 1024)
+}
+
+/// The socket's buffers, for a startup line.
+pub fn buffers_line(b: SocketBuffers) -> String {
+    format!(
+        "UDP socket buffers: receive {} KB, send {} KB",
+        b.receive / 1024,
+        b.send / 1024
+    )
+}
+
 pub fn token(arg: Option<String>) -> Result<GroupToken, String> {
     let secret = match arg {
         Some(t) => t,

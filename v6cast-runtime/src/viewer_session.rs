@@ -56,7 +56,9 @@ use tokio::sync::{mpsc, watch};
 use v6cast_media::audio::opus::OpusDecoder;
 use v6cast_media::VideoDecoder;
 use v6cast_net::ReceiverTelemetry;
-use v6cast_net::{close_code, Client, ClientConfig, NetError, Session, TransportSettings};
+use v6cast_net::{
+    close_code, Client, ClientConfig, NetError, Session, SocketBuffers, TransportSettings,
+};
 use v6cast_protocol::{
     AudioConfig, ControlMessage, Frame, FrameRate, KeyframeRequest, MediaKind, OpusConfig, Preset,
     PresetRequest, Push, Reassembler, ReassemblyConfig, ReassemblyStats, StreamConfig,
@@ -291,6 +293,7 @@ pub struct ViewerSession {
     events: Receiver<ViewerEvent>,
     host_name: String,
     session_id: u64,
+    socket_buffers: SocketBuffers,
 }
 
 impl std::fmt::Debug for ViewerSession {
@@ -388,6 +391,9 @@ impl ViewerSession {
         decoder: Box<dyn VideoDecoder>,
         audio_output: Option<Box<dyn AudioOutput>>,
     ) -> Result<Self, RuntimeError> {
+        let socket_buffers = client
+            .as_ref()
+            .map_or_else(SocketBuffers::default, Client::socket_buffers);
         let (failure_tx, failures) = mpsc::channel(FAILURE_QUEUE);
         let (video, frames) = ViewerVideoThread::spawn(
             decoder,
@@ -443,7 +449,14 @@ impl ViewerSession {
             events,
             host_name,
             session_id,
+            socket_buffers,
         })
+    }
+
+    /// The UDP socket's buffers, as the system gave them (none without a
+    /// socket of its own).
+    pub fn socket_buffers(&self) -> SocketBuffers {
+        self.socket_buffers
     }
 
     /// The host's name, from its `HelloAck`.

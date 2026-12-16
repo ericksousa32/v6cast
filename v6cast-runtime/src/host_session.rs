@@ -99,8 +99,8 @@ use v6cast_media::codec::bitrate_range;
 use v6cast_media::{Backend, Resolution};
 use v6cast_net::fanout::SinkError;
 use v6cast_net::{
-    DatagramSink, FanOut, NetError, PathSnapshot, Server, ServerConfig, Session, SubscriberId,
-    SubscriberStats, TransportSettings,
+    DatagramSink, FanOut, NetError, PathSnapshot, Server, ServerConfig, Session, SocketBuffers,
+    SubscriberId, SubscriberStats, TransportSettings,
 };
 use v6cast_protocol::{
     Audience, AudioConfig, AudioOff, ControlMessage, FrameRate, Preset, PresetRequest,
@@ -708,6 +708,7 @@ pub struct HostSession {
     bridge_stop: Arc<AtomicBool>,
     events: Receiver<HostEvent>,
     local_addr: SocketAddrV6,
+    socket_buffers: SocketBuffers,
     video: SharedSnapshot,
     audio: Option<HostAudioThread>,
 }
@@ -769,6 +770,7 @@ impl HostSession {
             Server::bind(server_config)?
         };
         let local_addr = server.local_addr()?;
+        let socket_buffers = server.socket_buffers();
 
         let audio_config = audio.config();
         let (audio_tx, audio_rx) = async_mpsc::channel(AUDIO_QUEUE);
@@ -819,6 +821,7 @@ impl HostSession {
             bridge_stop,
             events,
             local_addr,
+            socket_buffers,
             video,
             audio,
         })
@@ -827,6 +830,11 @@ impl HostSession {
     /// Where viewers connect (the bound port, also when 0 was asked for).
     pub fn local_addr(&self) -> SocketAddrV6 {
         self.local_addr
+    }
+
+    /// The UDP socket's buffers, as the system gave them.
+    pub fn socket_buffers(&self) -> SocketBuffers {
+        self.socket_buffers
     }
 
     pub fn events(&self) -> &Receiver<HostEvent> {
