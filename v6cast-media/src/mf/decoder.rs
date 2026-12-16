@@ -14,14 +14,14 @@ use windows::Win32::Media::MediaFoundation::{
     CLSID_MSH264DecoderMFT, CODECAPI_AVDecVideoAcceleration_H264, CODECAPI_AVLowLatencyMode,
     ICodecAPI, IMF2DBuffer, IMFDXGIBuffer, IMFMediaType, IMFSample, IMFTransform,
     MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFVideoFormat_H264,
-    MFVideoFormat_NV12, MFVideoInterlace_MixedInterlaceOrProgressive, MFT_MESSAGE_COMMAND_FLUSH,
-    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
-    MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
-    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
-    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT,
-    MF_E_TRANSFORM_STREAM_CHANGE, MF_E_TRANSFORM_TYPE_NOT_SET, MF_LOW_LATENCY,
-    MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
-    MF_SA_D3D11_AWARE,
+    MFVideoFormat_NV12, MFVideoInterlace_MixedInterlaceOrProgressive, MFT_MESSAGE_COMMAND_DRAIN,
+    MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_END_STREAMING,
+    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
+    MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MF_E_NOTACCEPTING,
+    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_E_TRANSFORM_TYPE_NOT_SET,
+    MF_LOW_LATENCY, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
+    MF_MT_SUBTYPE, MF_SA_D3D11_AWARE,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::Variant::VARIANT;
@@ -73,27 +73,24 @@ pub struct DecodeInfo {
     /// Time spent during this call copying pictures to system memory (the
     /// rest of the call is the decoder's own work).
     pub copy: Duration,
-    /// Time spent waiting for this access unit's picture (see
-    /// [`WAIT_VARIABLE`]).
-    pub waited: Duration,
+    /// Whether the decoder was drained to get this access unit's picture
+    /// (see [`DRAIN_VARIABLE`]).
+    pub drained: bool,
 }
 
-/// `V6CAST_DECODE_WAIT_MS=n`: when an access unit with a slice gives no
-/// picture right away, ask the decoder again every millisecond for up to `n`
-/// ms (a test of whether the picture comes a little later, rather than with
-/// the next access unit, where the older picture is dropped).
-pub const WAIT_VARIABLE: &str = "V6CAST_DECODE_WAIT_MS";
+/// `V6CAST_DECODE_DRAIN=1`: when an access unit with a slice gives no picture,
+/// drain the decoder (`MFT_MESSAGE_COMMAND_DRAIN`) so that it gives the
+/// picture it holds. Otherwise that picture comes out with the next access
+/// unit's and is dropped. Waiting does not bring it: the decoder holds it
+/// until the next input.
+pub const DRAIN_VARIABLE: &str = "V6CAST_DECODE_DRAIN";
 
-fn wait_from_env() -> Duration {
-    let ms = std::env::var(WAIT_VARIABLE)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(0)
-        .min(50);
-    if ms > 0 {
-        tracing::info!("waiting up to {ms} ms for each picture ({WAIT_VARIABLE})");
+fn drain_from_env() -> bool {
+    let on = std::env::var_os(DRAIN_VARIABLE).is_some_and(|v| v == "1");
+    if on {
+        tracing::info!("draining the decoder when a picture is held ({DRAIN_VARIABLE}=1)");
     }
-    Duration::from_millis(ms)
+    on
 }
 
 enum Job {
@@ -182,7 +179,7 @@ struct Core {
     pitch: Option<u32>,
     stride: Option<u32>,
     copy: Duration,
-    wait: Duration,
+    drain_held: bool,
 }
 
 impl Core {
@@ -274,7 +271,7 @@ impl Core {
             pitch: None,
             stride: None,
             copy: Duration::ZERO,
-            wait: wait_from_env(),
+            drain_held: drain_from_env(),
         };
         // Some decoders only offer an output type once they have seen the
         // SPS; then the first ProcessOutput asks for it (handled in drain).
@@ -369,16 +366,17 @@ impl Core {
         }
         input.map_err(|e| win_error("ProcessInput", &e))?;
         self.drain()?;
-        let waited = if self.pictures.len() == before && !self.wait.is_zero() && has_slice(au) {
-            let start = Instant::now();
-            while self.pictures.len() == before && start.elapsed() < self.wait {
-                std::thread::sleep(Duration::from_millis(1));
-                self.drain()?;
+        let drained = self.pictures.len() == before && self.drain_held && has_slice(au);
+        if drained {
+            // SAFETY: a plain call on a live object, on the worker thread.
+            unsafe {
+                self.transform
+                    .ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)
+                    .map_err(|e| win_error("ProcessMessage(COMMAND_DRAIN)", &e))?;
             }
-            start.elapsed()
-        } else {
-            Duration::ZERO
-        };
+            // Ends when the decoder asks for more input: the drain is over.
+            self.drain()?;
+        }
         let produced = (self.pictures.len() - before.min(self.pictures.len())) as u32;
         let newest = self.pictures.pop_back();
         self.pictures.clear();
@@ -391,7 +389,7 @@ impl Core {
                 surface: self.surface,
                 pitch: self.pitch,
                 copy: self.copy,
-                waited,
+                drained,
             },
         ))
     }
