@@ -151,7 +151,13 @@ decides: it sees the request and can type it). The title shows the stream size, 
 shown per second, the round trip, the bitrate and the decoder; the terminal adds the losses
 and keyframe requests every 5 seconds, and the pace: the interval between pictures as they
 arrive and as they are shown (mean, spread, worst), the display's refresh rate, and how long
-each frame took to decode (mean, longest, longest keyframe) with the frame sizes. 60 fps
+each frame took to decode (mean, longest, longest keyframe) with the frame sizes. A `decoder:`
+line counts the frames given to the decoder, the pictures it gave back, the frames that gave no
+picture in their own call (their picture comes with the next frame's and is dropped, so the frame
+rate shown falls), the frames skipped after a decoding error, and the frames the decode queue had
+no room for. On Windows, `V6CAST_DECODE_WAIT_MS=n` (1 to 50) makes the Media Foundation decoder ask
+again every millisecond, for up to `n` ms, for a picture that did not come at once: a test of
+whether it comes a little later rather than with the next frame. 60 fps
 cannot show evenly on a 144 Hz display (each picture stays 2 or 3 refreshes); a variable
 refresh rate (G-SYNC, FreeSync) or 120 Hz fixes that.
 

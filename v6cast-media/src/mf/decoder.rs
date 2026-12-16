@@ -73,6 +73,27 @@ pub struct DecodeInfo {
     /// Time spent during this call copying pictures to system memory (the
     /// rest of the call is the decoder's own work).
     pub copy: Duration,
+    /// Time spent waiting for this access unit's picture (see
+    /// [`WAIT_VARIABLE`]).
+    pub waited: Duration,
+}
+
+/// `V6CAST_DECODE_WAIT_MS=n`: when an access unit with a slice gives no
+/// picture right away, ask the decoder again every millisecond for up to `n`
+/// ms (a test of whether the picture comes a little later, rather than with
+/// the next access unit, where the older picture is dropped).
+pub const WAIT_VARIABLE: &str = "V6CAST_DECODE_WAIT_MS";
+
+fn wait_from_env() -> Duration {
+    let ms = std::env::var(WAIT_VARIABLE)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+        .min(50);
+    if ms > 0 {
+        tracing::info!("waiting up to {ms} ms for each picture ({WAIT_VARIABLE})");
+    }
+    Duration::from_millis(ms)
 }
 
 enum Job {
@@ -161,6 +182,7 @@ struct Core {
     pitch: Option<u32>,
     stride: Option<u32>,
     copy: Duration,
+    wait: Duration,
 }
 
 impl Core {
@@ -252,6 +274,7 @@ impl Core {
             pitch: None,
             stride: None,
             copy: Duration::ZERO,
+            wait: wait_from_env(),
         };
         // Some decoders only offer an output type once they have seen the
         // SPS; then the first ProcessOutput asks for it (handled in drain).
@@ -346,6 +369,16 @@ impl Core {
         }
         input.map_err(|e| win_error("ProcessInput", &e))?;
         self.drain()?;
+        let waited = if self.pictures.len() == before && !self.wait.is_zero() && has_slice(au) {
+            let start = Instant::now();
+            while self.pictures.len() == before && start.elapsed() < self.wait {
+                std::thread::sleep(Duration::from_millis(1));
+                self.drain()?;
+            }
+            start.elapsed()
+        } else {
+            Duration::ZERO
+        };
         let produced = (self.pictures.len() - before.min(self.pictures.len())) as u32;
         let newest = self.pictures.pop_back();
         self.pictures.clear();
@@ -358,6 +391,7 @@ impl Core {
                 surface: self.surface,
                 pitch: self.pitch,
                 copy: self.copy,
+                waited,
             },
         ))
     }
@@ -493,6 +527,14 @@ impl Core {
             }
         }
     }
+}
+
+/// Whether the access unit holds a coded slice (NAL types 1 to 5), which
+/// should give a picture.
+fn has_slice(au: &[u8]) -> bool {
+    h264::nal_unit_types(au)
+        .iter()
+        .any(|t| (1..=h264::NAL_IDR).contains(t))
 }
 
 impl Drop for Core {

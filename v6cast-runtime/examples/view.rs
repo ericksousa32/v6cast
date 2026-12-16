@@ -525,6 +525,15 @@ impl App {
                 s.decode.errors,
                 viewer.pictures().replaced(),
             );
+            println!(
+                "decoder: {} frames in, {} pictures out, {} without a picture, {} skipped; \
+                 {} queue drops",
+                s.decode.frames,
+                s.decode.pictures,
+                s.decode.pending,
+                s.decode.skipped,
+                s.queue_drops,
+            );
             let a = s.audio;
             if a.packets > 0 {
                 println!(
