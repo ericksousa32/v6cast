@@ -67,6 +67,12 @@ NVIDIA GeForce RTX 3060.
   device manager, or from Direct3D 11 textures. CBR, low-latency mode, no B-frames, Main (CABAC
   asked) or Baseline, IDR on request (never two in a row, as on VA-API), bitrate change while
   running. The SPS/PPS are put in front of an IDR when the encoder leaves them out.
+- **Timer period**: while a hardware encoder is open the process asks Windows for a 1 ms timer
+  period, kept while it has no visible window (Windows 11 may otherwise ignore the request for
+  a console program or a minimized or covered app; Windows 10 always honours it). With the
+  default 15.6 ms period, AMD's encoder (RX 9060 XT, Windows 11) took about 30 ms a frame
+  instead of about 7 ms, so 1080p60 fell to 32 fps. `V6CAST_SYSTEM_TIMER=1` keeps the system's
+  period, to compare.
 - **`MfDecoder`**: Microsoft's H.264 decoder MFT, with DXVA on a chosen adapter or in software,
   low-latency mode, NV12 read back and cropped to the SPS size.
 - Not done: no direct NVENC/AMF/Quick Sync SDKs (Media Foundation reaches the same hardware

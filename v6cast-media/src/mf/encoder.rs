@@ -187,6 +187,9 @@ impl MfEncoder {
         config.validate()?;
         let (cfg, opts) = (config.clone(), options.clone());
         let (worker, setup) = Worker::spawn("v6cast-mf-encoder", move |ready, jobs, replies| {
+            // Hardware encoders wait on Windows' timer inside their drivers.
+            let _timer = matches!(opts.target, EncoderTarget::Hardware { .. })
+                .then(super::timer::FineTimer::new);
             let _mf = match MfThread::start() {
                 Ok(m) => m,
                 Err(e) => {
