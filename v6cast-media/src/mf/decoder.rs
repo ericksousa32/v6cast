@@ -91,6 +91,9 @@ impl MfDecoder {
     pub fn open(options: &MfDecoderOptions) -> Result<Self, CodecError> {
         let opts = options.clone();
         let (worker, setup) = Worker::spawn("v6cast-mf-decoder", move |ready, jobs, replies| {
+            // DXVA decoding waits on Windows' timer like the hardware
+            // encoders do.
+            let _timer = opts.adapter.is_some().then(super::timer::FineTimer::new);
             let _mf = match MfThread::start() {
                 Ok(m) => m,
                 Err(e) => {

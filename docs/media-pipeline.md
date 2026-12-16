@@ -20,7 +20,10 @@ The `v6cast-media` crate (Linux and Windows) contains these modules:
 - **Capture** (`capture`): on Linux (feature `pipewire`), a monitor or a window through the
   XDG Desktop Portal (ScreenCast) and PipeWire. On Windows, a monitor through DXGI Desktop
   Duplication (no border) and a window through Windows Graphics Capture (Windows 10 draws a
-  yellow border around it; Windows 11 lets v6cast turn it off). Frames are delivered as
+  yellow border around it; Windows 11 lets v6cast turn it off). On Windows 11 24H2 and later
+  Windows Graphics Capture is asked for frames as often as every 1 ms: with Windows' default
+  interval, a window playing a 60 fps video on a 75 Hz monitor came at about 37 frames a second.
+  The capture paces frames to the stream's rate itself. Frames are delivered as
   scaled I420 with monotonic timestamps; frames the consumer cannot take are dropped and
   counted.
 - **Audio** (`audio`; on Linux with the `pipewire` feature, on Windows through WASAPI): a

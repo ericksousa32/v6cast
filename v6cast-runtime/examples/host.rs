@@ -352,7 +352,9 @@ fn describe_capture(info: &CaptureInfo) -> String {
         CaptureSource::Window => "window",
     };
     let mut line = format!("sharing a {what}");
-    if let Some(name) = &info.name {
+    // A window's title can hold personal details and this output gets
+    // shared: only a monitor's name is printed.
+    if let (CaptureSource::Monitor, Some(name)) = (info.source, &info.name) {
         line.push_str(&format!(" ({name})"));
     }
     if let Some(size) = info.size {
@@ -366,6 +368,13 @@ fn describe_capture(info: &CaptureInfo) -> String {
         line.push_str(
             "\n  Windows draws a yellow border around it (Windows 10 cannot capture a window without it)",
         );
+    }
+    if let Some(interval) = info.frame_interval {
+        line.push_str(&format!(
+            "\n  Windows leaves at least {:.1} ms between frames by default; now {:.1} ms",
+            interval.default.as_secs_f64() * 1000.0,
+            interval.now.as_secs_f64() * 1000.0
+        ));
     }
     if let Some(reason) = &info.fallback_reason {
         line.push_str(&format!(

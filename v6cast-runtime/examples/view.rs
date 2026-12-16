@@ -283,6 +283,18 @@ impl Decodes {
     }
 }
 
+/// How long `Sleep(1)` lasts now (Windows), for the decode line.
+#[cfg(windows)]
+fn timer_text() -> String {
+    let lasts = v6cast_media::mf::timer::sleep_1ms_lasts();
+    format!("; Sleep(1) lasts {:.1} ms", lasts.as_secs_f64() * 1000.0)
+}
+
+#[cfg(not(windows))]
+fn timer_text() -> String {
+    String::new()
+}
+
 /// Intervals between events since the last [`Pace::take`]: mean, spread
 /// and worst. Even motion has the spread near zero.
 #[derive(Default)]
@@ -501,7 +513,7 @@ impl App {
             self.arrived.take(),
             self.presented.take()
         );
-        println!("  {}", self.decodes.take());
+        println!("  {}{}", self.decodes.take(), timer_text());
         if let Some(viewer) = &self.viewer {
             let s = viewer.stats();
             println!(
