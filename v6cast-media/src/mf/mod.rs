@@ -72,36 +72,6 @@ fn win_error(what: &str, e: &windows::core::Error) -> CodecError {
     backend_error(format!("{what}: {}", describe(e)))
 }
 
-/// A 1 ms system timer period while it lives (`timeBeginPeriod(1)`).
-///
-/// Windows' default timer ticks every 15.6 ms, and a short wait in a
-/// process that asks for nothing finer can last a whole tick. Hardware
-/// encoders wait on such timers inside Media Foundation, so without this an
-/// encode can take two ticks (about 30 ms) instead of a few milliseconds.
-/// `V6CAST_SYSTEM_TIMER=1` leaves the system's period, to compare.
-pub(crate) struct TimerPeriod(bool);
-
-impl TimerPeriod {
-    pub(crate) fn fine() -> Self {
-        if std::env::var_os("V6CAST_SYSTEM_TIMER").is_some_and(|v| v == "1") {
-            tracing::info!("keeping the system timer period (V6CAST_SYSTEM_TIMER=1)");
-            return Self(false);
-        }
-        // SAFETY: plain call, balanced by timeEndPeriod on drop when it
-        // succeeded (TIMERR_NOERROR is 0).
-        Self(unsafe { windows::Win32::Media::timeBeginPeriod(1) } == 0)
-    }
-}
-
-impl Drop for TimerPeriod {
-    fn drop(&mut self) {
-        if self.0 {
-            // SAFETY: balances the successful timeBeginPeriod of `fine`.
-            unsafe { windows::Win32::Media::timeEndPeriod(1) };
-        }
-    }
-}
-
 /// COM (multithreaded apartment) and Media Foundation for the current thread,
 /// undone on drop.
 pub struct MfThread {

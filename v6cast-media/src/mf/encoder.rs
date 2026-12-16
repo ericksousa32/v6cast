@@ -187,7 +187,6 @@ impl MfEncoder {
         config.validate()?;
         let (cfg, opts) = (config.clone(), options.clone());
         let (worker, setup) = Worker::spawn("v6cast-mf-encoder", move |ready, jobs, replies| {
-            let _timer = super::TimerPeriod::fine();
             let _mf = match MfThread::start() {
                 Ok(m) => m,
                 Err(e) => {
