@@ -36,6 +36,7 @@ mod encoder;
 pub mod inventory;
 mod select;
 pub mod system;
+pub mod timer;
 
 pub use decoder::{DecodeInfo, DecoderSetup, MfDecoder, MfDecoderOptions};
 pub use encoder::{

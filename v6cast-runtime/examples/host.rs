@@ -96,6 +96,9 @@ struct Args {
     /// `--graphics-capture`: a monitor through Windows Graphics Capture
     /// instead of Desktop Duplication.
     graphics_capture: bool,
+    /// `--fine-timer`: ask Windows for a 1 ms timer period, kept while the
+    /// process has no visible window.
+    fine_timer: bool,
     /// `--system-audio`: the whole system's audio, even for a window.
     system_audio: bool,
     /// `--audio-app`: the application whose audio goes with a window (Linux).
@@ -105,7 +108,7 @@ struct Args {
 const USAGE: &str = "usage: host [--port N] [--token T] [--name NAME] [--monitor|--window] \
     [--source NUMBER|TITLE] [--list-sources] [--preset 720p|1080p|1440p|native] [--fps 30|60] \
     [--software] [--bitrate MBIT] [--baseline] [--keyframe-interval SECONDS] [--fixed-profile] \
-    [--no-audio|--system-audio|--audio-app NAME] [--graphics-capture]\n\
+    [--no-audio|--system-audio|--audio-app NAME] [--graphics-capture] [--fine-timer]\n\
     The group token can also come from V6CAST_TOKEN.\n\
     --list-sources (Windows) lists the monitors and windows; --source picks one by its number \
     or a part of a window's title (default: the primary monitor). On Linux the desktop's \
@@ -120,7 +123,9 @@ const USAGE: &str = "usage: host [--port N] [--token T] [--name NAME] [--monitor
     firefox), else none. --system-audio sends the whole system's audio for a window too; \
     --no-audio sends none.\n\
     --graphics-capture (Windows) captures a monitor with Windows Graphics Capture instead of \
-    Desktop Duplication, to compare the two.";
+    Desktop Duplication, to compare the two.\n\
+    --fine-timer (Windows) asks for a 1 ms timer period, also while the console has no \
+    window of its own; each report shows how long Sleep(1) lasts, with or without it.";
 
 /// `15` or `7.5`: Mbit/s, as bit/s.
 fn mbit(text: &str) -> Result<u32, String> {
@@ -150,6 +155,7 @@ fn parse_args() -> Result<Args, String> {
         fixed_profile: false,
         no_audio: false,
         graphics_capture: false,
+        fine_timer: false,
         system_audio: false,
         audio_app: None,
     };
@@ -186,6 +192,7 @@ fn parse_args() -> Result<Args, String> {
             "--fixed-profile" => args.fixed_profile = true,
             "--no-audio" => args.no_audio = true,
             "--graphics-capture" => args.graphics_capture = true,
+            "--fine-timer" => args.fine_timer = true,
             "--system-audio" => args.system_audio = true,
             "--audio-app" => args.audio_app = Some(value()?),
             "-h" | "--help" => return Err(USAGE.into()),
@@ -557,9 +564,10 @@ fn print_viewers(
         )
     });
     let encode_text = format!(
-        "encode: {}; {}",
+        "encode: {}; {}{}",
         encode_line("new frames", &video.video.new_frames, &last.new_frames),
         encode_line("repeats", &video.video.repeats, &last.repeats),
+        timer_text(),
     );
     *last = Last {
         new_frames: video.video.new_frames,
@@ -646,6 +654,18 @@ fn print_viewers(
     }
 }
 
+/// How long `Sleep(1)` lasts now (Windows), for the encode line.
+#[cfg(windows)]
+fn timer_text() -> String {
+    let lasts = v6cast_media::mf::timer::sleep_1ms_lasts();
+    format!("; Sleep(1) lasts {:.1} ms", lasts.as_secs_f64() * 1000.0)
+}
+
+#[cfg(not(windows))]
+fn timer_text() -> String {
+    String::new()
+}
+
 fn main() -> ExitCode {
     let args = match parse_args() {
         Ok(a) => a,
@@ -656,6 +676,19 @@ fn main() -> ExitCode {
     };
     if args.list_sources {
         return print_sources();
+    }
+    if args.fine_timer {
+        #[cfg(windows)]
+        {
+            let got = v6cast_media::mf::timer::request_fine_timer();
+            println!(
+                "timer: 1 ms period {}, kept without a window {}",
+                if got.period { "granted" } else { "refused" },
+                if got.kept_when_hidden { "yes" } else { "no" },
+            );
+        }
+        #[cfg(not(windows))]
+        println!("--fine-timer only applies on Windows");
     }
     let (source, source_id) = match chosen_source(&args) {
         Ok(chosen) => chosen,
