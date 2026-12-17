@@ -41,6 +41,20 @@ pub struct TransportSettings {
     pub keep_alive: Duration,
     /// Datagram buffer per direction, in bytes.
     pub datagram_buffer: usize,
+    /// UDP socket buffer asked of the system per direction, in bytes; 0
+    /// keeps the system's. Windows' default is small enough that a keyframe
+    /// arriving at once over a fast path (the same machine, a LAN) overflows
+    /// it and is lost.
+    pub socket_buffer: usize,
+}
+
+/// The UDP socket's buffers, in bytes, as the system reports them: Linux
+/// caps a request at `net.core.rmem_max` / `wmem_max` and reports twice what
+/// it keeps for data.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SocketBuffers {
+    pub receive: usize,
+    pub send: usize,
 }
 
 impl Default for TransportSettings {
@@ -50,6 +64,7 @@ impl Default for TransportSettings {
             idle_timeout: Duration::from_secs(10),
             keep_alive: Duration::from_secs(2),
             datagram_buffer: 4 * 1024 * 1024,
+            socket_buffer: 4 * 1024 * 1024,
         }
     }
 }
@@ -85,7 +100,37 @@ fn check_name(name: &str) -> Result<()> {
 /// Binds the endpoint's UDP socket: dual-stack IPv6, which takes IPv4 as
 /// mapped addresses (see [`crate::addr`]); or, where the system has no IPv6
 /// (turned off, or a container without it), plain IPv4 when `addr` allows.
-fn bind_socket(addr: SocketAddrV6) -> Result<std::net::UdpSocket> {
+/// Asks for `buffer` bytes per direction (0: the system's).
+fn bind_socket(addr: SocketAddrV6, buffer: usize) -> Result<(std::net::UdpSocket, SocketBuffers)> {
+    let socket = bind_any(addr)?;
+    let buffers = size_buffers(&socket, buffer);
+    tracing::info!(
+        "UDP socket buffers: receive {} KB, send {} KB",
+        buffers.receive / 1024,
+        buffers.send / 1024
+    );
+    Ok((socket, buffers))
+}
+
+/// Asks for `bytes` per direction (0: none) and reports what the socket has.
+/// A refused size leaves the system's.
+fn size_buffers(socket: &std::net::UdpSocket, bytes: usize) -> SocketBuffers {
+    let socket = socket2::SockRef::from(socket);
+    if bytes > 0 {
+        if let Err(e) = socket.set_recv_buffer_size(bytes) {
+            tracing::debug!("cannot set the UDP receive buffer to {bytes} bytes: {e}");
+        }
+        if let Err(e) = socket.set_send_buffer_size(bytes) {
+            tracing::debug!("cannot set the UDP send buffer to {bytes} bytes: {e}");
+        }
+    }
+    SocketBuffers {
+        receive: socket.recv_buffer_size().unwrap_or(0),
+        send: socket.send_buffer_size().unwrap_or(0),
+    }
+}
+
+fn bind_any(addr: SocketAddrV6) -> Result<std::net::UdpSocket> {
     match bind_dual_stack(addr) {
         Err(e) if no_ipv6(&e) => {
             let ip = if addr.ip().is_unspecified() {
@@ -168,6 +213,7 @@ pub struct Server {
     endpoint: Endpoint,
     sessions: mpsc::Receiver<Session>,
     accept_task: JoinHandle<()>,
+    buffers: SocketBuffers,
 }
 
 impl Server {
@@ -177,7 +223,7 @@ impl Server {
         let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(tls::server_crypto()?));
         // The client may open exactly one bidirectional stream: the control stream.
         server_config.transport_config(Arc::new(config.transport.quinn(1)?));
-        let socket = bind_socket(config.bind)?;
+        let (socket, buffers) = bind_socket(config.bind, config.transport.socket_buffer)?;
         let endpoint = Endpoint::new(
             EndpointConfig::default(),
             Some(server_config),
@@ -196,11 +242,17 @@ impl Server {
             endpoint,
             sessions,
             accept_task,
+            buffers,
         })
     }
 
     pub fn local_addr(&self) -> Result<SocketAddrV6> {
         v6_local_addr(&self.endpoint)
+    }
+
+    /// The UDP socket's buffers, as bound.
+    pub fn socket_buffers(&self) -> SocketBuffers {
+        self.buffers
     }
 
     /// Next authenticated session. `None` once the server is closed.
@@ -383,6 +435,7 @@ pub struct Client {
     token: GroupToken,
     name: String,
     auth_timeout: Duration,
+    buffers: SocketBuffers,
 }
 
 impl Client {
@@ -392,7 +445,7 @@ impl Client {
         let mut client_config = quinn::ClientConfig::new(Arc::new(tls::client_crypto()?));
         // Servers never open streams towards the client.
         client_config.transport_config(Arc::new(config.transport.quinn(0)?));
-        let socket = bind_socket(config.bind)?;
+        let (socket, buffers) = bind_socket(config.bind, config.transport.socket_buffer)?;
         let mut endpoint = Endpoint::new(
             EndpointConfig::default(),
             None,
@@ -405,11 +458,17 @@ impl Client {
             token: config.token,
             name: config.name,
             auth_timeout: config.transport.auth_timeout,
+            buffers,
         })
     }
 
     pub fn local_addr(&self) -> Result<SocketAddrV6> {
         v6_local_addr(&self.endpoint)
+    }
+
+    /// The UDP socket's buffers, as bound.
+    pub fn socket_buffers(&self) -> SocketBuffers {
+        self.buffers
     }
 
     /// Connects and authenticates.
@@ -625,7 +684,7 @@ pub(crate) mod tests {
         Endpoint::new(
             EndpointConfig::default(),
             Some(config),
-            bind_socket(loopback()).unwrap(),
+            bind_socket(loopback(), 0).unwrap().0,
             Arc::new(TokioRuntime),
         )
         .unwrap()
@@ -862,6 +921,20 @@ pub(crate) mod tests {
             "refusal took {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn bigger_socket_buffers_are_asked_for_and_never_shrink() {
+        let any = SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0);
+        let (_a, system) = bind_socket(any, 0).unwrap();
+        let (_b, asked) = bind_socket(any, 4 * 1024 * 1024).unwrap();
+        assert!(system.receive > 0 && system.send > 0, "{system:?}");
+        assert!(asked.receive >= system.receive, "{asked:?} vs {system:?}");
+        assert!(asked.send >= system.send, "{asked:?} vs {system:?}");
+        // Windows takes the size as asked; Linux caps it at rmem_max.
+        if cfg!(windows) {
+            assert!(asked.receive >= 4 * 1024 * 1024, "{asked:?}");
+        }
     }
 
     #[test]

@@ -72,15 +72,19 @@ struct Args {
     mute: bool,
     /// `--no-audio`: do not play the host's audio.
     no_audio: bool,
+    /// `--udp-buffer KB`: the UDP socket buffer to ask for (0: the system's).
+    udp_buffer: Option<usize>,
 }
 
 const USAGE: &str =
-    "usage: view ADDRESS [--token T] [--name NAME] [--software] [--mute|--no-audio]\n\
+    "usage: view ADDRESS [--token T] [--name NAME] [--software] [--mute|--no-audio] \
+    [--udp-buffer KB]\n\
     \x20      view --test-pattern\n\
     ADDRESS is '[2001:db8::1]:47600' or '2001:db8::1' (port 47600), or IPv4\n\
     (a VPN or a local network): '192.0.2.7:47600' or '192.0.2.7'.\n\
     The group token can also come from V6CAST_TOKEN.\n\
-    --mute starts with the audio muted (M toggles it); --no-audio does not open the sound device.";
+    --mute starts with the audio muted (M toggles it); --no-audio does not open the sound device.\n\
+    --udp-buffer sets the UDP socket buffers in KB (default 4096; 0 keeps the system's).";
 
 fn parse_address(text: &str) -> Result<SocketAddrV6, String> {
     if let Ok(addr) = text.parse::<std::net::SocketAddr>() {
@@ -105,6 +109,7 @@ fn parse_args() -> Result<Args, String> {
         decoder: BackendPreference::Auto,
         mute: false,
         no_audio: false,
+        udp_buffer: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -116,6 +121,7 @@ fn parse_args() -> Result<Args, String> {
             "--test-pattern" => test_pattern = true,
             "--mute" => args.mute = true,
             "--no-audio" => args.no_audio = true,
+            "--udp-buffer" => args.udp_buffer = Some(common::udp_buffer(&value()?)?),
             "-h" | "--help" => return Err(USAGE.into()),
             other if other.starts_with("--") => {
                 return Err(format!("unknown argument {other}\n{USAGE}"))
@@ -779,6 +785,9 @@ fn connect(host: SocketAddrV6, token: GroupToken, args: &Args) -> Result<ViewerS
         start_muted: args.mute,
         ..ViewerSettings::default()
     };
+    if let Some(bytes) = args.udp_buffer {
+        settings.transport.socket_buffer = bytes;
+    }
     if !args.no_audio && !args.mute && on_this_machine(*host.ip()) {
         settings.start_muted = true;
         println!(
@@ -807,6 +816,7 @@ fn connect(host: SocketAddrV6, token: GroupToken, args: &Args) -> Result<ViewerS
         ExitCode::FAILURE
     })?;
     println!("connected to {}", viewer.host_name());
+    println!("{}", common::buffers_line(viewer.socket_buffers()));
     Ok(viewer)
 }
 

@@ -96,6 +96,8 @@ struct Args {
     /// `--graphics-capture`: a monitor through Windows Graphics Capture
     /// instead of Desktop Duplication.
     graphics_capture: bool,
+    /// `--udp-buffer KB`: the UDP socket buffer to ask for (0: the system's).
+    udp_buffer: Option<usize>,
     /// `--system-audio`: the whole system's audio, even for a window.
     system_audio: bool,
     /// `--audio-app`: the application whose audio goes with a window (Linux).
@@ -105,7 +107,7 @@ struct Args {
 const USAGE: &str = "usage: host [--port N] [--token T] [--name NAME] [--monitor|--window] \
     [--source NUMBER|TITLE] [--list-sources] [--preset 720p|1080p|1440p|native] [--fps 30|60] \
     [--software] [--bitrate MBIT] [--baseline] [--keyframe-interval SECONDS] [--fixed-profile] \
-    [--no-audio|--system-audio|--audio-app NAME] [--graphics-capture]\n\
+    [--no-audio|--system-audio|--audio-app NAME] [--graphics-capture] [--udp-buffer KB]\n\
     The group token can also come from V6CAST_TOKEN.\n\
     --list-sources (Windows) lists the monitors and windows; --source picks one by its number \
     or a part of a window's title (default: the primary monitor). On Linux the desktop's \
@@ -121,6 +123,7 @@ const USAGE: &str = "usage: host [--port N] [--token T] [--name NAME] [--monitor
     --no-audio sends none.\n\
     --graphics-capture (Windows) captures a monitor with Windows Graphics Capture instead of \
     Desktop Duplication, to compare the two.\n\
+    --udp-buffer sets the UDP socket buffers in KB (default 4096; 0 keeps the system's).\n\
     On Windows a hardware encoder runs with a 1 ms timer period (V6CAST_SYSTEM_TIMER=1 keeps \
     the system's, to compare); each report shows how long Sleep(1) lasts.";
 
@@ -152,6 +155,7 @@ fn parse_args() -> Result<Args, String> {
         fixed_profile: false,
         no_audio: false,
         graphics_capture: false,
+        udp_buffer: None,
         system_audio: false,
         audio_app: None,
     };
@@ -188,6 +192,7 @@ fn parse_args() -> Result<Args, String> {
             "--fixed-profile" => args.fixed_profile = true,
             "--no-audio" => args.no_audio = true,
             "--graphics-capture" => args.graphics_capture = true,
+            "--udp-buffer" => args.udp_buffer = Some(common::udp_buffer(&value()?)?),
             "--system-audio" => args.system_audio = true,
             "--audio-app" => args.audio_app = Some(value()?),
             "-h" | "--help" => return Err(USAGE.into()),
@@ -731,9 +736,13 @@ fn main() -> ExitCode {
         Box::new(AutoEncoders(args.encoder)),
         clock.now(),
     );
+    let mut settings = SessionSettings::default();
+    if let Some(bytes) = args.udp_buffer {
+        settings.transport.socket_buffer = bytes;
+    }
     let host = match HostSession::start_with_audio(
         &config,
-        SessionSettings::default(),
+        settings,
         video,
         Box::new(capture),
         clock,
@@ -750,6 +759,7 @@ fn main() -> ExitCode {
     }
     let bound: SocketAddrV6 = host.local_addr();
     println!("listening on UDP {bound}");
+    println!("{}", common::buffers_line(host.socket_buffers()));
     let mut published = print_address(bound.port());
     println!("{COMMANDS}");
 

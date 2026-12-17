@@ -28,7 +28,7 @@ pub mod tls;
 mod token;
 
 pub use discovery::{EndpointMonitor, PublicEndpoint};
-pub use endpoint::{Client, ClientConfig, Server, ServerConfig, TransportSettings};
+pub use endpoint::{Client, ClientConfig, Server, ServerConfig, SocketBuffers, TransportSettings};
 pub use error::{close_code, NetError, Result};
 pub use fanout::{BroadcastReport, DatagramSink, FanOut, SubscriberId, SubscriberStats};
 pub use session::Session;
