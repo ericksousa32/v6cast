@@ -136,10 +136,12 @@ The log holds no user or computer name.
 - Audio: the system's audio for 4 s, as the host takes it for a monitor (WASAPI loopback of the
   default output device), through the Opus encoder: whether it opens, seconds of audio received
   and the peak level, timestamps always moving forward, and Opus frames, bitrate and encode
-  time. Then whether a window's own audio can be taken (process loopback, tried on
-  `codec_check` itself): Windows 11 and Windows 10 from build 20348 can, Windows 10 22H2 cannot.
-  Keep some sound playing meanwhile; a loopback sends nothing while the device is quiet. No
-  device or application name reaches the log.
+  time. Then whether a window's own audio can be taken: process loopback of `codec_check`
+  itself, which then plays a quiet 440 Hz beep for 1.5 s and checks that the beep comes back
+  through the loopback (a stream that opens but brings silence fails). It is tried from Windows
+  10 version 2004 (build 19041); Microsoft documents it from build 20348, but OBS Studio uses it
+  from 19041 too. Keep some sound playing during the system audio part; a loopback sends nothing
+  while the device is quiet. No device or application name reaches the log.
 - A second DXGI entry for the same card, or a transform listed twice, is checked only once.
 - A summary of every check (OK, WARN, FAIL, INFO) and a verdict per encoder, decoder, capture
   method and audio.
@@ -197,7 +199,8 @@ codec_check.exe --quick   (1080p60 only, about a minute)
 - Audio with `codec_check` on Windows 10 22H2 (a 4-core Xeon virtual machine, sound playing):
   the system loopback opened and delivered 4.01 s of audio in 4.0 s in 10 ms chunks, timestamps
   always moving forward; Opus sent 129 kbit/s for the 128 asked, in 369 us per 10 ms frame
-  (under 4 % of one core). Window audio is not available there (build 19045), as expected.
+  (under 4 % of one core). Window audio was not tried there (build 19045): `codec_check` then
+  required build 20348.
 - A second full `codec_check` in that virtual machine, with the GTX 1060 passed through as its
   only GPU (quick mode, the build of the host-audio change): NVIDIA's encoder MFT passed every
   check (1080p60 p95 8 to 9 ms, Main with CABAC and Baseline). DXVA decoding gave pictures

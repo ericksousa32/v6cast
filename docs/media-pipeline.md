@@ -31,12 +31,14 @@ The `v6cast-media` crate (Linux and Windows) contains these modules:
   v6cast's own sounds and a stream it shows (`AudioCapture::includes_own_output`). A window
   shares only its application's audio when that can be found; otherwise the stream goes on without
   audio and no error is raised. On Windows the window's process and its child processes are
-  captured with process loopback, which needs Windows 11 or Windows 10 build 20348 or later
-  (not Windows 10 22H2). The whole system's audio can be asked for instead, and
+  captured with process loopback, which needs Windows 11 or Windows 10 version 2004 (build
+  19041) or later. Microsoft documents it from build 20348, but OBS Studio uses it from 19041
+  too, so Windows 10 22H2 is tried. The whole system's audio can be asked for instead, and
   `AudioCapture::start_auto` chooses by itself: a window's own audio, or the system's where it
-  cannot be taken apart (an application that plays nothing stays silent). Audio is encoded
-  with Opus (`audio::opus`) in 10 ms frames, and played on the default output device
-  (`audio::playback`: a PipeWire stream on Linux, WASAPI shared mode on Windows).
+  cannot be taken apart or Windows refuses process loopback (an application that plays nothing
+  stays silent). Audio is encoded with Opus (`audio::opus`) in 10 ms frames, and played on the
+  default output device (`audio::playback`: a PipeWire stream on Linux, WASAPI shared mode on
+  Windows).
 
 ## Features
 

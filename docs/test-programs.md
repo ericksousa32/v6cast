@@ -118,9 +118,9 @@ image when a frame is due, so the capture costs CPU for the frames it sends. The
 with the main GPU's Media Foundation encoder, or openh264 if there is none.
 
 A monitor sends the whole system's audio. A window sends its own application's audio (its process
-and the processes it started) on Windows 11 and on Windows 10 build 20348 or later; on
-Windows 10 22H2 and older it is sent without audio unless `--system-audio` asks for the whole
-system's. `--no-audio` sends none.
+and the processes it started) on Windows 11 and on Windows 10 version 2004 or later; on older
+Windows 10, or where Windows refuses it, it is sent without audio (the host prints why) unless
+`--system-audio` asks for the whole system's. `--no-audio` sends none.
 
 The rest works as on Linux: the same lines every 5 seconds, the same commands.
 

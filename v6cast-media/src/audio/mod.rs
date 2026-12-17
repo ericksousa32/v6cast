@@ -31,7 +31,8 @@
 //! On Windows (WASAPI), [`plan_audio_windows`] decides: a window's process is
 //! known from the window ([`window_identity`]), and its audio, with that of
 //! its child processes, is taken by process loopback, which needs Windows 11
-//! or Windows 10 build 20348 or later ([`PROCESS_LOOPBACK_MIN_BUILD`]).
+//! or Windows 10 version 2004 or later ([`PROCESS_LOOPBACK_MIN_BUILD`]).
+//! [`AudioCapture::start_auto`] sends the system's audio where it fails.
 //! Unlike PipeWire, it also catches sound the application starts later.
 //!
 //! Samples are 32-bit float, interleaved stereo at 48 kHz ([`SAMPLE_RATE`],
@@ -66,9 +67,12 @@ pub const SAMPLE_RATE: u32 = 48_000;
 /// Channels of captured audio (interleaved).
 pub const CHANNELS: u32 = 2;
 
-/// The first Windows build with process loopback (Windows 10 build 20348,
-/// that is Windows Server 2022; every Windows 11).
-pub const PROCESS_LOOPBACK_MIN_BUILD: u32 = 20_348;
+/// The first Windows build where process loopback is tried: Windows 10
+/// version 2004 (build 19041), so Windows 10 22H2 has it too. Microsoft's
+/// documentation gives build 20348 (Windows Server 2022), but OBS Studio
+/// uses it from 19041 too. Where it fails all the same, a shared window
+/// sends the system's audio ([`AudioCapture::start_auto`]).
+pub const PROCESS_LOOPBACK_MIN_BUILD: u32 = 19_041;
 
 /// PipeWire `media.class` of an application's playback stream.
 pub const CLASS_APP_OUTPUT: &str = "Stream/Output/Audio";
@@ -117,7 +121,7 @@ pub enum SilentReason {
     /// PipeWire could not be reached or refused the stream.
     PipeWire(String),
     /// A window's own audio needs process loopback, which this Windows
-    /// version lacks (Windows 10 before build 20348).
+    /// version lacks (Windows 10 before version 2004, build 19041).
     NeedsNewerWindows,
     /// Windows audio (WASAPI) refused the stream.
     Wasapi(String),
@@ -145,9 +149,9 @@ impl std::fmt::Display for SilentReason {
                 f.write_str("audio capture is not available in this build or on this platform")
             }
             Self::PipeWire(e) => write!(f, "PipeWire: {e}"),
-            Self::NeedsNewerWindows => f.write_str(
-                "a window's own audio needs Windows 11 or Windows 10 build 20348 or later",
-            ),
+            Self::NeedsNewerWindows => {
+                f.write_str("a window's own audio needs Windows 10 version 2004 or later")
+            }
             Self::Wasapi(e) => write!(f, "Windows audio: {e}"),
         }
     }
@@ -667,6 +671,15 @@ mod tests {
             plan_audio_windows(CaptureSource::Window, Some(&w), Some(20348)),
             AudioPlan::Process { process_id: 4242 }
         );
+        // Windows 10 22H2 and 2004, before the build Microsoft documents.
+        assert_eq!(
+            plan_audio_windows(CaptureSource::Window, Some(&w), Some(19045)),
+            AudioPlan::Process { process_id: 4242 }
+        );
+        assert_eq!(
+            plan_audio_windows(CaptureSource::Window, Some(&w), Some(19041)),
+            AudioPlan::Process { process_id: 4242 }
+        );
         // Unknown build: try, and let Windows refuse.
         assert_eq!(
             plan_audio_windows(CaptureSource::Window, Some(&w), None),
@@ -675,13 +688,17 @@ mod tests {
     }
 
     #[test]
-    fn windows_10_22h2_sends_a_window_without_audio() {
+    fn windows_10_before_2004_sends_a_window_without_its_own_audio() {
         let w = WindowIdentity {
             process_id: Some(4242),
             app_id: None,
         };
         assert_eq!(
-            plan_audio_windows(CaptureSource::Window, Some(&w), Some(19045)),
+            plan_audio_windows(CaptureSource::Window, Some(&w), Some(18363)),
+            AudioPlan::Silent(SilentReason::NeedsNewerWindows)
+        );
+        assert_eq!(
+            plan_audio_windows(CaptureSource::Window, Some(&w), Some(19040)),
             AudioPlan::Silent(SilentReason::NeedsNewerWindows)
         );
         assert_eq!(
@@ -702,7 +719,7 @@ mod tests {
     fn reasons_read_as_sentences() {
         assert_eq!(
             SilentReason::NeedsNewerWindows.to_string(),
-            "a window's own audio needs Windows 11 or Windows 10 build 20348 or later"
+            "a window's own audio needs Windows 10 version 2004 or later"
         );
         assert_eq!(
             SilentReason::Wasapi("x".into()).to_string(),
