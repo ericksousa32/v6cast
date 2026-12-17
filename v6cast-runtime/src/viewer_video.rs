@@ -25,12 +25,14 @@
 //!   forever (a decoder stuck in a driver): after the limit it is left to end
 //!   on its own and [`DecodeThreadError::DidNotStop`] is returned.
 
+use std::collections::BTreeMap;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
+use v6cast_media::codec::h264;
 use v6cast_media::{Backend, VideoDecoder, YuvFrame};
 
 /// Frames buffered between the network and the decoder: a few frames of
@@ -156,6 +158,35 @@ pub struct DecodeStats {
     /// The decoder's backend after the last frame.
     pub backend: Option<Backend>,
     pub last_error: Option<String>,
+    /// Frames decoded without an error, by shape (their NAL units, as
+    /// [`h264::describe_nal_units`] puts them), with how many of them gave no
+    /// picture in their own call: to find what a decoder that holds pictures
+    /// waits for. At most [`MAX_SHAPES`] shapes; the rest count as `other`.
+    pub shapes: BTreeMap<String, ShapeCount>,
+}
+
+/// Most frame shapes counted in [`DecodeStats::shapes`].
+pub const MAX_SHAPES: usize = 24;
+
+/// Frames of one shape, see [`DecodeStats::shapes`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ShapeCount {
+    pub frames: u64,
+    /// Those that gave no picture in their own call.
+    pub held: u64,
+}
+
+impl DecodeStats {
+    fn count_shape(&mut self, shape: String, held: bool) {
+        let key = if self.shapes.len() < MAX_SHAPES || self.shapes.contains_key(&shape) {
+            shape
+        } else {
+            "other".to_string()
+        };
+        let count = self.shapes.entry(key).or_default();
+        count.frames += 1;
+        count.held += u64::from(held);
+    }
 }
 
 /// Why the decode thread did not end cleanly.
@@ -288,6 +319,7 @@ fn run(
         match result {
             Ok(picture) => {
                 broken = false;
+                s.count_shape(h264::describe_nal_units(&frame.data), picture.is_none());
                 let Some(yuv) = picture else {
                     s.pending += 1;
                     continue;
@@ -426,6 +458,32 @@ mod tests {
         drop(tx);
         let stats = thread.join_within(WAIT).unwrap();
         assert_eq!((stats.frames, stats.pictures, stats.pending), (1, 0, 1));
+    }
+
+    #[test]
+    fn frames_are_counted_by_shape() {
+        let (sink, _) = failures();
+        let (thread, tx) = ViewerVideoThread::spawn(Box::new(Fake), sink).unwrap();
+        tx.send(frame(1, true, vec![0xee, 0, 0, 1, 0x41, 7]))
+            .unwrap();
+        tx.send(frame(2, false, vec![1, 8, 8, 0, 0, 1, 0x41, 7]))
+            .unwrap();
+        drop(tx);
+        let stats = thread.join_within(WAIT).unwrap();
+        let p_slice = ShapeCount { frames: 2, held: 1 };
+        assert_eq!(stats.shapes.get("1"), Some(&p_slice));
+    }
+
+    #[test]
+    fn shapes_beyond_the_limit_count_as_other() {
+        let mut s = DecodeStats::default();
+        for n in 0..MAX_SHAPES + 3 {
+            s.count_shape(n.to_string(), false);
+        }
+        s.count_shape("0".into(), true);
+        assert_eq!(s.shapes.len(), MAX_SHAPES + 1);
+        assert_eq!(s.shapes["other"].frames, 3);
+        assert_eq!(s.shapes["0"], ShapeCount { frames: 2, held: 1 });
     }
 
     #[test]

@@ -155,9 +155,12 @@ each frame took to decode (mean, longest, longest keyframe) with the frame sizes
 line counts the frames given to the decoder, the pictures it gave back, the frames that gave no
 picture in their own call (their picture comes with the next frame's and is dropped, so the frame
 rate shown falls), the frames skipped after a decoding error, and the frames the decode queue had
-no room for. On Windows, `V6CAST_DECODE_DRAIN=1` drains the Media Foundation decoder when a frame
-gives no picture, so that the decoder gives the picture it holds (a test; the decoder holds such a
-picture until the next frame, so waiting for it does not help). 60 fps
+no room for. When frames gave no picture, a second line counts the frames by shape (their NAL unit
+types in order, `5x4` for four IDR slices, `n` after a unit that is not a reference) with how many of
+each gave no picture. On Windows, `V6CAST_DECODE_NUDGE=1` sends the Media Foundation decoder an access
+unit delimiter after a frame that gave no picture, so that it knows the picture is whole (a test:
+the decoder sometimes holds a picture until the next frame; waiting does not bring it and draining
+ends the stream). 60 fps
 cannot show evenly on a 144 Hz display (each picture stays 2 or 3 refreshes); a variable
 refresh rate (G-SYNC, FreeSync) or 120 Hz fixes that.
 

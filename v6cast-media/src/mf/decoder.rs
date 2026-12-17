@@ -14,14 +14,14 @@ use windows::Win32::Media::MediaFoundation::{
     CLSID_MSH264DecoderMFT, CODECAPI_AVDecVideoAcceleration_H264, CODECAPI_AVLowLatencyMode,
     ICodecAPI, IMF2DBuffer, IMFDXGIBuffer, IMFMediaType, IMFSample, IMFTransform,
     MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFVideoFormat_H264,
-    MFVideoFormat_NV12, MFVideoInterlace_MixedInterlaceOrProgressive, MFT_MESSAGE_COMMAND_DRAIN,
-    MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-    MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_END_STREAMING,
-    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
-    MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MF_E_NOTACCEPTING,
-    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_E_TRANSFORM_TYPE_NOT_SET,
-    MF_LOW_LATENCY, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
-    MF_MT_SUBTYPE, MF_SA_D3D11_AWARE,
+    MFVideoFormat_NV12, MFVideoInterlace_MixedInterlaceOrProgressive, MFT_MESSAGE_COMMAND_FLUSH,
+    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
+    MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
+    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT,
+    MF_E_TRANSFORM_STREAM_CHANGE, MF_E_TRANSFORM_TYPE_NOT_SET, MF_LOW_LATENCY,
+    MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
+    MF_SA_D3D11_AWARE,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::Variant::VARIANT;
@@ -73,22 +73,24 @@ pub struct DecodeInfo {
     /// Time spent during this call copying pictures to system memory (the
     /// rest of the call is the decoder's own work).
     pub copy: Duration,
-    /// Whether the decoder was drained to get this access unit's picture
-    /// (see [`DRAIN_VARIABLE`]).
-    pub drained: bool,
+    /// Whether an access unit delimiter was sent after the access unit to
+    /// get its picture (see [`NUDGE_VARIABLE`]).
+    pub nudged: bool,
 }
 
-/// `V6CAST_DECODE_DRAIN=1`: when an access unit with a slice gives no picture,
-/// drain the decoder (`MFT_MESSAGE_COMMAND_DRAIN`) so that it gives the
-/// picture it holds. Otherwise that picture comes out with the next access
-/// unit's and is dropped. Waiting does not bring it: the decoder holds it
-/// until the next input.
-pub const DRAIN_VARIABLE: &str = "V6CAST_DECODE_DRAIN";
+/// `V6CAST_DECODE_NUDGE=1`: when an access unit with a slice gives no
+/// picture, send the decoder an access unit delimiter, which starts the next
+/// access unit, so that it knows the picture is whole and gives it. (The
+/// decoder reads a byte stream and finds where a picture ends itself; it
+/// sometimes holds a picture until the next input, and the picture then
+/// comes out with the next one's and is dropped. Waiting does not bring it,
+/// and draining ends the stream: the next P frames are dropped.)
+pub const NUDGE_VARIABLE: &str = "V6CAST_DECODE_NUDGE";
 
-fn drain_from_env() -> bool {
-    let on = std::env::var_os(DRAIN_VARIABLE).is_some_and(|v| v == "1");
+fn nudge_from_env() -> bool {
+    let on = std::env::var_os(NUDGE_VARIABLE).is_some_and(|v| v == "1");
     if on {
-        tracing::info!("draining the decoder when a picture is held ({DRAIN_VARIABLE}=1)");
+        tracing::info!("nudging the decoder when a picture is held ({NUDGE_VARIABLE}=1)");
     }
     on
 }
@@ -179,7 +181,7 @@ struct Core {
     pitch: Option<u32>,
     stride: Option<u32>,
     copy: Duration,
-    drain_held: bool,
+    nudge: bool,
 }
 
 impl Core {
@@ -271,7 +273,7 @@ impl Core {
             pitch: None,
             stride: None,
             copy: Duration::ZERO,
-            drain_held: drain_from_env(),
+            nudge: nudge_from_env(),
         };
         // Some decoders only offer an output type once they have seen the
         // SPS; then the first ProcessOutput asks for it (handled in drain).
@@ -337,44 +339,15 @@ impl Core {
         }
         let before = self.pictures.len();
         self.copy = Duration::ZERO;
-        // SAFETY: the buffer is locked while the access unit is copied in.
-        let sample = unsafe {
-            let buffer = MFCreateMemoryBuffer(au.len().max(1) as u32)
-                .map_err(|e| win_error("MFCreateMemoryBuffer", &e))?;
-            let mut ptr = std::ptr::null_mut();
-            buffer
-                .Lock(&mut ptr, None, None)
-                .map_err(|e| win_error("IMFMediaBuffer::Lock", &e))?;
-            std::ptr::copy_nonoverlapping(au.as_ptr(), ptr, au.len());
-            let _ = buffer.Unlock();
-            buffer
-                .SetCurrentLength(au.len() as u32)
-                .map_err(|e| win_error("SetCurrentLength", &e))?;
-            let sample = MFCreateSample().map_err(|e| win_error("MFCreateSample", &e))?;
-            sample
-                .AddBuffer(&buffer)
-                .map_err(|e| win_error("AddBuffer", &e))?;
-            let _ = sample.SetSampleTime(self.sample_time);
-            let _ = sample.SetSampleDuration(166_666);
-            self.sample_time += 166_666;
-            sample
-        };
-        let mut input = unsafe { self.transform.ProcessInput(0, &sample, 0) };
-        if matches!(&input, Err(e) if e.code() == MF_E_NOTACCEPTING) {
-            self.drain()?;
-            input = unsafe { self.transform.ProcessInput(0, &sample, 0) };
-        }
-        input.map_err(|e| win_error("ProcessInput", &e))?;
+        let time = self.sample_time;
+        let sample = self.sample(au, time)?;
+        self.sample_time += 166_666;
+        self.input(&sample)?;
         self.drain()?;
-        let drained = self.pictures.len() == before && self.drain_held && has_slice(au);
-        if drained {
-            // SAFETY: a plain call on a live object, on the worker thread.
-            unsafe {
-                self.transform
-                    .ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)
-                    .map_err(|e| win_error("ProcessMessage(COMMAND_DRAIN)", &e))?;
-            }
-            // Ends when the decoder asks for more input: the drain is over.
+        let nudged = self.pictures.len() == before && self.nudge && has_slice(au);
+        if nudged {
+            let delimiter = self.sample(&h264::ACCESS_UNIT_DELIMITER, time)?;
+            self.input(&delimiter)?;
             self.drain()?;
         }
         let produced = (self.pictures.len() - before.min(self.pictures.len())) as u32;
@@ -389,9 +362,45 @@ impl Core {
                 surface: self.surface,
                 pitch: self.pitch,
                 copy: self.copy,
-                drained,
+                nudged,
             },
         ))
+    }
+
+    /// A sample holding `data`, stamped `time`.
+    fn sample(&self, data: &[u8], time: i64) -> Result<IMFSample, CodecError> {
+        // SAFETY: the buffer is locked while the data is copied in.
+        unsafe {
+            let buffer = MFCreateMemoryBuffer(data.len().max(1) as u32)
+                .map_err(|e| win_error("MFCreateMemoryBuffer", &e))?;
+            let mut ptr = std::ptr::null_mut();
+            buffer
+                .Lock(&mut ptr, None, None)
+                .map_err(|e| win_error("IMFMediaBuffer::Lock", &e))?;
+            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+            let _ = buffer.Unlock();
+            buffer
+                .SetCurrentLength(data.len() as u32)
+                .map_err(|e| win_error("SetCurrentLength", &e))?;
+            let sample = MFCreateSample().map_err(|e| win_error("MFCreateSample", &e))?;
+            sample
+                .AddBuffer(&buffer)
+                .map_err(|e| win_error("AddBuffer", &e))?;
+            let _ = sample.SetSampleTime(time);
+            let _ = sample.SetSampleDuration(166_666);
+            Ok(sample)
+        }
+    }
+
+    /// Gives the decoder a sample, taking its output first if it is full.
+    fn input(&mut self, sample: &IMFSample) -> Result<(), CodecError> {
+        // SAFETY: plain calls on live objects, on the worker thread.
+        let mut input = unsafe { self.transform.ProcessInput(0, sample, 0) };
+        if matches!(&input, Err(e) if e.code() == MF_E_NOTACCEPTING) {
+            self.drain()?;
+            input = unsafe { self.transform.ProcessInput(0, sample, 0) };
+        }
+        input.map_err(|e| win_error("ProcessInput", &e))
     }
 
     fn drain(&mut self) -> Result<(), CodecError> {

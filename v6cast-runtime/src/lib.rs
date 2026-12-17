@@ -110,5 +110,5 @@ pub use viewer_session::{
     EndReason, ViewerEvent, ViewerReport, ViewerSession, ViewerSettings, ViewerStats,
 };
 pub use viewer_video::{
-    DecodeStats, DecodeThreadError, Picture, Pictures, ReceivedFrame, ViewerVideoThread,
+    DecodeStats, DecodeThreadError, Picture, Pictures, ReceivedFrame, ShapeCount, ViewerVideoThread,
 };
