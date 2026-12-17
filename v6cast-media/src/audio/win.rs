@@ -20,6 +20,7 @@
 //! A loopback stream sends nothing while nothing plays; the encoder treats
 //! that as a gap.
 
+use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
@@ -509,39 +510,61 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for Activation_Impl {
     }
 }
 
-fn open_process(pid: u32) -> Result<IAudioClient, AudioError> {
-    let params = AUDIOCLIENT_ACTIVATION_PARAMS {
-        ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
-        Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
-            ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
-                TargetProcessId: pid,
-                ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+/// The blob of a process loopback activation: the parameters and the
+/// `PROPVARIANT` that points at them.
+///
+/// `PROPVARIANT` clears itself on drop (`PropVariantClear`), which frees a
+/// `VT_BLOB`'s data with `CoTaskMemFree`. These parameters are not allocated
+/// that way, so the variant is never dropped: freeing them corrupted the heap
+/// and Windows ended the process (0xC0000374).
+struct ActivationBlob {
+    // Boxed: the variant points at it, so it must not move. Windows reads
+    // it through the variant.
+    #[allow(dead_code)]
+    params: Box<AUDIOCLIENT_ACTIVATION_PARAMS>,
+    variant: ManuallyDrop<PROPVARIANT>,
+}
+
+impl ActivationBlob {
+    fn new(pid: u32) -> Box<Self> {
+        let params = Box::new(AUDIOCLIENT_ACTIVATION_PARAMS {
+            ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+            Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+                ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+                    TargetProcessId: pid,
+                    ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+                },
             },
-        },
-    };
-    let mut variant = PROPVARIANT::default();
-    // SAFETY: fills the VT_BLOB arm of a zeroed PROPVARIANT. The blob points
-    // at `params`, which outlives the activation; PROPVARIANT has no Drop, so
-    // nothing tries to free it.
-    unsafe {
-        let inner = &mut variant.Anonymous.Anonymous;
-        inner.vt = VT_BLOB;
-        inner.Anonymous.blob = BLOB {
-            cbSize: std::mem::size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
-            pBlobData: (&params as *const AUDIOCLIENT_ACTIVATION_PARAMS)
-                .cast_mut()
-                .cast(),
-        };
+        });
+        let mut variant = ManuallyDrop::new(PROPVARIANT::default());
+        // SAFETY: fills the VT_BLOB arm of a zeroed PROPVARIANT. The blob
+        // points at the boxed parameters, which live as long as the variant.
+        unsafe {
+            let inner = &mut variant.Anonymous.Anonymous;
+            inner.vt = VT_BLOB;
+            inner.Anonymous.blob = BLOB {
+                cbSize: std::mem::size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
+                pBlobData: (&*params as *const AUDIOCLIENT_ACTIVATION_PARAMS)
+                    .cast_mut()
+                    .cast(),
+            };
+        }
+        Box::new(Self { params, variant })
     }
+}
+
+fn open_process(pid: u32) -> Result<IAudioClient, AudioError> {
+    let blob = ActivationBlob::new(pid);
     let state = Arc::new((Mutex::new(false), Condvar::new()));
     let handler: IActivateAudioInterfaceCompletionHandler = Activation(Arc::clone(&state)).into();
-    // SAFETY: the variant and the handler stay alive until the activation
-    // completes or times out (waited for below).
+    // SAFETY: the blob stays alive until the activation completes, and is
+    // leaked if it does not (below); Windows holds its own reference to the
+    // handler.
     let operation = unsafe {
         ActivateAudioInterfaceAsync(
             VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
             &IAudioClient::IID,
-            Some(&variant),
+            Some(&*blob.variant),
             &handler,
         )
     }
@@ -553,6 +576,9 @@ fn open_process(pid: u32) -> Result<IAudioClient, AudioError> {
             .wait_timeout_while(guard, ACTIVATE_TIMEOUT, |done| !*done)
             .unwrap_or_else(|e| e.into_inner());
         if !*guard {
+            // Windows may still read the parameters: a few bytes are kept
+            // for good rather than freed under it.
+            std::mem::forget(blob);
             return Err(AudioError::Wasapi(
                 "process loopback did not activate".into(),
             ));
@@ -623,6 +649,24 @@ mod tests {
     #[test]
     fn a_window_that_is_gone_has_no_process() {
         assert_eq!(window_process(SourceId(0)), None);
+    }
+
+    /// Process loopback of this test's own process opens, or fails cleanly
+    /// where Windows lacks it, and does not take the process down: the
+    /// activation's parameters were once freed as if Windows had allocated
+    /// them, which corrupted the heap.
+    #[test]
+    fn process_loopback_opens_or_fails_without_corrupting_the_heap() {
+        let _com = ComThread::init();
+        for _ in 0..3 {
+            match open_process(std::process::id()) {
+                Ok(client) => drop(client),
+                Err(e) => assert!(matches!(e, AudioError::Wasapi(_)), "{e}"),
+            }
+        }
+        // A heap that was corrupted usually fails on the next allocations.
+        let filler: Vec<Vec<u8>> = (0..1000).map(|i| vec![0u8; 16 + i % 64]).collect();
+        assert_eq!(filler.len(), 1000);
     }
 
     /// On a machine with an output device the system loopback opens; on one
