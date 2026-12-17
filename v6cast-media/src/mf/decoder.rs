@@ -73,26 +73,9 @@ pub struct DecodeInfo {
     /// Time spent during this call copying pictures to system memory (the
     /// rest of the call is the decoder's own work).
     pub copy: Duration,
-    /// Whether an access unit delimiter was sent after the access unit to
-    /// get its picture (see [`NUDGE_VARIABLE`]).
+    /// Whether the access unit gave no picture at once and an access unit
+    /// delimiter was sent after it (see `Core::decode`).
     pub nudged: bool,
-}
-
-/// `V6CAST_DECODE_NUDGE=1`: when an access unit with a slice gives no
-/// picture, send the decoder an access unit delimiter, which starts the next
-/// access unit, so that it knows the picture is whole and gives it. (The
-/// decoder reads a byte stream and finds where a picture ends itself; it
-/// sometimes holds a picture until the next input, and the picture then
-/// comes out with the next one's and is dropped. Waiting does not bring it,
-/// and draining ends the stream: the next P frames are dropped.)
-pub const NUDGE_VARIABLE: &str = "V6CAST_DECODE_NUDGE";
-
-fn nudge_from_env() -> bool {
-    let on = std::env::var_os(NUDGE_VARIABLE).is_some_and(|v| v == "1");
-    if on {
-        tracing::info!("nudging the decoder when a picture is held ({NUDGE_VARIABLE}=1)");
-    }
-    on
 }
 
 enum Job {
@@ -181,7 +164,6 @@ struct Core {
     pitch: Option<u32>,
     stride: Option<u32>,
     copy: Duration,
-    nudge: bool,
 }
 
 impl Core {
@@ -273,7 +255,6 @@ impl Core {
             pitch: None,
             stride: None,
             copy: Duration::ZERO,
-            nudge: nudge_from_env(),
         };
         // Some decoders only offer an output type once they have seen the
         // SPS; then the first ProcessOutput asks for it (handled in drain).
@@ -344,7 +325,16 @@ impl Core {
         self.sample_time += 166_666;
         self.input(&sample)?;
         self.drain()?;
-        let nudged = self.pictures.len() == before && self.nudge && has_slice(au);
+        // The decoder reads a byte stream and finds where a picture ends
+        // itself. After an access unit that ends in filler data (NAL type 12,
+        // which AMD's encoder adds in CBR mode) it sometimes holds the
+        // picture until the next access unit starts; the picture then comes
+        // out with the next one's and only the newer is kept, so about one
+        // frame in five was lost. An access unit delimiter starts the next
+        // access unit and brings the picture out now. (Waiting does not
+        // bring it, and draining ends the stream: the P frames after it are
+        // dropped up to the next IDR.)
+        let nudged = self.pictures.len() == before && has_slice(au);
         if nudged {
             let delimiter = self.sample(&h264::ACCESS_UNIT_DELIMITER, time)?;
             self.input(&delimiter)?;

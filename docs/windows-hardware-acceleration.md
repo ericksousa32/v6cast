@@ -71,10 +71,18 @@ NVIDIA GeForce RTX 3060.
   for a 1 ms timer period, kept while it has no visible window (Windows 11 may otherwise ignore
   the request for a console program or a minimized or covered app; Windows 10 always honours
   it). With the default 15.6 ms period, AMD's encoder (RX 9060 XT, Windows 11) took about 30 ms
-  a frame instead of about 7 ms, so 1080p60 fell to 32 fps, and its DXVA decoder took up to
-  about 35 ms a picture. `V6CAST_SYSTEM_TIMER=1` keeps the system's period, to compare.
+  a frame instead of about 7 ms, so 1080p60 fell to 32 fps. The DXVA decoder gets the same
+  period, as it may wait on the same timers; that it needs it is not measured.
+  `V6CAST_SYSTEM_TIMER=1` keeps the system's period, to compare.
 - **`MfDecoder`**: Microsoft's H.264 decoder MFT, with DXVA on a chosen adapter or in software,
-  low-latency mode, NV12 read back and cropped to the SPS size.
+  low-latency mode, NV12 read back and cropped to the SPS size. The decoder finds where a picture
+  ends in the byte stream itself: after a frame that ends in filler data (which AMD's encoder adds
+  in CBR mode) it sometimes held the picture until the next frame came, which then dropped it, so
+  a 60 fps stream from the RX 9060 XT showed about 45 to 50 fps. When a frame gives no picture
+  the decoder is sent an access unit delimiter, which starts the next access unit and brings the
+  picture out at once (all 7506 pictures of a 2-minute 1080p60 test, 16.7 ms apart). Waiting
+  does not bring the picture, and draining the decoder ends the stream (it then drops P frames
+  up to the next IDR).
 - Not done: no direct NVENC/AMF/Quick Sync SDKs (Media Foundation reaches the same hardware
   through the vendors' MFTs). Capture is in `v6cast_media::capture` (its Windows part also uses
   `unsafe` code).
