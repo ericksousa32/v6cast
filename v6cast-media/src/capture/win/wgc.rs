@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use windows::core::{IInspectable, Interface, HSTRING};
 use windows::Foundation::Metadata::ApiInformation;
-use windows::Foundation::TypedEventHandler;
+use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Graphics::Capture::{
     Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureAccess,
     GraphicsCaptureAccessKind, GraphicsCaptureItem, GraphicsCaptureSession,
@@ -52,13 +52,19 @@ use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemIntero
 use windows::Win32::UI::WindowsAndMessaging::{IsWindow, IsWindowVisible};
 
 use super::{bgra, read_mapped, win_error, Ready, Sink, Staging};
-use crate::capture::{CaptureError, CaptureInfo};
+use crate::capture::{CaptureError, CaptureInfo, FrameInterval};
 use crate::scale::Resolution;
 
 pub(super) const METHOD: &str = "Windows Graphics Capture";
 
 /// Buffers in the frame pool.
 const BUFFERS: i32 = 2;
+
+/// The shortest time between two frames asked of Windows. Windows 11 24H2
+/// has the setting, and with its default a window playing a 60 fps video on
+/// a 75 Hz monitor came at about 37 frames a second (every other refresh).
+/// The capture paces frames to the stream's rate itself.
+const FRAME_INTERVAL: Duration = Duration::from_millis(1);
 const FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
 
 pub(super) enum Target {
@@ -187,6 +193,29 @@ fn turn_border_off(session: &GraphicsCaptureSession) -> bool {
     }
 }
 
+/// Asks Windows for frames as often as [`FRAME_INTERVAL`]; `None` where
+/// Windows has no such setting (before Windows 11 24H2).
+fn shorten_frame_interval(session: &GraphicsCaptureSession) -> Option<FrameInterval> {
+    let duration = |t: TimeSpan| Duration::from_nanos(u64::try_from(t.Duration).unwrap_or(0) * 100);
+    let default = duration(session.MinUpdateInterval().ok()?);
+    let asked = TimeSpan {
+        Duration: i64::try_from(FRAME_INTERVAL.as_nanos() / 100).unwrap_or(i64::MAX),
+    };
+    if let Err(e) = session.SetMinUpdateInterval(asked) {
+        tracing::info!(
+            "cannot shorten the frame interval: {}",
+            crate::mf::describe(&e)
+        );
+    }
+    let now = session.MinUpdateInterval().map_or(default, duration);
+    tracing::info!(
+        "frame interval: Windows' default {:.1} ms, now {:.1} ms",
+        default.as_secs_f64() * 1000.0,
+        now.as_secs_f64() * 1000.0
+    );
+    Some(FrameInterval { default, now })
+}
+
 fn resolution(size: SizeInt32) -> Option<Resolution> {
     let w = u32::try_from(size.Width).ok().filter(|&w| w > 0)?;
     let h = u32::try_from(size.Height).ok().filter(|&h| h > 0)?;
@@ -223,6 +252,7 @@ pub(super) fn run(
         tracing::warn!("this Windows version always captures the pointer");
     }
     let border_off = turn_border_off(&session);
+    let frame_interval = shorten_frame_interval(&session);
 
     let (signal, arrived) = mpsc::sync_channel::<()>(1);
     pool.FrameArrived(
@@ -247,6 +277,7 @@ pub(super) fn run(
 
     info.method = METHOD;
     info.border = Some(!border_off);
+    info.frame_interval = frame_interval;
     info.size = resolution(pool_size).or(info.size);
     if ready.send(Ok(info)).is_err() {
         return Ok(());

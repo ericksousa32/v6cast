@@ -67,14 +67,27 @@ NVIDIA GeForce RTX 3060.
   device manager, or from Direct3D 11 textures. CBR, low-latency mode, no B-frames, Main (CABAC
   asked) or Baseline, IDR on request (never two in a row, as on VA-API), bitrate change while
   running. The SPS/PPS are put in front of an IDR when the encoder leaves them out.
-- **Timer period**: while a hardware encoder is open the process asks Windows for a 1 ms timer
-  period, kept while it has no visible window (Windows 11 may otherwise ignore the request for
-  a console program or a minimized or covered app; Windows 10 always honours it). With the
-  default 15.6 ms period, AMD's encoder (RX 9060 XT, Windows 11) took about 30 ms a frame
-  instead of about 7 ms, so 1080p60 fell to 32 fps. `V6CAST_SYSTEM_TIMER=1` keeps the system's
-  period, to compare.
+- **Timer period**: while a hardware encoder or a DXVA decoder is open the process asks Windows
+  for a 1 ms timer period, kept while it has no visible window (Windows 11 may otherwise ignore
+  the request for a console program or a minimized or covered app; Windows 10 always honours
+  it). With the default 15.6 ms period, AMD's encoder (RX 9060 XT, Windows 11) took about 30 ms
+  a frame instead of about 7 ms, so 1080p60 fell to 32 fps. The period is the whole process's,
+  so in the viewer it also paces the window. Watching a 1080p60 stream through the DXVA decoder
+  with the system's period, the pictures were shown with a 3 to 6 ms spread and a gap of 70 to
+  95 ms every few seconds (2 to 3 ms and about 27 ms with 1 ms), and decoding took 6 to 12 ms a
+  frame for stretches of several seconds instead of 4.5 ms. Decoding with openh264
+  (`--software`) keeps the system's period: it keeps up (5 to 12 ms a frame, no frame lost) and
+  its pictures show with the same gaps. `V6CAST_SYSTEM_TIMER=1` keeps the system's period, to
+  compare.
 - **`MfDecoder`**: Microsoft's H.264 decoder MFT, with DXVA on a chosen adapter or in software,
-  low-latency mode, NV12 read back and cropped to the SPS size.
+  low-latency mode, NV12 read back and cropped to the SPS size. The decoder finds where a picture
+  ends in the byte stream itself: after a frame that ends in filler data (which AMD's encoder adds
+  in CBR mode) it sometimes held the picture until the next frame came, which then dropped it, so
+  a 60 fps stream from the RX 9060 XT showed about 45 to 50 fps. When a frame gives no picture
+  the decoder is sent an access unit delimiter, which starts the next access unit and brings the
+  picture out at once (all 7506 pictures of a 2-minute 1080p60 test, 16.7 ms apart). Waiting
+  does not bring the picture, and draining the decoder ends the stream (it then drops P frames
+  up to the next IDR).
 - Not done: no direct NVENC/AMF/Quick Sync SDKs (Media Foundation reaches the same hardware
   through the vendors' MFTs). Capture is in `v6cast_media::capture` (its Windows part also uses
   `unsafe` code).

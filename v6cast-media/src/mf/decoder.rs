@@ -73,6 +73,9 @@ pub struct DecodeInfo {
     /// Time spent during this call copying pictures to system memory (the
     /// rest of the call is the decoder's own work).
     pub copy: Duration,
+    /// Whether the access unit gave no picture at once and an access unit
+    /// delimiter was sent after it (see `Core::decode`).
+    pub nudged: bool,
 }
 
 enum Job {
@@ -91,6 +94,11 @@ impl MfDecoder {
     pub fn open(options: &MfDecoderOptions) -> Result<Self, CodecError> {
         let opts = options.clone();
         let (worker, setup) = Worker::spawn("v6cast-mf-decoder", move |ready, jobs, replies| {
+            // A 1 ms timer period while DXVA decodes: with the system's
+            // 15.6 ms, decoding slowed for seconds at a time and, as the
+            // period is the whole process's, the viewer's window showed
+            // pictures unevenly (gaps of 70 to 95 ms at 60 fps).
+            let _timer = opts.adapter.is_some().then(super::timer::FineTimer::new);
             let _mf = match MfThread::start() {
                 Ok(m) => m,
                 Err(e) => {
@@ -314,35 +322,26 @@ impl Core {
         }
         let before = self.pictures.len();
         self.copy = Duration::ZERO;
-        // SAFETY: the buffer is locked while the access unit is copied in.
-        let sample = unsafe {
-            let buffer = MFCreateMemoryBuffer(au.len().max(1) as u32)
-                .map_err(|e| win_error("MFCreateMemoryBuffer", &e))?;
-            let mut ptr = std::ptr::null_mut();
-            buffer
-                .Lock(&mut ptr, None, None)
-                .map_err(|e| win_error("IMFMediaBuffer::Lock", &e))?;
-            std::ptr::copy_nonoverlapping(au.as_ptr(), ptr, au.len());
-            let _ = buffer.Unlock();
-            buffer
-                .SetCurrentLength(au.len() as u32)
-                .map_err(|e| win_error("SetCurrentLength", &e))?;
-            let sample = MFCreateSample().map_err(|e| win_error("MFCreateSample", &e))?;
-            sample
-                .AddBuffer(&buffer)
-                .map_err(|e| win_error("AddBuffer", &e))?;
-            let _ = sample.SetSampleTime(self.sample_time);
-            let _ = sample.SetSampleDuration(166_666);
-            self.sample_time += 166_666;
-            sample
-        };
-        let mut input = unsafe { self.transform.ProcessInput(0, &sample, 0) };
-        if matches!(&input, Err(e) if e.code() == MF_E_NOTACCEPTING) {
-            self.drain()?;
-            input = unsafe { self.transform.ProcessInput(0, &sample, 0) };
-        }
-        input.map_err(|e| win_error("ProcessInput", &e))?;
+        let time = self.sample_time;
+        let sample = self.sample(au, time)?;
+        self.sample_time += 166_666;
+        self.input(&sample)?;
         self.drain()?;
+        // The decoder reads a byte stream and finds where a picture ends
+        // itself. After an access unit that ends in filler data (NAL type 12,
+        // which AMD's encoder adds in CBR mode) it sometimes holds the
+        // picture until the next access unit starts; the picture then comes
+        // out with the next one's and only the newer is kept, so about one
+        // frame in five was lost. An access unit delimiter starts the next
+        // access unit and brings the picture out now. (Waiting does not
+        // bring it, and draining ends the stream: the P frames after it are
+        // dropped up to the next IDR.)
+        let nudged = self.pictures.len() == before && has_slice(au);
+        if nudged {
+            let delimiter = self.sample(&h264::ACCESS_UNIT_DELIMITER, time)?;
+            self.input(&delimiter)?;
+            self.drain()?;
+        }
         let produced = (self.pictures.len() - before.min(self.pictures.len())) as u32;
         let newest = self.pictures.pop_back();
         self.pictures.clear();
@@ -355,8 +354,45 @@ impl Core {
                 surface: self.surface,
                 pitch: self.pitch,
                 copy: self.copy,
+                nudged,
             },
         ))
+    }
+
+    /// A sample holding `data`, stamped `time`.
+    fn sample(&self, data: &[u8], time: i64) -> Result<IMFSample, CodecError> {
+        // SAFETY: the buffer is locked while the data is copied in.
+        unsafe {
+            let buffer = MFCreateMemoryBuffer(data.len().max(1) as u32)
+                .map_err(|e| win_error("MFCreateMemoryBuffer", &e))?;
+            let mut ptr = std::ptr::null_mut();
+            buffer
+                .Lock(&mut ptr, None, None)
+                .map_err(|e| win_error("IMFMediaBuffer::Lock", &e))?;
+            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+            let _ = buffer.Unlock();
+            buffer
+                .SetCurrentLength(data.len() as u32)
+                .map_err(|e| win_error("SetCurrentLength", &e))?;
+            let sample = MFCreateSample().map_err(|e| win_error("MFCreateSample", &e))?;
+            sample
+                .AddBuffer(&buffer)
+                .map_err(|e| win_error("AddBuffer", &e))?;
+            let _ = sample.SetSampleTime(time);
+            let _ = sample.SetSampleDuration(166_666);
+            Ok(sample)
+        }
+    }
+
+    /// Gives the decoder a sample, taking its output first if it is full.
+    fn input(&mut self, sample: &IMFSample) -> Result<(), CodecError> {
+        // SAFETY: plain calls on live objects, on the worker thread.
+        let mut input = unsafe { self.transform.ProcessInput(0, sample, 0) };
+        if matches!(&input, Err(e) if e.code() == MF_E_NOTACCEPTING) {
+            self.drain()?;
+            input = unsafe { self.transform.ProcessInput(0, sample, 0) };
+        }
+        input.map_err(|e| win_error("ProcessInput", &e))
     }
 
     fn drain(&mut self) -> Result<(), CodecError> {
@@ -490,6 +526,14 @@ impl Core {
             }
         }
     }
+}
+
+/// Whether the access unit holds a coded slice (NAL types 1 to 5), which
+/// should give a picture.
+fn has_slice(au: &[u8]) -> bool {
+    h264::nal_unit_types(au)
+        .iter()
+        .any(|t| (1..=h264::NAL_IDR).contains(t))
 }
 
 impl Drop for Core {

@@ -160,6 +160,19 @@ pub struct CaptureInfo {
     /// Why the method is not the usual one for this source, for example
     /// Desktop Duplication's error before Windows Graphics Capture took over.
     pub fallback_reason: Option<String>,
+    /// Windows Graphics Capture on Windows 11 24H2 and later: the shortest
+    /// time Windows leaves between two frames, before and after the capture
+    /// asked for less.
+    pub frame_interval: Option<FrameInterval>,
+}
+
+/// The shortest time Windows Graphics Capture leaves between two frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameInterval {
+    /// Windows' default.
+    pub default: Duration,
+    /// What it is now: shorter when Windows took the capture's request.
+    pub now: Duration,
 }
 
 /// Identifies a monitor or a window of [`list_sources`] for the lifetime of

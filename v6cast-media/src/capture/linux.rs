@@ -223,6 +223,7 @@ fn capture_thread(
             size,
             border: None,
             fallback_reason: None,
+            frame_interval: None,
         };
         Ok::<_, CaptureError>((session, info, fd))
     });

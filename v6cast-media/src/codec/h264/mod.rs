@@ -10,23 +10,62 @@ pub const NAL_IDR: u8 = 5;
 pub const NAL_SPS: u8 = 7;
 /// NAL unit type of a picture parameter set.
 pub const NAL_PPS: u8 = 8;
+/// NAL unit type of an access unit delimiter.
+pub const NAL_AUD: u8 = 9;
 
-/// NAL unit types in an Annex B buffer, in order. Accepts 3- and 4-byte start
-/// codes and ignores bytes before the first start code.
-pub fn nal_unit_types(annex_b: &[u8]) -> Vec<u8> {
-    let mut types = Vec::new();
+/// An access unit delimiter that allows any slice type
+/// (`primary_pic_type` 7), with a 4-byte start code.
+pub const ACCESS_UNIT_DELIMITER: [u8; 6] = [0, 0, 0, 1, NAL_AUD, 0xf0];
+
+/// NAL unit header bytes in an Annex B buffer, in order. Accepts 3- and
+/// 4-byte start codes and ignores bytes before the first start code.
+pub fn nal_headers(annex_b: &[u8]) -> Vec<u8> {
+    let mut headers = Vec::new();
     let mut i = 0;
     while i + 3 <= annex_b.len() {
         if annex_b[i] == 0 && annex_b[i + 1] == 0 && annex_b[i + 2] == 1 {
             if let Some(&header) = annex_b.get(i + 3) {
-                types.push(header & 0x1f);
+                headers.push(header);
             }
             i += 3;
         } else {
             i += 1;
         }
     }
-    types
+    headers
+}
+
+/// NAL unit types in an Annex B buffer, in order (see [`nal_headers`]).
+pub fn nal_unit_types(annex_b: &[u8]) -> Vec<u8> {
+    nal_headers(annex_b).iter().map(|h| h & 0x1f).collect()
+}
+
+/// The NAL units of an access unit in a few characters, for diagnostics:
+/// their types in order, a run of one type as `TYPExCOUNT`, and `n` after a
+/// type whose `nal_ref_idc` is 0 (`"9 7 8 5x2"`, `"1n 12"`).
+pub fn describe_nal_units(annex_b: &[u8]) -> String {
+    let mut parts: Vec<(String, usize)> = Vec::new();
+    for header in nal_headers(annex_b) {
+        let mut name = (header & 0x1f).to_string();
+        if header & 0x60 == 0 {
+            name.push('n');
+        }
+        match parts.last_mut() {
+            Some((last, count)) if *last == name => *count += 1,
+            _ => parts.push((name, 1)),
+        }
+    }
+    parts
+        .into_iter()
+        .map(|(name, count)| {
+            if count > 1 {
+                format!("{name}x{count}")
+            } else {
+                name
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// True when the access unit contains an IDR slice.
@@ -462,6 +501,22 @@ mod tests {
         assert!(nal_unit_types(&[]).is_empty());
         assert!(nal_unit_types(&[0, 0, 1]).is_empty()); // start code, no header
         assert!(nal_unit_types(&[9, 9, 9, 9]).is_empty());
+    }
+
+    #[test]
+    fn access_units_are_described_in_a_few_characters() {
+        let idr = [
+            0, 0, 0, 1, 0x09, 0xf0, // AUD (nal_ref_idc 0)
+            0, 0, 0, 1, 0x67, 1, // SPS
+            0, 0, 1, 0x68, 2, // PPS
+            0, 0, 1, 0x65, 3, // IDR slice
+            0, 0, 1, 0x65, 4, // IDR slice
+        ];
+        assert_eq!(describe_nal_units(&idr), "9n 7 8 5x2");
+        let p = [0, 0, 1, 0x41, 5, 0, 0, 1, 0x01, 6, 0, 0, 1, 0x0c, 0xff];
+        assert_eq!(describe_nal_units(&p), "1 1n 12n");
+        assert_eq!(describe_nal_units(&[]), "");
+        assert_eq!(nal_headers(&ACCESS_UNIT_DELIMITER), vec![0x09]);
     }
 
     #[test]

@@ -1,10 +1,12 @@
-//! Windows' timer period while a Media Foundation encoder runs.
+//! Windows' timer period while a Media Foundation hardware encoder or DXVA
+//! decoder runs.
 //!
 //! Windows' default timer ticks every 15.6 ms, and a short wait in a
 //! process that asks for nothing finer lasts up to a whole tick. AMD's
 //! hardware encoder waits like that inside its driver: on Windows 11 with an
 //! RX 9060 XT it took about 30 ms a frame (two ticks) instead of about 7 ms,
-//! so 1080p60 fell to 32 fps. Since Windows 10 2004 each process must ask
+//! so 1080p60 fell to 32 fps. A viewer's DXVA decoder on the same machine
+//! took up to about 35 ms a picture too. Since Windows 10 2004 each process must ask
 //! for a finer period itself, and Windows 11 may ignore the request while
 //! the process has no visible window (a console program, a minimized or
 //! covered app) unless the process opts out of that power saving.
@@ -53,7 +55,8 @@ impl FineTimer {
                 return Self { holds: false };
             }
             tracing::info!(
-                "1 ms timer period while the encoder runs (kept without a window: {})",
+                "1 ms timer period while the hardware encoder or decoder runs \
+                 (kept without a window: {})",
                 if kept { "yes" } else { "no" }
             );
         }

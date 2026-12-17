@@ -171,6 +171,7 @@ fn capture_thread(
         size: target.size,
         border: None,
         fallback_reason: None,
+        frame_interval: None,
     };
     let result = match target.kind {
         CaptureSource::Monitor if force_wgc => wgc::run(

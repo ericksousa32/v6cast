@@ -151,7 +151,14 @@ decides: it sees the request and can type it). The title shows the stream size, 
 shown per second, the round trip, the bitrate and the decoder; the terminal adds the losses
 and keyframe requests every 5 seconds, and the pace: the interval between pictures as they
 arrive and as they are shown (mean, spread, worst), the display's refresh rate, and how long
-each frame took to decode (mean, longest, longest keyframe) with the frame sizes. 60 fps
+each frame took to decode (mean, longest, longest keyframe) with the frame sizes and, on Windows,
+how long `Sleep(1)` lasts (about 1 ms with the DXVA decoder, about 15 ms with openh264). A `decoder:`
+line counts the frames given to the decoder, the pictures it gave back, the frames that gave no
+picture in their own call (their picture comes with the next frame's and is dropped, so the frame
+rate shown falls), the frames skipped after a decoding error, and the frames the decode queue had
+no room for. When frames gave no picture, a second line counts the frames by shape (their NAL unit
+types in order, `5x4` for four IDR slices, `n` after a unit that is not a reference) with how many of
+each gave no picture. 60 fps
 cannot show evenly on a 144 Hz display (each picture stays 2 or 3 refreshes); a variable
 refresh rate (G-SYNC, FreeSync) or 120 Hz fixes that.
 

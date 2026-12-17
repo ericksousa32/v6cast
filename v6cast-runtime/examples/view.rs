@@ -283,6 +283,38 @@ impl Decodes {
     }
 }
 
+/// The most common frame shapes since the start, with how many of each gave
+/// no picture in their own call: `frame shapes (held/all): 1x4 12n 40/900, ...`.
+fn shapes_text(shapes: &std::collections::BTreeMap<String, v6cast_runtime::ShapeCount>) -> String {
+    let mut list: Vec<_> = shapes.iter().collect();
+    list.sort_by_key(|(_, c)| std::cmp::Reverse(c.frames));
+    let parts: Vec<String> = list
+        .iter()
+        .take(6)
+        .map(|(shape, c)| {
+            let shape = if shape.is_empty() {
+                "-"
+            } else {
+                shape.as_str()
+            };
+            format!("{shape} {}/{}", c.held, c.frames)
+        })
+        .collect();
+    format!("frame shapes (held/all): {}", parts.join(", "))
+}
+
+/// How long `Sleep(1)` lasts now (Windows), for the decode line.
+#[cfg(windows)]
+fn timer_text() -> String {
+    let lasts = v6cast_media::mf::timer::sleep_1ms_lasts();
+    format!("; Sleep(1) lasts {:.1} ms", lasts.as_secs_f64() * 1000.0)
+}
+
+#[cfg(not(windows))]
+fn timer_text() -> String {
+    String::new()
+}
+
 /// Intervals between events since the last [`Pace::take`]: mean, spread
 /// and worst. Even motion has the spread near zero.
 #[derive(Default)]
@@ -501,7 +533,7 @@ impl App {
             self.arrived.take(),
             self.presented.take()
         );
-        println!("  {}", self.decodes.take());
+        println!("  {}{}", self.decodes.take(), timer_text());
         if let Some(viewer) = &self.viewer {
             let s = viewer.stats();
             println!(
@@ -513,6 +545,18 @@ impl App {
                 s.decode.errors,
                 viewer.pictures().replaced(),
             );
+            println!(
+                "decoder: {} frames in, {} pictures out, {} without a picture, {} skipped; \
+                 {} queue drops",
+                s.decode.frames,
+                s.decode.pictures,
+                s.decode.pending,
+                s.decode.skipped,
+                s.queue_drops,
+            );
+            if s.decode.pending > 0 {
+                println!("  {}", shapes_text(&s.decode.shapes));
+            }
             let a = s.audio;
             if a.packets > 0 {
                 println!(

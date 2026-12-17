@@ -161,6 +161,10 @@ view --test-pattern
 | `--udp-buffer KB` | UDP socket buffers to ask for, in KB (0 keeps the system's), to compare | `4096` |
 | `--help` | Prints the usage | - |
 
+On Windows the DXVA decoder runs with a 1 ms timer period, which also paces the window;
+openh264 keeps the system's. `V6CAST_SYSTEM_TIMER=1` keeps the system's period, to compare (see
+[Windows hardware acceleration](windows-hardware-acceleration.md#3-the-media-foundation-backend)).
+
 When it joins, the viewer prints what audio the host sends (`audio: Opus 128 kbit/s, 2 channels,
 10 ms frames`) or why it sends none, then `audio plays through PipeWire` (or `WASAPI`), or why it
 cannot be played. A host on the same machine (its address is `[::1]` or one of this machine's)
