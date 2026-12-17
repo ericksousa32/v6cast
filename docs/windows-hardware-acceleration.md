@@ -71,9 +71,14 @@ NVIDIA GeForce RTX 3060.
   for a 1 ms timer period, kept while it has no visible window (Windows 11 may otherwise ignore
   the request for a console program or a minimized or covered app; Windows 10 always honours
   it). With the default 15.6 ms period, AMD's encoder (RX 9060 XT, Windows 11) took about 30 ms
-  a frame instead of about 7 ms, so 1080p60 fell to 32 fps. The DXVA decoder gets the same
-  period, as it may wait on the same timers; that it needs it is not measured.
-  `V6CAST_SYSTEM_TIMER=1` keeps the system's period, to compare.
+  a frame instead of about 7 ms, so 1080p60 fell to 32 fps. The period is the whole process's,
+  so in the viewer it also paces the window. Watching a 1080p60 stream through the DXVA decoder
+  with the system's period, the pictures were shown with a 3 to 6 ms spread and a gap of 70 to
+  95 ms every few seconds (2 to 3 ms and about 27 ms with 1 ms), and decoding took 6 to 12 ms a
+  frame for stretches of several seconds instead of 4.5 ms. Decoding with openh264
+  (`--software`) keeps the system's period: it keeps up (5 to 12 ms a frame, no frame lost) and
+  its pictures show with the same gaps. `V6CAST_SYSTEM_TIMER=1` keeps the system's period, to
+  compare.
 - **`MfDecoder`**: Microsoft's H.264 decoder MFT, with DXVA on a chosen adapter or in software,
   low-latency mode, NV12 read back and cropped to the SPS size. The decoder finds where a picture
   ends in the byte stream itself: after a frame that ends in filler data (which AMD's encoder adds

@@ -94,8 +94,10 @@ impl MfDecoder {
     pub fn open(options: &MfDecoderOptions) -> Result<Self, CodecError> {
         let opts = options.clone();
         let (worker, setup) = Worker::spawn("v6cast-mf-decoder", move |ready, jobs, replies| {
-            // DXVA decoding waits on Windows' timer like the hardware
-            // encoders do.
+            // A 1 ms timer period while DXVA decodes: with the system's
+            // 15.6 ms, decoding slowed for seconds at a time and, as the
+            // period is the whole process's, the viewer's window showed
+            // pictures unevenly (gaps of 70 to 95 ms at 60 fps).
             let _timer = opts.adapter.is_some().then(super::timer::FineTimer::new);
             let _mf = match MfThread::start() {
                 Ok(m) => m,

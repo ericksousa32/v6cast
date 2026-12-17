@@ -151,7 +151,8 @@ decides: it sees the request and can type it). The title shows the stream size, 
 shown per second, the round trip, the bitrate and the decoder; the terminal adds the losses
 and keyframe requests every 5 seconds, and the pace: the interval between pictures as they
 arrive and as they are shown (mean, spread, worst), the display's refresh rate, and how long
-each frame took to decode (mean, longest, longest keyframe) with the frame sizes. A `decoder:`
+each frame took to decode (mean, longest, longest keyframe) with the frame sizes and, on Windows,
+how long `Sleep(1)` lasts (about 1 ms with the DXVA decoder, about 15 ms with openh264). A `decoder:`
 line counts the frames given to the decoder, the pictures it gave back, the frames that gave no
 picture in their own call (their picture comes with the next frame's and is dropped, so the frame
 rate shown falls), the frames skipped after a decoding error, and the frames the decode queue had
