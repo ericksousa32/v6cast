@@ -32,7 +32,7 @@ pub mod scale;
 pub mod vaapi;
 
 pub use codec::{
-    open_decoder, open_encoder, Backend, BackendPreference, CodecError, EncodedFrame,
+    open_decoder, open_encoder, Backend, BackendPreference, CodecError, EncodeTiming, EncodedFrame,
     EncoderConfig, VideoDecoder, VideoEncoder,
 };
 pub use frame::YuvFrame;

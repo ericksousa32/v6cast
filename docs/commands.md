@@ -77,7 +77,7 @@ Its choices are saved in `~/.config/v6cast/config.toml` (Linux) or `%APPDATA%\v6
 host [--port N] [--token T] [--name NAME] [--monitor|--window] [--source NUMBER|TITLE]
      [--list-sources] [--preset 720p|1080p|1440p|native] [--fps 30|60] [--software]
      [--bitrate MBIT] [--baseline] [--keyframe-interval SECONDS] [--fixed-profile]
-     [--no-audio|--system-audio|--audio-app NAME]
+     [--no-audio|--system-audio|--audio-app NAME] [--graphics-capture]
 ```
 
 ### Options
@@ -101,7 +101,11 @@ host [--port N] [--token T] [--name NAME] [--monitor|--window] [--source NUMBER|
 | `--no-audio` | Sends no audio | Audio on | Yes | Yes |
 | `--system-audio` | Sends the whole system's audio for a window too | A monitor: the system's audio; a window: its application's | Yes | Yes |
 | `--audio-app NAME` | The application whose audio goes with a shared window (its PipeWire application name, id or binary, e.g. `firefox`); its streams are looked up when the host starts | - (a window is sent without audio) | Yes | No (Windows finds the window's application itself; Windows 11 or Windows 10 build 20348+) |
+| `--graphics-capture` | Captures a monitor with Windows Graphics Capture instead of Desktop Duplication, to compare the two (Windows 10 draws a yellow border around the monitor) | Desktop Duplication | No | Yes |
 | `--help` | Prints the usage | - | Yes | Yes |
+
+On Windows a hardware encoder runs with a 1 ms timer period; `V6CAST_SYSTEM_TIMER=1` keeps the
+system's period, to compare (see [Windows hardware acceleration](windows-hardware-acceleration.md#3-the-media-foundation-backend)).
 
 ### Commands while it runs
 

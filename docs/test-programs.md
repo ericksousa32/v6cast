@@ -43,6 +43,10 @@ of the adaptive control, and every 5 seconds:
   shown on its own).
   Fewer buffers than the screen draws means the compositor sends fewer; a conversion near
   16 ms or more means v6cast cannot keep 60 fps;
+- the encoder's time per frame, for new frames and for repeats of a still screen: the upload
+  (and, on Windows, the wait to write the input texture), the encoder itself and the hand-over.
+  On Windows it also shows how long `Sleep(1)` lasts: about 1 ms while a hardware encoder runs
+  (see [Windows hardware acceleration](windows-hardware-acceleration.md#3-the-media-foundation-backend));
 - the audio: Opus packets sent per second, those left out because they were silent, the
   audio bitrate per viewer, packets dropped on a full queue and encoding errors;
 - each viewer's round trip, loss and jitter.

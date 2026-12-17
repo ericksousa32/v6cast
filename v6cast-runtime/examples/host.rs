@@ -66,8 +66,8 @@ use v6cast_protocol::{AudioConfig, AudioOff, FrameRate, Preset};
 use v6cast_runtime::pacer::PacerStats;
 use v6cast_runtime::source::output_for;
 use v6cast_runtime::{
-    AudioSetup, AutoEncoders, BitrateReason, HostAudioStats, HostConfig, HostEvent, HostSession,
-    HostVideo, SessionSettings, SharedClock, SystemClock,
+    AudioSetup, AutoEncoders, BitrateReason, EncodeTimes, HostAudioStats, HostConfig, HostEvent,
+    HostSession, HostVideo, SessionSettings, SharedClock, SystemClock,
 };
 
 const DEFAULT_PORT: u16 = 47600;
@@ -93,6 +93,9 @@ struct Args {
     fixed_profile: bool,
     /// `--no-audio`: send no audio.
     no_audio: bool,
+    /// `--graphics-capture`: a monitor through Windows Graphics Capture
+    /// instead of Desktop Duplication.
+    graphics_capture: bool,
     /// `--system-audio`: the whole system's audio, even for a window.
     system_audio: bool,
     /// `--audio-app`: the application whose audio goes with a window (Linux).
@@ -102,7 +105,7 @@ struct Args {
 const USAGE: &str = "usage: host [--port N] [--token T] [--name NAME] [--monitor|--window] \
     [--source NUMBER|TITLE] [--list-sources] [--preset 720p|1080p|1440p|native] [--fps 30|60] \
     [--software] [--bitrate MBIT] [--baseline] [--keyframe-interval SECONDS] [--fixed-profile] \
-    [--no-audio|--system-audio|--audio-app NAME]\n\
+    [--no-audio|--system-audio|--audio-app NAME] [--graphics-capture]\n\
     The group token can also come from V6CAST_TOKEN.\n\
     --list-sources (Windows) lists the monitors and windows; --source picks one by its number \
     or a part of a window's title (default: the primary monitor). On Linux the desktop's \
@@ -115,7 +118,11 @@ const USAGE: &str = "usage: host [--port N] [--token T] [--name NAME] [--monitor
     Audio: a monitor sends the whole system's audio; a window only its application's, where \
     it can be taken (Windows 11; on Linux name the application with --audio-app, e.g. \
     firefox), else none. --system-audio sends the whole system's audio for a window too; \
-    --no-audio sends none.";
+    --no-audio sends none.\n\
+    --graphics-capture (Windows) captures a monitor with Windows Graphics Capture instead of \
+    Desktop Duplication, to compare the two.\n\
+    On Windows a hardware encoder runs with a 1 ms timer period (V6CAST_SYSTEM_TIMER=1 keeps \
+    the system's, to compare); each report shows how long Sleep(1) lasts.";
 
 /// `15` or `7.5`: Mbit/s, as bit/s.
 fn mbit(text: &str) -> Result<u32, String> {
@@ -144,6 +151,7 @@ fn parse_args() -> Result<Args, String> {
         keyframe_interval: None,
         fixed_profile: false,
         no_audio: false,
+        graphics_capture: false,
         system_audio: false,
         audio_app: None,
     };
@@ -179,6 +187,7 @@ fn parse_args() -> Result<Args, String> {
             }
             "--fixed-profile" => args.fixed_profile = true,
             "--no-audio" => args.no_audio = true,
+            "--graphics-capture" => args.graphics_capture = true,
             "--system-audio" => args.system_audio = true,
             "--audio-app" => args.audio_app = Some(value()?),
             "-h" | "--help" => return Err(USAGE.into()),
@@ -453,6 +462,32 @@ struct Last {
     capture: CaptureStats,
     audio: HostAudioStats,
     audio_bytes: u64,
+    new_frames: EncodeTimes,
+    repeats: EncodeTimes,
+}
+
+/// Average time per encode call since `before`: the whole call and, where the
+/// encoder measures it, the upload (with the wait to map its texture), the
+/// encoder itself and the hand-over between threads.
+fn encode_line(what: &str, now: &EncodeTimes, before: &EncodeTimes) -> String {
+    let calls = now.calls.saturating_sub(before.calls);
+    if calls == 0 {
+        return format!("{what} -");
+    }
+    let ms = |d: Duration, n: u64| d.as_secs_f64() * 1000.0 / n as f64;
+    let total = ms(now.total.saturating_sub(before.total), calls);
+    let measured = now.measured.saturating_sub(before.measured);
+    if measured == 0 {
+        return format!("{what} {total:.1} ms avg ({calls})");
+    }
+    let prepare = ms(now.prepare.saturating_sub(before.prepare), measured);
+    let map = ms(now.map.saturating_sub(before.map), measured);
+    let encode = ms(now.encode.saturating_sub(before.encode), measured);
+    let handover = (total - prepare - encode).max(0.0);
+    format!(
+        "{what} {total:.1} ms avg ({calls}): upload {prepare:.1} (map wait {map:.1}), \
+         encoder {encode:.1}, hand-over {handover:.1}"
+    )
 }
 
 /// `60/1` as `60`, `30000/1001` as `29.97`, `0/1` as `any`.
@@ -523,7 +558,15 @@ fn print_viewers(
             a.encode_errors,
         )
     });
+    let encode_text = format!(
+        "encode: {}; {}{}",
+        encode_line("new frames", &video.video.new_frames, &last.new_frames),
+        encode_line("repeats", &video.video.repeats, &last.repeats),
+        timer_text(),
+    );
     *last = Last {
+        new_frames: video.video.new_frames,
+        repeats: video.video.repeats,
         at: now,
         bytes,
         frames,
@@ -565,6 +608,7 @@ fn print_viewers(
         c.buffer_kind.unwrap_or("-"),
         c.convert_max.as_secs_f64() * 1000.0,
     );
+    println!("  {encode_text}");
     if let Some(line) = audio_line {
         println!("{line}");
     }
@@ -603,6 +647,18 @@ fn print_viewers(
             v.keyframe_requests,
         );
     }
+}
+
+/// How long `Sleep(1)` lasts now (Windows), for the encode line.
+#[cfg(windows)]
+fn timer_text() -> String {
+    let lasts = v6cast_media::mf::timer::sleep_1ms_lasts();
+    format!("; Sleep(1) lasts {:.1} ms", lasts.as_secs_f64() * 1000.0)
+}
+
+#[cfg(not(windows))]
+fn timer_text() -> String {
+    String::new()
 }
 
 fn main() -> ExitCode {
@@ -652,6 +708,7 @@ fn main() -> ExitCode {
     let mut request = CaptureRequest::new(source, output_for(args.preset));
     request.epoch = Some(epoch);
     request.source_id = source_id;
+    request.force_graphics_capture = args.graphics_capture;
     if cfg!(windows) {
         println!("Starting the capture ({source:?})...");
     } else {
@@ -706,6 +763,8 @@ fn main() -> ExitCode {
         capture: CaptureStats::default(),
         audio: HostAudioStats::default(),
         audio_bytes: 0,
+        new_frames: EncodeTimes::default(),
+        repeats: EncodeTimes::default(),
     };
     let mut last_address_check = Instant::now();
     let failed = loop {

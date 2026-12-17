@@ -52,8 +52,8 @@ use std::time::{Duration, Instant};
 use v6cast_media::capture::{CaptureError, CapturedFrame, MediaEpoch};
 use v6cast_media::codec::{bitrate_range, BackendPreference, H264Profile};
 use v6cast_media::{
-    open_encoder, Backend, CodecError, EncoderConfig, FrameRate, Preset, Resolution, VideoEncoder,
-    VideoProfile,
+    open_encoder, Backend, CodecError, EncodeTiming, EncoderConfig, FrameRate, Preset, Resolution,
+    VideoEncoder, VideoProfile,
 };
 use v6cast_protocol::{Codec, StreamConfig};
 
@@ -142,6 +142,38 @@ pub struct HostVideoStats {
     pub bitrate_errors: u64,
     /// Profiles lowered because the encoder did not keep up.
     pub profiles_lowered: u64,
+    /// Time in the encoder for frames the capture had just sent.
+    pub new_frames: EncodeTimes,
+    /// Time in the encoder for repeated frames (nothing new on screen).
+    pub repeats: EncodeTimes,
+}
+
+/// Time the encode calls took, added up. `prepare`, `map` and `encode` come
+/// from backends that measure them ([`v6cast_media::EncodeTiming`]); the rest
+/// of `total` is the hand-over to the encoder's thread.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EncodeTimes {
+    pub calls: u64,
+    /// Whole calls, as the pipeline saw them.
+    pub total: Duration,
+    /// Calls whose backend reported where the time went.
+    pub measured: u64,
+    pub prepare: Duration,
+    pub map: Duration,
+    pub encode: Duration,
+}
+
+impl EncodeTimes {
+    fn add(&mut self, took: Duration, timing: Option<EncodeTiming>) {
+        self.calls += 1;
+        self.total += took;
+        if let Some(t) = timing {
+            self.measured += 1;
+            self.prepare += t.prepare;
+            self.map += t.map;
+            self.encode += t.encode;
+        }
+    }
 }
 
 /// What an encoder was opened for.
@@ -420,6 +452,12 @@ impl HostVideo {
         let started = self.stopwatch.now();
         let encoded = open.encoder.encode(&tick.frame.frame, tick.timestamp_us);
         let took = self.stopwatch.now().saturating_duration_since(started);
+        let timing = open.encoder.last_timing();
+        if tick.repeated {
+            self.stats.repeats.add(took, timing);
+        } else {
+            self.stats.new_frames.add(took, timing);
+        }
         match encoded {
             Ok(Some(out)) => {
                 self.scheduler.on_encoded(out.keyframe, tick.at);
@@ -519,6 +557,27 @@ pub(crate) mod tests {
     use v6cast_net::GroupToken;
 
     use super::*;
+
+    #[test]
+    fn encode_times_add_up_and_keep_the_parts_where_measured() {
+        let ms = Duration::from_millis;
+        let mut times = EncodeTimes::default();
+        times.add(ms(30), None);
+        times.add(
+            ms(24),
+            Some(EncodeTiming {
+                prepare: ms(15),
+                map: ms(12),
+                encode: ms(8),
+            }),
+        );
+        assert_eq!((times.calls, times.measured), (2, 1));
+        assert_eq!(times.total, ms(54));
+        assert_eq!(
+            (times.prepare, times.map, times.encode),
+            (ms(15), ms(12), ms(8))
+        );
+    }
     use crate::source::{output_for, Motion, Segment, SyntheticSource};
     use crate::{Clock, ManualClock, SharedClock};
 

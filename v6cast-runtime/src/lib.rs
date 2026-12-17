@@ -96,7 +96,7 @@ pub use host_session::{
 };
 pub use host_thread::{HostVideoThread, ThreadError, VideoCommand, VideoSnapshot};
 pub use host_video::{
-    AutoEncoders, EncodedVideo, EncoderFactory, HostVideo, HostVideoStats, VideoEvent,
+    AutoEncoders, EncodeTimes, EncodedVideo, EncoderFactory, HostVideo, HostVideoStats, VideoEvent,
 };
 pub use keyframe::{KeyframeScheduler, KeyframeStats};
 pub use keyframe_cover::KeyframeCover;
