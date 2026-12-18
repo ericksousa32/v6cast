@@ -2,6 +2,7 @@
 //! navigation rail, the sidebar, the main area and the settings panel over
 //! them.
 
+mod recent_view;
 mod settings_view;
 mod share_view;
 mod watch_view;
@@ -17,6 +18,7 @@ use egui::{
 use crate::i18n::{Lang, Strings};
 use crate::icons::{self, Icon};
 use crate::prefs::Store;
+use crate::recent::{KeyStore, Recents};
 use crate::share::{Share, ThumbKey};
 use crate::sounds::{Cue, Sounds};
 use crate::theme;
@@ -60,6 +62,12 @@ pub struct App {
     sounds: Sounds,
     /// The settings panel covers the window.
     settings_open: bool,
+    /// The hosts the user chose to remember.
+    recents: Recents,
+    /// The sidebar, folded away while a session runs, was brought back.
+    sidebar_open: bool,
+    /// A session ran at the last frame.
+    was_live: bool,
 }
 
 impl App {
@@ -70,6 +78,14 @@ impl App {
             .name
             .clone()
             .unwrap_or_else(|| login_name.clone());
+        // The key lives beside a preferences file; preferences in memory
+        // (tests) keep it in memory too.
+        let keys = if prefs.path().is_some() {
+            KeyStore::for_user()
+        } else {
+            KeyStore::Memory(None)
+        };
+        let recents = Recents::open(&prefs.get().recent, keys);
         Self {
             screen: Screen::Home,
             prefs,
@@ -85,6 +101,9 @@ impl App {
             bar_held: false,
             sounds: Sounds::new(),
             settings_open: false,
+            recents,
+            sidebar_open: false,
+            was_live: false,
         }
     }
 
@@ -140,6 +159,7 @@ impl App {
     pub fn tick(&mut self) {
         self.watch.poll();
         self.share.poll();
+        self.follow_outcomes();
         let echoes = self.share.echoes();
         if let Some(watching) = self.watch.watching_mut() {
             watching.guard_echo(echoes);
@@ -242,20 +262,27 @@ impl App {
                     .inner_margin(Margin::symmetric(12, 14)),
             )
             .show(ui, |ui| self.rail(ui, t));
-        Panel::left("sidebar")
-            .exact_size(theme::SIDEBAR_WIDTH)
-            .resizable(false)
-            .show_separator_line(false)
-            .frame(Frame::NONE.fill(theme::SIDEBAR))
-            .show(ui, |ui| self.sidebar(ui, t));
-        CentralPanel::default()
+        if self.sidebar_shown() {
+            Panel::left("sidebar")
+                .exact_size(theme::SIDEBAR_WIDTH)
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(Frame::NONE.fill(theme::SIDEBAR))
+                .show(ui, |ui| self.sidebar(ui, t));
+        }
+        let main = CentralPanel::default()
             .frame(Frame::NONE.fill(theme::MAIN))
             .show(ui, |ui| match self.screen {
                 Screen::Home => self.home(ui, t),
                 Screen::Share => self.share_screen(ui, t),
                 Screen::Watch => self.watch_screen(ui, t),
-            });
+            })
+            .response
+            .rect;
         let ctx = ui.ctx().clone();
+        if self.sidebar_folds() {
+            self.sidebar_tab(&ctx, t, main);
+        }
         self.settings_panel(&ctx, t);
     }
 
@@ -357,9 +384,7 @@ impl App {
             .frame(Frame::NONE.inner_margin(Margin::symmetric(16, 12)))
             .show(ui, |ui| match self.screen {
                 Screen::Share => self.share_sources(ui, t),
-                Screen::Home | Screen::Watch => {
-                    ui.label(RichText::new(t.nothing_yet).size(13.0).color(theme::MUTED));
-                }
+                Screen::Home | Screen::Watch => self.recent_list(ui, t),
             });
     }
 
@@ -770,6 +795,156 @@ mod tests {
                 "the preview is cleared"
             );
         }
+    }
+
+    /// Whether a widget named `label` was drawn.
+    fn has_widget(out: &egui::FullOutput, label: &str) -> bool {
+        out.platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accessibility is on")
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some(label))
+    }
+
+    #[test]
+    fn the_sidebar_folds_while_live_and_the_tab_brings_it_back() {
+        use crate::share::Phase;
+        let t = Lang::En.strings();
+        let mut app = app(Some(Lang::En), "alex");
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        ctx.enable_accesskit();
+        let out = frame(&ctx, &mut app, Vec::new());
+        assert!(has_widget(&out, t.settings), "the sidebar shows");
+        assert!(!has_widget(&out, t.show_list), "no tab while idle");
+
+        app.share.phase = Phase::Sharing(Box::new(offline_sharing()));
+        // An area shows from its second frame.
+        frame(&ctx, &mut app, Vec::new());
+        let out = frame(&ctx, &mut app, Vec::new());
+        assert!(!has_widget(&out, t.settings), "folded while sharing");
+        let tab = widget_at(&ctx, &out, t.show_list);
+        frame(&ctx, &mut app, click(tab));
+        let out = frame(&ctx, &mut app, Vec::new());
+        assert!(has_widget(&out, t.settings), "the tab brings it back");
+        let tab = widget_at(&ctx, &out, t.hide_list);
+        frame(&ctx, &mut app, click(tab));
+        frame(&ctx, &mut app, Vec::new());
+        let out = frame(&ctx, &mut app, Vec::new());
+        assert!(!has_widget(&out, t.settings), "and folds it again");
+
+        app.show(Screen::Share);
+        let out = frame(&ctx, &mut app, Vec::new());
+        assert!(has_widget(&out, t.settings), "the sources stay");
+        assert!(!has_widget(&out, t.show_list));
+
+        app.show(Screen::Home);
+        app.sidebar_open = true;
+        app.share.stop();
+        let out = frame(&ctx, &mut app, Vec::new());
+        assert!(has_widget(&out, t.settings), "back when the share ends");
+        app.share.phase = Phase::Sharing(Box::new(offline_sharing()));
+        let out = frame(&ctx, &mut app, Vec::new());
+        assert!(
+            !has_widget(&out, t.settings),
+            "folded again at the next share"
+        );
+    }
+
+    fn invite(token: &str) -> crate::invite::Invite {
+        crate::invite::Invite::new(
+            "[2001:db8::5]:47600".parse().unwrap(),
+            crate::token::Secret::new(token).unwrap(),
+        )
+    }
+
+    #[test]
+    fn the_recent_list_shows_remembered_hosts_and_forgets_them() {
+        let t = Lang::En.strings();
+        // No name to watch as: a click on a host stops at the form.
+        let mut app = app(Some(Lang::En), "");
+        app.recents
+            .connected(&invite("Abcd-2345-Efgh-6789-Jkmn"), "Bruno", 0, true);
+        app.recents
+            .connected(&invite("Pqrs-2345-Tuvw-6789-Xyza"), "Carla", 0, true);
+        app.recents
+            .refused(&crate::token::Secret::new("Abcd-2345-Efgh-6789-Jkmn").unwrap());
+        app.store_recents();
+        assert_eq!(app.prefs().get().recent.len(), 1, "one entry, sealed");
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        ctx.enable_accesskit();
+        let out = frame(&ctx, &mut app, Vec::new());
+        assert!(has_widget(&out, "Carla"));
+
+        let carla = widget_at(&ctx, &out, "Carla");
+        frame(&ctx, &mut app, click(carla));
+        assert_eq!(app.screen(), Screen::Watch, "a click watches the host");
+        assert_eq!(app.watch.form.notice, Some(crate::watch::Notice::NameEmpty));
+
+        frame(&ctx, &mut app, vec![egui::Event::PointerMoved(carla)]);
+        let out = frame(&ctx, &mut app, vec![egui::Event::PointerMoved(carla)]);
+        let forget = widget_at(&ctx, &out, t.recent_forget);
+        frame(&ctx, &mut app, click(forget));
+        assert!(app.recents.entries().is_empty(), "forgotten");
+        assert!(app.prefs().get().recent.is_empty());
+        let out = frame(&ctx, &mut app, Vec::new());
+        assert!(!has_widget(&out, "Carla"));
+    }
+
+    #[test]
+    fn the_form_remembers_only_when_ticked() {
+        let t = Lang::En.strings();
+        let mut app = app(Some(Lang::En), "alex");
+        app.show(Screen::Watch);
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        ctx.enable_accesskit();
+        let out = frame(&ctx, &mut app, Vec::new());
+        assert!(!app.watch.form.remember, "off unless ticked");
+        let tick = widget_at(&ctx, &out, t.remember_invite);
+        frame(&ctx, &mut app, click(tick));
+        assert!(app.watch.form.remember);
+        frame(&ctx, &mut app, click(tick));
+        assert!(!app.watch.form.remember);
+    }
+
+    #[test]
+    fn an_expired_invite_stays_listed_but_does_not_connect() {
+        let mut app = app(Some(Lang::En), "");
+        let token = "Abcd-2345-Efgh-6789-Jkmn";
+        app.recents.connected(&invite(token), "Bruno", 0, true);
+        app.recents
+            .refused(&crate::token::Secret::new(token).unwrap());
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        ctx.enable_accesskit();
+        let out = frame(&ctx, &mut app, Vec::new());
+        let bruno = widget_at(&ctx, &out, "Bruno");
+        frame(&ctx, &mut app, click(bruno));
+        assert_eq!(app.screen(), Screen::Home);
+        assert!(app.watch.form.notice.is_none());
+    }
+
+    #[test]
+    fn the_settings_clear_the_recent_list() {
+        let t = Lang::En.strings();
+        let mut app = app(Some(Lang::En), "alex");
+        app.recents
+            .connected(&invite("Abcd-2345-Efgh-6789-Jkmn"), "Bruno", 0, true);
+        app.store_recents();
+        app.open_settings();
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        ctx.enable_accesskit();
+        frame(&ctx, &mut app, Vec::new());
+        let out = frame(&ctx, &mut app, Vec::new());
+        let clear = widget_at(&ctx, &out, t.clear_recent);
+        frame(&ctx, &mut app, click(clear));
+        assert!(app.recents.entries().is_empty());
+        assert!(app.prefs().get().recent.is_empty());
     }
 
     #[test]

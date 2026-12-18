@@ -90,6 +90,41 @@ shares the system's audio, which carries v6cast's own sound, and comes back as i
 share stops; `M` turns it on anyway. If the session ends (the host stops, the connection drops),
 the window returns to the form and says why.
 
+## Recent
+
+The sidebar of the home and watch screens lists the hosts this computer watched whose invite the
+user chose to keep: **Remember in Recent**, under the name on the watch form, is off by default
+and counts for one connection (it clears once connected). Sessions this computer shared are never
+listed. Each row shows
+the host's name and when it was last watched, newest first, ten at most. A click connects to it
+again under the form's name; the cross that shows on a row under the pointer forgets it.
+
+An invite of a fixed token keeps working from one session to the next. When the host refuses the
+token (without a fixed token each session has a new one, which ends the old invite), the row
+stays, marked **Invite expired**, without the invite, and no longer connects; a new invite of
+the same host (same address, or same name) with the box ticked takes its place. A remembered
+invite used again is brought up to date, its address included, with or without the box.
+
+While this computer watches or shares, the sidebar of the home and watch screens folds away, so
+the list neither shows on a shared screen nor beside the picture. A tab on the main area's left
+edge brings it back and folds it again; on the watch screen the tab shows with the other
+controls over the picture. The sidebar folds again at the next session. The share screen keeps
+its sidebar, the sources.
+
+The list never sits in `config.toml` as it is. Each entry (name, time and invite) is encrypted
+with ChaCha20-Poly1305 under a 256-bit key kept apart, and written as hex under `[watch]`
+`recent`:
+
+- on Linux the key is `~/.local/share/v6cast/recent.key` (`$XDG_DATA_HOME` when set), readable by
+  its owner only: a copy of `config.toml` alone (a backup, a file attached to a bug report)
+  gives nothing away, though whoever can read all of the user's files reads both;
+- on Windows the key is `%LOCALAPPDATA%\v6cast\recent.key`, protected by DPAPI: only this
+  Windows account on this computer opens it.
+
+The key is made with the first remembered invite. An entry that does not open (another key, a
+changed file) is dropped. **Clear the list**, in the settings, empties the list and deletes the
+key, so an older copy of `config.toml` no longer opens either.
+
 ## Sounds
 
 Short sounds mark what happens in a session: one when this computer starts sharing;
@@ -113,12 +148,14 @@ Linux, Media Foundation on Windows), and on the processor otherwise. Turned off,
 processor (openh264): a way out when the GPU's encoder or decoder misbehaves, at the cost of more
 processor time (a host whose encoder cannot keep up lowers the quality by itself, as with any
 encoder). The choice is read when a share or a connection starts: a session that runs keeps what
-it started with. The window itself is drawn on the GPU either way.
+it started with. The window itself is drawn on the GPU either way. **Clear the list** empties
+the [Recent](#recent) list and deletes its key.
 
 ## Saved choices and the invite
 
 The application remembers what the user picks (language, name, quality, frame rate, audio, the
-fixed token if one is set, the viewer's volume, mute and statistics, hardware acceleration) in
+fixed token if one is set, the viewer's volume, mute and statistics, hardware acceleration, the
+[Recent](#recent) list, encrypted) in
 `~/.config/v6cast/config.toml` on Linux (`$XDG_CONFIG_HOME` when set) and
 `%APPDATA%\v6cast\config.toml` on Windows. A fixed token is stored there in plain text; on Linux
 the file is readable by its owner only. A file that cannot be read is kept as

@@ -8,6 +8,9 @@
 //! The [`watch`] screen connects to a host and shows its picture through
 //! the [`video`] layer, under controls that hide when the mouse rests.
 //!
+//! Hosts the user chose to remember are listed in the sidebar, sealed in
+//! the preferences file ([`recent`]).
+//!
 //! The [`share`] screen shares a monitor or a window: it starts the capture
 //! and the host session, shows a preview of what is sent, the invite and
 //! the viewers.
@@ -20,6 +23,7 @@ pub mod icons;
 pub mod invite;
 pub mod logo;
 pub mod prefs;
+pub mod recent;
 pub mod setup_preview;
 pub mod share;
 pub mod shell;

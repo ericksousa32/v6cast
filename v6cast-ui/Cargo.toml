@@ -27,8 +27,14 @@ sys-locale = "0.3"
 serde = { version = "1.0.229", features = ["derive"] }
 toml = "1.2.3"
 getrandom = "0.4.3"
+# Seals the Recent list (ChaCha20-Poly1305).
+ring = "0.17.14"
 # The window icon (X11, and Windows without its resources).
 png = "0.18.1"
+
+[target.'cfg(windows)'.dependencies]
+# DPAPI protects the key of the Recent list.
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
 
 [build-dependencies]
 # The icon, name and version in v6cast.exe (Windows).

@@ -7,6 +7,7 @@
 //! session's number so a picture of a session already left is dropped.
 
 use std::collections::VecDeque;
+use std::fmt;
 use std::net::{Ipv6Addr, SocketAddrV6};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
@@ -85,6 +86,8 @@ pub struct Form {
     pub address: String,
     pub token: String,
     pub name: String,
+    /// Keep the invite in the Recent list once connected.
+    pub remember: bool,
     pub notice: Option<Notice>,
 }
 
@@ -107,6 +110,15 @@ impl Form {
             let invite = Invite::parse(&self.invite).map_err(Notice::Invite)?;
             (invite.addr, invite.token)
         };
+        Ok(Target {
+            addr,
+            token,
+            name: self.viewer_name()?,
+        })
+    }
+
+    /// The name to watch as, or what is wrong with it.
+    pub fn viewer_name(&self) -> Result<String, Notice> {
         let name = self.name.trim();
         if name.is_empty() {
             return Err(Notice::NameEmpty);
@@ -114,11 +126,7 @@ impl Form {
         if name.len() > MAX_PEER_NAME_LEN {
             return Err(Notice::NameTooLong);
         }
-        Ok(Target {
-            addr,
-            token,
-            name: name.to_owned(),
-        })
+        Ok(name.to_owned())
     }
 }
 
@@ -141,6 +149,13 @@ pub fn gain(volume: u8) -> f32 {
 pub struct Connecting {
     pub addr: SocketAddrV6,
     pub generation: u64,
+    /// The host's name, when it came from the Recent list: shown in place
+    /// of the address.
+    pub label: Option<String>,
+    /// Where it connects, for the Recent list.
+    invite: Invite,
+    /// Add the invite to the Recent list once connected.
+    remember: bool,
     result: Receiver<Result<Connected, Notice>>,
 }
 
@@ -169,6 +184,7 @@ impl Connecting {
     ) -> Self {
         let (tx, result) = mpsc::sync_channel(1);
         let addr = target.addr;
+        let invite = Invite::new(target.addr, target.token.clone());
         std::thread::Builder::new()
             .name("v6cast-connect".into())
             .spawn(move || {
@@ -189,6 +205,9 @@ impl Connecting {
         Self {
             addr,
             generation,
+            label: None,
+            invite,
+            remember: false,
             result,
         }
     }
@@ -566,6 +585,32 @@ fn sends_audio(config: &AudioConfig) -> bool {
     matches!(config, AudioConfig::Opus(_))
 }
 
+/// How a connection ended, for the Recent list ([`Watch::take_outcomes`]).
+pub enum Outcome {
+    /// Connected with `invite` to a host that calls itself `host`;
+    /// `remember`: the user asked to keep the invite.
+    Connected {
+        invite: Invite,
+        host: String,
+        remember: bool,
+    },
+    /// The host refused the token: its session is over.
+    Refused { token: Secret },
+}
+
+impl fmt::Debug for Outcome {
+    // Neither the host's name, its address nor the token is for the logs.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Connected { remember, .. } => f
+                .debug_struct("Connected")
+                .field("remember", remember)
+                .finish_non_exhaustive(),
+            Self::Refused { .. } => f.debug_struct("Refused").finish_non_exhaustive(),
+        }
+    }
+}
+
 /// The watch screen's state.
 pub enum Phase {
     Form,
@@ -583,6 +628,8 @@ pub struct Watch {
     video_stale: bool,
     /// Sounds for what happened, not yet played ([`Watch::take_cues`]).
     cues: Vec<Cue>,
+    /// How connections ended, not yet taken ([`Watch::take_outcomes`]).
+    outcomes: Vec<Outcome>,
 }
 
 impl Watch {
@@ -597,6 +644,7 @@ impl Watch {
             notify,
             video_stale: false,
             cues: Vec::new(),
+            outcomes: Vec::new(),
         }
     }
 
@@ -608,20 +656,61 @@ impl Watch {
         }
         match self.form.target() {
             Ok(target) => {
-                self.form.notice = None;
-                let generation = self.next_generation;
-                self.next_generation += 1;
-                self.phase = Phase::Connecting(Connecting::start(
-                    target,
-                    loudness,
-                    echoes,
-                    decoder,
-                    generation,
-                    Arc::clone(&self.notify),
-                ));
+                let remember = self.form.remember;
+                self.start(target, None, remember, loudness, echoes, decoder);
             }
             Err(notice) => self.form.notice = Some(notice),
         }
+    }
+
+    /// Connects to an invite of the Recent list, to a host shown as
+    /// `label`, under the form's name. A session being watched or a
+    /// connection being made ends first.
+    pub fn connect_saved(
+        &mut self,
+        invite: Invite,
+        label: String,
+        loudness: Loudness,
+        echoes: bool,
+        decoder: BackendPreference,
+    ) {
+        self.leave();
+        match self.form.viewer_name() {
+            Ok(name) => {
+                let target = Target {
+                    addr: invite.addr,
+                    token: invite.token,
+                    name,
+                };
+                self.start(target, Some(label), false, loudness, echoes, decoder);
+            }
+            Err(notice) => self.form.notice = Some(notice),
+        }
+    }
+
+    fn start(
+        &mut self,
+        target: Target,
+        label: Option<String>,
+        remember: bool,
+        loudness: Loudness,
+        echoes: bool,
+        decoder: BackendPreference,
+    ) {
+        self.form.notice = None;
+        let generation = self.next_generation;
+        self.next_generation += 1;
+        let mut connecting = Connecting::start(
+            target,
+            loudness,
+            echoes,
+            decoder,
+            generation,
+            Arc::clone(&self.notify),
+        );
+        connecting.label = label;
+        connecting.remember = remember;
+        self.phase = Phase::Connecting(connecting);
     }
 
     /// Back to the form: cancels a connection or leaves a session.
@@ -644,6 +733,11 @@ impl Watch {
         std::mem::take(&mut self.cues)
     }
 
+    /// How connections ended since the last call, oldest first.
+    pub fn take_outcomes(&mut self) -> Vec<Outcome> {
+        std::mem::take(&mut self.outcomes)
+    }
+
     /// Ends the session as the application closes: waits for it to stop,
     /// so the host sees this viewer leave rather than time out.
     pub fn shutdown(&mut self) {
@@ -661,11 +755,25 @@ impl Watch {
                 None => {}
                 Some(Ok(connected)) => {
                     let watching = Watching::new(connected, connecting.addr, connecting.generation);
+                    if connecting.remember {
+                        // The tick counts for the connection it was given to.
+                        self.form.remember = false;
+                    }
+                    self.outcomes.push(Outcome::Connected {
+                        invite: connecting.invite.clone(),
+                        host: watching.host_name().to_owned(),
+                        remember: connecting.remember,
+                    });
                     self.cues.push(Cue::Joined);
                     self.video_stale = true;
                     self.phase = Phase::Watching(Box::new(watching));
                 }
                 Some(Err(notice)) => {
+                    if notice == Notice::Rejected {
+                        self.outcomes.push(Outcome::Refused {
+                            token: connecting.invite.token.clone(),
+                        });
+                    }
                     self.form.notice = Some(notice);
                     self.phase = Phase::Form;
                 }
@@ -978,5 +1086,59 @@ mod tests {
             Some(Notice::Invite(InviteError::NotAnInvite))
         );
         assert!(!watch.take_video_reset());
+    }
+
+    /// `watch` connecting to `invite`, with the outcome `result` waiting.
+    fn connecting_with(watch: &mut Watch, invite: &Invite, result: Result<Connected, Notice>) {
+        let (tx, rx) = mpsc::sync_channel(1);
+        tx.send(result).unwrap();
+        watch.phase = Phase::Connecting(Connecting {
+            addr: invite.addr,
+            generation: 1,
+            label: None,
+            invite: invite.clone(),
+            remember: true,
+            result: rx,
+        });
+    }
+
+    #[test]
+    fn a_refused_token_is_told_to_the_recent_list() {
+        let invite = Invite::parse(INVITE).unwrap();
+        let mut watch = Watch::new("Ana".into(), quiet());
+        connecting_with(&mut watch, &invite, Err(Notice::Rejected));
+        watch.poll();
+        assert!(matches!(watch.phase, Phase::Form));
+        assert_eq!(watch.form.notice, Some(Notice::Rejected));
+        let outcomes = watch.take_outcomes();
+        assert!(
+            matches!(&outcomes[..], [Outcome::Refused { token }] if *token == invite.token),
+            "{outcomes:?}"
+        );
+        assert!(watch.take_outcomes().is_empty());
+
+        // Any other failure says nothing about the token.
+        connecting_with(&mut watch, &invite, Err(Notice::NoAnswer));
+        watch.poll();
+        assert!(watch.take_outcomes().is_empty());
+    }
+
+    #[test]
+    fn a_saved_invite_connects_under_the_form_name() {
+        let invite = Invite::parse(INVITE).unwrap();
+        let mut watch = Watch::new("   ".into(), quiet());
+        let loudness = Loudness {
+            muted: false,
+            volume: 80,
+        };
+        watch.connect_saved(
+            invite,
+            "Bruno".into(),
+            loudness,
+            false,
+            BackendPreference::Auto,
+        );
+        assert!(matches!(watch.phase, Phase::Form));
+        assert_eq!(watch.form.notice, Some(Notice::NameEmpty));
     }
 }
