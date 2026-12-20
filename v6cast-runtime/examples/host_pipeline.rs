@@ -210,6 +210,14 @@ fn main() -> ExitCode {
                 to.0,
                 to.1
             ),
+            Ok(VideoEvent::ProfileRaised {
+                to, encode_time, ..
+            }) => println!(
+                "the encoder took {:.1} ms a new frame: raised to {:?} {:?}",
+                encode_time.as_secs_f64() * 1000.0,
+                to.0,
+                to.1
+            ),
             Err(_) if thread.is_finished() => break,
             Err(_) => {}
         }

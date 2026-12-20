@@ -50,7 +50,9 @@ and Stop, and the screen shows:
 - the profile and frame rate sent, the bitrate and its target, the encoder, and the audio (or
   why there is none, for example a window whose application plays no sound);
 - the quality and frame rate, changed at once for every viewer; when the encoder cannot keep
-  up and the host lowers them, a note says so with a button to go back;
+  up and the host lowers them, a note says so with a button to go back. The quality also comes
+  back by itself, a step at a time, once the encoder has room again, and the note goes when it
+  is back where it was;
 - in a panel on the right, the viewers with their round trip time, loss and signal bars, and
   the activity, newest first: who joined or left, who asked for another quality, what the
   encoder did, which source is now shared.
@@ -111,8 +113,8 @@ window; the close button, `Esc` or a click outside closes them. Under System, **
 acceleration** (on by default) encodes and decodes the video on the GPU when it can (VA-API on
 Linux, Media Foundation on Windows), and on the processor otherwise. Turned off, both run on the
 processor (openh264): a way out when the GPU's encoder or decoder misbehaves, at the cost of more
-processor time (a host whose encoder cannot keep up lowers the quality by itself, as with any
-encoder). The choice is read when a share or a connection starts: a session that runs keeps what
+processor time (a host whose encoder cannot keep up lowers the quality by itself, and raises it
+again when it can, as with any encoder). The choice is read when a share or a connection starts: a session that runs keeps what
 it started with. The window itself is drawn on the GPU either way.
 
 ## Saved choices and the invite

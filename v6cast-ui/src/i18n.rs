@@ -226,6 +226,10 @@ strings! {
     asked,
     /// `{to}` is replaced by the quality now sent.
     lowered,
+    /// After `lowered`, on the screen while the quality is lower.
+    comes_back,
+    /// `{to}` is replaced by the quality now sent.
+    raised,
     /// `{from}` is replaced by the quality before.
     go_back,
     /// `{size}` is replaced by the size.
@@ -379,6 +383,8 @@ static EN: Strings = Strings {
     left_lost: "{name} lost the connection",
     asked: "{name} asks for {profile}",
     lowered: "The encoder could not keep up, so the quality went down to {to}.",
+    comes_back: "It comes back by itself once the encoder has room.",
+    raised: "The encoder has room again, so the quality went back up to {to}.",
     go_back: "Back to {from}",
     no_encoder: "No encoder works at {size}: nothing is sent. Pick a lower quality.",
     plan_system: "system",
@@ -530,6 +536,8 @@ static PT: Strings = Strings {
     left_lost: "{name} perdeu a conexão",
     asked: "{name} pede {profile}",
     lowered: "O codificador não deu conta, então a qualidade baixou para {to}.",
+    comes_back: "Ela volta sozinha quando houver folga.",
+    raised: "O codificador voltou a dar conta: a qualidade subiu para {to}.",
     go_back: "Voltar para {from}",
     no_encoder: "Nenhum codificador funciona em {size}: nada é enviado. Escolha uma qualidade menor.",
     plan_system: "sistema",

@@ -49,6 +49,9 @@
   between pictures was 55 to 70 ms against 17 ms on average): a slight hitch every 2 s, the
   keyframe period, rarely visible. `--keyframe-interval 4` on the host makes it half as
   frequent.
-- **A lowered profile stays lowered.** When the encoder cannot keep the frame rate, the host
-  lowers the frame rate (then the preset) but does not raise it again when the encoder would
-  have room; the host types the profile to go back.
+- **A lowered profile comes back slowly.** Once the encoder has room again, the host raises the
+  profile one step at a time, but only after 20 seconds that show room and at least a minute
+  after the last change; a raise that does not hold waits four times longer before the next try
+  (up to 10 minutes). On a still screen it has nothing to judge by and waits for motion. The room
+  is predicted from the step below, so content much heavier than what was on screen then (a game
+  after text) can still be lowered again.

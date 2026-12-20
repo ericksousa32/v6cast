@@ -82,7 +82,7 @@ Once a second the host looks at each viewer's last report and QUIC round trip:
   10 seconds with openh264, which needs an IDR per change), up to the preset's maximum.
 
 This control never lowers the frame rate: it has priority over quality (only an encoder that
-cannot keep up lowers it, see the `host` program). Ranges per preset (Mbit/s,
+cannot keep up lowers it, and raises it back once it has room, see the `host` program). Ranges per preset (Mbit/s,
 minimum / start / maximum): 720p30 1/3/5, 720p60 2/4/8, 1080p30 2/5/10, 1080p60 3/8/15,
 1440p and Native 4/10/18 at 30 fps and 6/14/25 at 60 fps. A fixed bitrate set by the host turns
 the adaptation off until the host lets it adapt again or changes the preset.

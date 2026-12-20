@@ -66,6 +66,17 @@ test, four slices were no faster in this mode).
   that is not enough (1080p 60, 1080p 30, then 720p 30), as the [`host` program](test-programs.md)
   describes. The single busy core is why the processor's total use can look low while the
   encoder is at its limit.
+- **And raises it back.** The steps lowered come back one at a time, last first, up to the
+  profile the host chose, once the encoder has room for the step above. The room is predicted
+  from the frames with something new on screen (repeats of a still screen say nothing): a
+  frame one step up takes its time now times the ratio of the pixels. openh264 follows that
+  closely for a frame rate step (within 13 % in measurements) and less for a size step (up to
+  45 % over), so a rate step needs the prediction within 75 % of the new frame period and a size
+  step within 60 %; at most 10 % of the new frames may be predicted over the period (fast games
+  have keyframes that cost several times their other frames). Four windows in a row must show
+  room, at least a minute after the last change, and a raise lowered again within 3 minutes
+  makes the next one wait four times longer (1, 4, then 10 minutes). The values come from a
+  simulation of sessions on measured encode times; see `v6cast-runtime/src/encoder_load.rs`.
 
 ## Hardware encode on Fedora
 
