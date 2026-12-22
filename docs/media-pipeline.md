@@ -61,11 +61,24 @@ test, four slices were no faster in this mode).
   slower (in a test with scrolling text, about 40 ms against 15 ms per 1080p frame). The build
   warns when `nasm` is missing, and the CI checks that the assembly was built. See
   [Development](development.md#install-the-tools) for how to install it.
-- **A slow encoder lowers the profile.** When the encoder takes longer than a frame period on
-  average over 5 seconds, the host goes from 60 to 30 fps first and lowers the preset only if
-  that is not enough (1080p 60, 1080p 30, then 720p 30), as the [`host` program](test-programs.md)
-  describes. The single busy core is why the processor's total use can look low while the
-  encoder is at its limit.
+- **A slow encoder lowers the profile.** When the encoder keeps taking longer than a frame
+  period, the host goes from 60 to 30 fps first and lowers the preset only if that is not enough
+  (1080p 60, 1080p 30, then 720p 30), as the [`host` program](test-programs.md) describes. The
+  single busy core is why the processor's total use can look low while the encoder is at its
+  limit. The time a frame takes is averaged over windows of 5 seconds, and the last six (30 s)
+  decide, so that a peak in a game does not cost a minute at a lower quality:
+
+  | Average encode, of the frame period | 60 to 30 fps after | Smaller preset (at 30 fps) after |
+  |---|---|---|
+  | over 200 % | 1 window | 1 window |
+  | over 150 % | 2 windows of 6 | 1 window |
+  | over 120 % | 4 windows of 6 | 2 windows of 6 |
+  | over 105 % | 4 windows of 6 | 4 windows of 6 |
+
+  A late frame is sent as soon as the encoder is free, so a little over the period few frames are
+  lost (about 57 of 60 fps at 104 %), and up to twice the period no gap between frames is longer
+  than at 30 fps. An encoder that stays over the period is lowered even so: it would keep a core,
+  or the GPU's encoder, busy all the time, next to a game that needs it.
 - **And raises it back.** The steps lowered come back one at a time, last first, up to the
   profile the host chose, once the encoder has room for the step above. The room is predicted
   from the frames with something new on screen (repeats of a still screen say nothing): a
@@ -73,10 +86,10 @@ test, four slices were no faster in this mode).
   closely for a frame rate step (within 13 % in measurements) and less for a size step (up to
   45 % over), so a rate step needs the prediction within 75 % of the new frame period and a size
   step within 60 %; at most 10 % of the new frames may be predicted over the period (fast games
-  have keyframes that cost several times their other frames). Four windows in a row must show
+  have frames that cost several times the others). Four windows in a row must show
   room, at least a minute after the last change, and a raise lowered again within 3 minutes
   makes the next one wait four times longer (1, 4, then 10 minutes). The values come from a
-  simulation of sessions on measured encode times; see `v6cast-runtime/src/encoder_load.rs`.
+  simulation of sessions, games included, on measured encode times; see `v6cast-runtime/src/encoder_load.rs`.
 
 ## Hardware encode on Fedora
 

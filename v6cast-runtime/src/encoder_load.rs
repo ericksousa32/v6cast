@@ -3,10 +3,11 @@
 //!
 //! An encoder that needs longer than a frame period for each frame cannot
 //! send the target frame rate: the pacer skips the ticks it misses, and the
-//! stream stutters. openh264 at 1080p60 and above is the usual case.
-//! [`EncoderLoad`] adds up the time the encoder spends per frame over a
-//! window of [`LOAD_WINDOW`]; when the average is over [`BUSY_LIMIT`] of the
-//! frame period, the host lowers the profile one step ([`lower`]):
+//! stream stutters. openh264 at 1080p60 and above is the usual case, and
+//! either kind of encoder next to a game that keeps the processor or the GPU
+//! busy. [`EncoderLoad`] adds up the time the encoder spends per frame over
+//! windows of [`LOAD_WINDOW`], and the host lowers the profile one step
+//! ([`lower`]) when they show an overload that lasts:
 //!
 //! * the frame rate first, keeping the size: 60 fps to 30 fps, which halves
 //!   the encoder's work and keeps text sharp;
@@ -16,8 +17,27 @@
 //! * at 720p 30 (or the smallest size at 30 fps) it stays: the host only
 //!   reports that the encoder does not keep up.
 //!
-//! Each profile change starts a new window, so a step is judged on the new
-//! encoder alone.
+//! Each profile change starts a new window and forgets the earlier ones, so
+//! a step is judged on the new encoder alone.
+//!
+//! # When it is an overload
+//!
+//! The worse the encoder falls behind, the fewer windows it takes, out of
+//! the last [`LOAD_HISTORY`] ([`RATE_LIMITS`] at 60 fps, [`SIZE_LIMITS`] at
+//! 30 fps). Lowering at the first window a little over would cost more than
+//! it saves:
+//!
+//! * a late frame is sent as soon as the encoder is free, so an encoder a
+//!   little over the period loses few frames (57 of 60 fps at 104 %);
+//! * up to twice the period, the gap between two frames sent at 60 fps is
+//!   two ticks at most, never longer than at 30 fps. Only above that is
+//!   30 fps smoother at every moment, so only that lowers it at once;
+//! * a game has short peaks (a loading screen, an explosion) that are over
+//!   before a lower profile helps, and each step down lasts a minute or more;
+//! * but an encoder that stays over the period keeps a core or the GPU's
+//!   encoder busy all the time, which the game needs too: 20 s of it in the
+//!   last 30 lower the profile even when the loss is small;
+//! * at 30 fps there is less to lose, so the limits are lower.
 //!
 //! # Going back up
 //!
@@ -38,9 +58,8 @@
 //!   rate (measured: within 13 % for a rate step, up to 45 % over for a
 //!   size step);
 //! * at most [`OVERRUN_LIMIT`] of the new frames may be predicted over the
-//!   target's period. Content whose keyframes cost several times its other
-//!   frames (a fast game) drops ticks with an average that fits, which the
-//!   average alone would miss, and so would the lowering;
+//!   target's period: content whose keyframes cost several times its other
+//!   frames (a fast game) skips ticks with an average that fits;
 //! * [`RAISE_WINDOWS`] windows in a row must show room, and [`FIRST_WAIT`]
 //!   must have passed since the last change.
 //!
@@ -50,12 +69,14 @@
 //! background job) does not move the profile up and down all session. A
 //! profile the host chooses is a new ceiling, and recovery starts over.
 //!
-//! The values come from a simulation of sessions on measured openh264 encode
-//! times (five kinds of content, three sizes, both rates, slower and faster
-//! processors): a heavy program for a few minutes, content that changes, a
-//! background job that comes and goes.
+//! The values come from a simulation of sessions, both ways, on openh264
+//! encode times measured alone and next to a game-like load on half to all
+//! of the cores (six kinds of content, three sizes, both rates, slower and
+//! faster processors), and on a model of a hardware encoder that waits for a
+//! busy GPU: steady play, matches with menus and loading screens, bursts, a
+//! heavy program for a few minutes, a background job that comes and goes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use v6cast_media::{FrameRate, Preset, Resolution};
@@ -65,9 +86,50 @@ use crate::source::output_for;
 /// Time over which the encode times are averaged before deciding.
 pub const LOAD_WINDOW: Duration = Duration::from_secs(5);
 
-/// Share of the frame period the average encode may take. Above it the
-/// frames sent fall under about 90 % of the target rate.
-pub const BUSY_LIMIT: f64 = 0.9;
+/// Windows remembered to tell a load that lasts from a peak: 30 s.
+pub const LOAD_HISTORY: usize = 6;
+
+/// How far behind, and how often, is an overload.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LoadLimit {
+    /// Share of the frame period the average encode of a window may take.
+    pub share: f64,
+    /// Windows over it, of the last [`LOAD_HISTORY`], that make an overload.
+    pub windows: usize,
+}
+
+/// What lowers 60 fps to 30 fps. Under twice the period the stream still
+/// has more frames than at 30 fps, and no longer gaps.
+pub const RATE_LIMITS: [LoadLimit; 3] = [
+    LoadLimit {
+        share: 2.0,
+        windows: 1,
+    },
+    LoadLimit {
+        share: 1.5,
+        windows: 2,
+    },
+    LoadLimit {
+        share: 1.05,
+        windows: 4,
+    },
+];
+
+/// What lowers the size at 30 fps: 1.5 is 20 fps sent, 1.2 is 25 fps.
+pub const SIZE_LIMITS: [LoadLimit; 3] = [
+    LoadLimit {
+        share: 1.5,
+        windows: 1,
+    },
+    LoadLimit {
+        share: 1.2,
+        windows: 2,
+    },
+    LoadLimit {
+        share: 1.05,
+        windows: 4,
+    },
+];
 
 /// Windows in a row that must show room before a raise: 20 s.
 pub const RAISE_WINDOWS: u32 = 4;
@@ -99,7 +161,7 @@ pub const WAIT_FACTOR: u32 = 4;
 /// Longest wait before a raise.
 pub const LONGEST_WAIT: Duration = Duration::from_secs(600);
 
-/// A window in which the encoder did not keep up.
+/// An encoder that does not keep up, as its last window shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Overload {
     /// Average time the encoder took per frame.
@@ -119,6 +181,8 @@ pub struct Window {
     pub ticks: u32,
     /// Time each frame with something new on screen took.
     pub new_frames: Vec<Duration>,
+    /// It is over a limit, with enough of the windows before it.
+    pub overloaded: bool,
 }
 
 /// A step up from the current profile.
@@ -158,9 +222,9 @@ pub struct Prediction {
 }
 
 impl Window {
-    /// The overload, when the encoder did not keep up.
+    /// The overload, when the encoder does not keep up. See the module docs.
     pub fn overload(&self) -> Option<Overload> {
-        (self.average.as_secs_f64() > self.period.as_secs_f64() * BUSY_LIMIT).then_some(Overload {
+        self.overloaded.then_some(Overload {
             average: self.average,
             period: self.period,
         })
@@ -197,11 +261,16 @@ impl Window {
     }
 }
 
-/// Encode times of the current window. See the module docs.
+/// Encode times of the current window, and how the last ones went. See the
+/// module docs.
 #[derive(Debug, Clone)]
 pub struct EncoderLoad {
     period: Duration,
     window: Duration,
+    limits: [LoadLimit; 3],
+    /// Share of the period the average encode took in each of the last
+    /// [`LOAD_HISTORY`] windows, the latest last.
+    history: VecDeque<f64>,
     /// Tick time of the window's first frame; `None` before it.
     start: Option<Instant>,
     busy: Duration,
@@ -218,6 +287,11 @@ impl EncoderLoad {
         Self {
             period: period_of(rate),
             window,
+            limits: match rate {
+                FrameRate::Fps60 => RATE_LIMITS,
+                FrameRate::Fps30 => SIZE_LIMITS,
+            },
+            history: VecDeque::with_capacity(LOAD_HISTORY),
             start: None,
             busy: Duration::ZERO,
             frames: 0,
@@ -246,16 +320,32 @@ impl EncoderLoad {
         }
         let ticks = (span.as_secs_f64() / self.period.as_secs_f64()).round() as u32 + 1;
         let kept = self.new_frames.len();
+        let average = self.busy / self.frames;
         let window = Window {
-            average: self.busy / self.frames,
+            average,
             period: self.period,
             ticks,
             new_frames: std::mem::replace(&mut self.new_frames, Vec::with_capacity(kept)),
+            overloaded: self.is_overload(average),
         };
         self.start = None;
         self.busy = Duration::ZERO;
         self.frames = 0;
         Some(window)
+    }
+
+    /// Remembers a window whose frames took `average`; whether it is over a
+    /// limit that enough of the last windows were over too.
+    fn is_overload(&mut self, average: Duration) -> bool {
+        let share = average.as_secs_f64() / self.period.as_secs_f64();
+        if self.history.len() == LOAD_HISTORY {
+            self.history.pop_front();
+        }
+        self.history.push_back(share);
+        self.limits.iter().any(|limit| {
+            share > limit.share
+                && self.history.iter().filter(|&&s| s > limit.share).count() >= limit.windows
+        })
     }
 }
 
@@ -389,20 +479,85 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn an_encoder_within_the_period_is_fine() {
-        let mut load = EncoderLoad::new(FrameRate::Fps60);
-        // 14 ms of 16.7: 84 %.
-        assert!(run(&mut load, Instant::now(), 20, Duration::from_millis(14)).is_empty());
+    /// Feeds a window for each share of the frame period in `shares`;
+    /// returns the windows (from 1) that were an overload.
+    fn overloaded_at(rate: FrameRate, shares: &[f64]) -> Vec<usize> {
+        let mut load = EncoderLoad::new(rate);
+        let period = period_of(rate);
+        let mut at = Instant::now();
+        let mut found = Vec::new();
+        for (n, share) in shares.iter().enumerate() {
+            loop {
+                let window = load.record(at, period.mul_f64(*share), false);
+                at += period;
+                if let Some(window) = window {
+                    if window.overload().is_some() {
+                        found.push(n + 1);
+                    }
+                    break;
+                }
+            }
+        }
+        found
     }
 
     #[test]
-    fn an_encoder_over_the_limit_is_reported_once_a_window() {
+    fn an_encoder_at_its_period_is_fine() {
+        for rate in [FrameRate::Fps60, FrameRate::Fps30] {
+            for share in [0.84, 0.96, 1.04] {
+                assert!(
+                    overloaded_at(rate, &[share; 40]).is_empty(),
+                    "{share} {rate:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_worse_the_overload_the_sooner_it_counts() {
+        let first = |rate, share| overloaded_at(rate, &[share; 8])[0];
+        // 60 fps: 20 s a little over, 10 s at 1.6, at once over twice.
+        assert_eq!(first(FrameRate::Fps60, 1.1), 4);
+        assert_eq!(first(FrameRate::Fps60, 1.4), 4);
+        assert_eq!(first(FrameRate::Fps60, 1.6), 2);
+        assert_eq!(first(FrameRate::Fps60, 2.1), 1);
+        // 30 fps has less to lose.
+        assert_eq!(first(FrameRate::Fps30, 1.1), 4);
+        assert_eq!(first(FrameRate::Fps30, 1.3), 2);
+        assert_eq!(first(FrameRate::Fps30, 1.6), 1);
+    }
+
+    #[test]
+    fn a_peak_alone_is_not_an_overload() {
+        // A loading screen now and then, over five seconds each.
+        let peaks = [0.7, 1.8, 0.7, 0.7, 0.7, 0.7, 0.7, 1.8, 0.7, 0.7];
+        assert!(overloaded_at(FrameRate::Fps60, &peaks).is_empty());
+        // Two of them within 30 s are.
+        let close = [0.7, 1.8, 0.7, 0.7, 0.7, 0.7, 1.8, 0.7];
+        assert_eq!(overloaded_at(FrameRate::Fps60, &close), vec![7]);
+    }
+
+    #[test]
+    fn a_game_that_is_heavy_on_and_off_counts_over_30_s() {
+        // Action and calm in turn never make four windows in a row, but do
+        // make four of six.
+        let game = [1.2, 1.2, 0.8, 1.2, 0.8, 1.2, 0.8];
+        assert_eq!(overloaded_at(FrameRate::Fps60, &game), vec![6]);
+        // Half of the time over is not enough.
+        let half = [1.2, 0.8].repeat(10);
+        assert!(overloaded_at(FrameRate::Fps60, &half).is_empty());
+        // A calm window is never the one that counts.
+        let after = [1.1, 1.1, 1.1, 0.7, 0.7];
+        assert!(overloaded_at(FrameRate::Fps60, &after).is_empty());
+    }
+
+    #[test]
+    fn an_overload_carries_the_average_and_the_period() {
         let mut load = EncoderLoad::new(FrameRate::Fps60);
-        // 16 ms of 16.7: 96 %, over the 90 % limit.
-        let over = run(&mut load, Instant::now(), 12, Duration::from_millis(16));
+        // 40 ms of 16.7, once a window.
+        let over = run(&mut load, Instant::now(), 12, Duration::from_millis(40));
         assert_eq!(over.len(), 2, "{over:?}");
-        assert_eq!(over[0].average, Duration::from_millis(16));
+        assert_eq!(over[0].average, Duration::from_millis(40));
         assert_eq!(over[0].period, period_of(FrameRate::Fps60));
     }
 
@@ -424,14 +579,17 @@ mod tests {
     }
 
     #[test]
-    fn a_restart_drops_the_window_so_far() {
+    fn a_restart_drops_the_windows_so_far() {
         let mut load = EncoderLoad::new(FrameRate::Fps60);
         let start = Instant::now();
+        // One window at 1.7 times the period, and most of a second one.
         let slow = Duration::from_millis(28);
-        assert!(run(&mut load, start, 4, slow).is_empty());
+        assert!(run(&mut load, start, 9, slow).is_empty());
+        assert_eq!(load.history.len(), 1);
         load.restart(FrameRate::Fps30);
-        // A whole new window, at 30 fps: 28 ms of 33.3 ms is 84 %.
-        let later = start + Duration::from_secs(4);
+        assert!(load.history.is_empty());
+        // Whole new windows, at 30 fps: 28 ms of 33.3 ms is 84 %.
+        let later = start + Duration::from_secs(9);
         let over: Vec<_> = (0..300u32)
             .filter_map(|i| {
                 load.record(later + period_of(FrameRate::Fps30) * i, slow, false)
@@ -509,6 +667,7 @@ mod tests {
             period: P30,
             ticks: 151,
             new_frames: new,
+            overloaded: false,
         }
     }
 

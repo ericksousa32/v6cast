@@ -35,7 +35,7 @@
 //! * per-buffer capture errors and single encode errors are counted and the
 //!   stream goes on; an encoder that cannot be opened for a size drops the
 //!   frames of that size until the size changes;
-//! * when the encoder takes longer than the frame period on average
+//! * when the encoder keeps taking longer than the frame period
 //!   ([`crate::encoder_load`], unless [`HostConfig::auto_profile`] is off),
 //!   a [`VideoEvent::ProfileLowered`] says which profile comes next; once it
 //!   has room again for a step it lowered, a [`VideoEvent::ProfileRaised`]
@@ -576,7 +576,7 @@ impl HostVideo {
         });
     }
 
-    /// The encoder of `size` frames did not keep up over a window.
+    /// The encoder of `size` frames does not keep up.
     fn on_overload(
         &mut self,
         over: Overload,
@@ -1279,9 +1279,12 @@ pub(crate) mod tests {
 
     #[test]
     fn a_slow_encoder_lowers_the_rate_and_keeps_the_size() {
-        // 20 ms a frame at 1080p: over 16.7 ms, well within 33.3 ms.
+        // 20 ms a frame at 1080p: over 16.7 ms, well within 33.3 ms. A
+        // little over the period, it takes 20 s to count.
         let (mut rig, log) = slow_rig(true, vec![(r(1920, 1080), Duration::from_millis(20))]);
-        let events = rig.run(Duration::from_secs(20));
+        let mut events = rig.run(Duration::from_secs(15));
+        assert!(lowered(&events).is_empty());
+        events.extend(rig.run(Duration::from_secs(15)));
         assert_eq!(
             lowered(&events),
             vec![(
@@ -1328,7 +1331,7 @@ pub(crate) mod tests {
                 (r(1280, 720), Duration::from_millis(18)),
             ],
         );
-        let events = rig.run(Duration::from_secs(30));
+        let events = rig.run(Duration::from_secs(40));
         assert_eq!(
             lowered(&events),
             vec![
@@ -1364,7 +1367,22 @@ pub(crate) mod tests {
     #[test]
     fn a_fixed_profile_is_never_lowered() {
         let (mut rig, _) = slow_rig(false, vec![(r(1920, 1080), Duration::from_millis(25))]);
-        let events = rig.run(Duration::from_secs(20));
+        let events = rig.run(Duration::from_secs(40));
+        assert!(lowered(&events).is_empty());
+        assert_eq!(rig.video.profile(), (Preset::P1080, FrameRate::Fps60));
+    }
+
+    #[test]
+    fn a_short_peak_of_load_changes_nothing() {
+        // 12 ms a frame; 24 ms (1.4 times the period) for 8 s in every 40.
+        let (mut rig, log) = slow_rig(true, vec![(r(1920, 1080), Duration::from_millis(12))]);
+        let mut events = Vec::new();
+        for _ in 0..4 {
+            slow_down(&log, 1.0);
+            events.extend(rig.run(Duration::from_secs(32)));
+            slow_down(&log, 2.0);
+            events.extend(rig.run(Duration::from_secs(8)));
+        }
         assert!(lowered(&events).is_empty());
         assert_eq!(rig.video.profile(), (Preset::P1080, FrameRate::Fps60));
     }
@@ -1372,8 +1390,9 @@ pub(crate) mod tests {
     const P1080_60: (Preset, FrameRate) = (Preset::P1080, FrameRate::Fps60);
     const P1080_30: (Preset, FrameRate) = (Preset::P1080, FrameRate::Fps30);
 
-    /// A 640x360 window at 1080p 60 whose frames take 10 ms, twice as long
-    /// while another program is busy: 20 ms is over 60 fps, 10 ms fits.
+    /// A 640x360 window at 1080p 60 whose frames take 10 ms, [`BUSY`] times
+    /// as long while another program is busy: over twice the period of
+    /// 60 fps, which lowers it after one window.
     fn small_window_rig() -> (Rig, FakeEncoders) {
         let script = vec![Segment::moving(Duration::ZERO, r(640, 360), 60)];
         slow_rig_for(
@@ -1384,10 +1403,12 @@ pub(crate) mod tests {
         )
     }
 
+    const BUSY: f64 = 3.4;
+
     #[test]
     fn a_lowered_rate_comes_back_once_the_encoder_has_room() {
         let (mut rig, log) = small_window_rig();
-        slow_down(&log, 2.0);
+        slow_down(&log, BUSY);
         let mut events = rig.run(Duration::from_secs(10));
         assert_eq!(lowered(&events), vec![(P1080_60, P1080_30)]);
         slow_down(&log, 1.0);
@@ -1420,13 +1441,13 @@ pub(crate) mod tests {
     #[test]
     fn a_raise_that_does_not_hold_waits_four_times_longer() {
         let (mut rig, log) = small_window_rig();
-        slow_down(&log, 2.0);
+        slow_down(&log, BUSY);
         let mut events = rig.run(Duration::from_secs(10));
         slow_down(&log, 1.0);
         events.extend(rig.run(Duration::from_secs(60)));
         assert_eq!(raised(&events).len(), 1);
         // The other program is back right after the raise.
-        slow_down(&log, 2.0);
+        slow_down(&log, BUSY);
         events.extend(rig.run(Duration::from_secs(10)));
         assert_eq!(lowered(&events).len(), 2);
         assert_eq!(rig.video.stats().failed_raises, 1);
@@ -1455,8 +1476,8 @@ pub(crate) mod tests {
                 (r(1280, 720), Duration::from_millis(6)),
             ],
         );
-        // Three times slower: 33 ms, too slow even for 30 fps at Native.
-        slow_down(&log, 3.0);
+        // Five times slower: 55 ms, too slow even for 30 fps at Native.
+        slow_down(&log, 5.0);
         let mut events = rig.run(Duration::from_secs(15));
         let p720 = (Preset::P720, FrameRate::Fps30);
         assert_eq!(
@@ -1484,7 +1505,7 @@ pub(crate) mod tests {
     #[test]
     fn the_hosts_choice_is_the_profile_to_come_back_to() {
         let (mut rig, log) = small_window_rig();
-        slow_down(&log, 2.0);
+        slow_down(&log, BUSY);
         let mut events = rig.run(Duration::from_secs(10));
         assert_eq!(lowered(&events).len(), 1);
         // The host keeps 30 fps: nothing to come back to.
@@ -1507,7 +1528,7 @@ pub(crate) mod tests {
             script,
             vec![(r(640, 360), Duration::from_millis(10))],
         );
-        slow_down(&log, 2.0);
+        slow_down(&log, BUSY);
         let mut events = rig.run(Duration::from_secs(10));
         assert_eq!(lowered(&events).len(), 1);
         slow_down(&log, 1.0);

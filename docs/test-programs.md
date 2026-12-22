@@ -59,8 +59,9 @@ Options: `--bitrate MBIT` starts with a fixed bitrate, `--baseline` codes Constr
 instead of Main on a hardware encoder (if a viewer cannot decode Main), `--keyframe-interval
 SECONDS` sets the periodic IDR (2 s by default, 1 to 10 s), `--software` uses openh264 only.
 
-**A slow encoder lowers the profile.** When the encoder takes longer than a frame period on
-average over 5 seconds (openh264 at 1080p60 and above), the host first goes from 60 to 30 fps,
+**A slow encoder lowers the profile.** When the encoder keeps taking longer than a frame period
+(openh264 at 1080p60 and above, or next to a heavy game), for 5 seconds when it is far behind and
+20 when it is a little, the host first goes from 60 to 30 fps,
 keeping the size, which halves the encoder's work and keeps text sharp. Only if the encoder
 still does not keep up at 30 fps does it lower the preset one step at a time (native and 1440p
 to 1080p, then 720p), so 1080p 30 comes before 720p 30. It prints each step with the encode
