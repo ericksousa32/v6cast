@@ -1,6 +1,7 @@
 //! The settings panel: opened with the gear under the sidebar, it covers the
 //! window like a dialog, with its sections on the left and the chosen one on
-//! the right. One section for now, System.
+//! the right. One section for now, System: hardware acceleration, and the
+//! Recent list's invites.
 //!
 //! What it changes is saved at once, as every other choice. The video
 //! backend is read when a share or a connection starts, so a session that
@@ -102,8 +103,36 @@ impl App {
                 {
                     self.prefs.get_mut().hardware_acceleration = on;
                 }
+                ui.add_space(28.0);
+                self.recent_setting(ui, t);
             });
         close
+    }
+
+    /// What the Recent list keeps, and the button that empties it.
+    fn recent_setting(&mut self, ui: &mut Ui, t: &Strings) {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        ui.label(RichText::new(t.settings_recent).font(theme::semibold(15.0)));
+        ui.add(
+            egui::Label::new(
+                RichText::new(t.settings_recent_sub)
+                    .size(13.0)
+                    .color(theme::MUTED),
+            )
+            .wrap(),
+        );
+        ui.add_space(8.0);
+        let any = !self.recents.entries().is_empty();
+        let clear = ui.add_enabled(
+            any,
+            egui::Button::new(RichText::new(t.clear_recent).size(13.0))
+                .fill(theme::BORDER)
+                .corner_radius(CornerRadius::same(8))
+                .min_size(vec2(0.0, 32.0)),
+        );
+        if clear.clicked() {
+            self.clear_recents();
+        }
     }
 }
 

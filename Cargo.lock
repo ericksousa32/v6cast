@@ -3890,6 +3890,7 @@ dependencies = [
  "getrandom 0.4.3",
  "png",
  "pollster",
+ "ring",
  "serde",
  "sys-locale",
  "toml",
@@ -3898,6 +3899,7 @@ dependencies = [
  "v6cast-protocol",
  "v6cast-runtime",
  "wgpu",
+ "windows",
  "winit",
 ]
 

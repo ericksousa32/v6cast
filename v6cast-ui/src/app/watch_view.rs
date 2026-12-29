@@ -43,7 +43,7 @@ impl App {
         }
     }
 
-    fn loudness(&self) -> Loudness {
+    pub(super) fn loudness(&self) -> Loudness {
         let prefs = self.prefs.get();
         Loudness {
             muted: prefs.muted,
@@ -68,7 +68,7 @@ impl App {
         let height = if matches!(self.watch.phase, Phase::Connecting(_)) {
             170.0
         } else {
-            420.0
+            450.0
         };
         ui.add_space(((ui.available_height() - height) / 2.0).max(24.0));
         ui.vertical_centered(|ui| {
@@ -85,8 +85,13 @@ impl App {
                         ui.label(RichText::new(t.watch_card_sub).color(theme::MUTED));
                         ui.add_space(12.0);
                         if let Phase::Connecting(connecting) = &self.watch.phase {
-                            let addr = v6cast_net::addr::unmapped(connecting.addr);
-                            self.connecting(ui, t, &addr.to_string());
+                            // A host of the Recent list shows by its name.
+                            let to = match connecting.label.as_deref().map(str::trim) {
+                                Some("") => t.unnamed_host.to_owned(),
+                                Some(host) => host.to_owned(),
+                                None => v6cast_net::addr::unmapped(connecting.addr).to_string(),
+                            };
+                            self.connecting(ui, t, &to);
                         } else {
                             self.form_fields(ui, t);
                         }
@@ -129,6 +134,8 @@ impl App {
         ui.add_space(8.0);
         field_label(ui, t.your_name);
         submit |= text_field(ui, &mut form.name, "", false, false);
+        ui.add_space(6.0);
+        check_box(ui, &mut form.remember, t.remember_invite);
         if let Some(notice) = &form.notice {
             ui.add_space(8.0);
             notice_box(ui, t, notice);
@@ -555,6 +562,54 @@ pub(super) fn icon_button(ui: &mut Ui, icon: Icon, tip: &str, on: bool) -> egui:
     icons::paint(ui.painter(), rect, 20.0, icon, theme::TEXT);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
     response.on_hover_text(tip)
+}
+
+/// A box to tick, with its text; drawn to show on the dark card.
+fn check_box(ui: &mut Ui, on: &mut bool, text: &str) -> egui::Response {
+    const SIZE: f32 = 18.0;
+    const GAP: f32 = 8.0;
+    let galley =
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), FontId::proportional(13.0), theme::TEXT);
+    let size = vec2(SIZE + GAP + galley.size().x, SIZE.max(galley.size().y));
+    let (rect, mut response) = ui.allocate_exact_size(size, Sense::click());
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, *on, text));
+    let tick = Rect::from_min_size(
+        pos2(rect.left(), rect.center().y - SIZE / 2.0),
+        egui::Vec2::splat(SIZE),
+    );
+    if *on {
+        ui.painter().rect_filled(tick, 4.0, theme::ACCENT);
+        let c = tick.center();
+        ui.painter().add(egui::Shape::line(
+            vec![
+                c + vec2(-4.5, 0.0),
+                c + vec2(-1.5, 3.5),
+                c + vec2(4.5, -3.5),
+            ],
+            Stroke::new(2.0, Color32::WHITE),
+        ));
+    } else {
+        let edge = if response.hovered() {
+            theme::MUTED
+        } else {
+            theme::BORDER
+        };
+        ui.painter().rect(
+            tick,
+            4.0,
+            theme::SIDEBAR,
+            Stroke::new(1.5, edge),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let text_at = pos2(tick.right() + GAP, rect.center().y - galley.size().y / 2.0);
+    ui.painter().galley(text_at, galley, theme::TEXT);
+    response.on_hover_cursor(CursorIcon::PointingHand)
 }
 
 pub(super) fn primary_button(ui: &mut Ui, text: &str, fill: Color32) -> egui::Response {

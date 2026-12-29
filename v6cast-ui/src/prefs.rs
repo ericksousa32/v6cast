@@ -67,6 +67,9 @@ pub struct Prefs {
     /// Encode and decode video on the GPU when it can; off, on the CPU
     /// (openh264). Read when a share or a connection starts.
     pub hardware_acceleration: bool,
+    /// The Recent list, each entry sealed (see [`crate::recent`]): the
+    /// file never holds a remembered invite as it is.
+    pub recent: Vec<String>,
 }
 
 impl Default for Prefs {
@@ -84,6 +87,7 @@ impl Default for Prefs {
             muted: false,
             show_stats: false,
             hardware_acceleration: true,
+            recent: Vec::new(),
         }
     }
 }
@@ -104,6 +108,8 @@ impl fmt::Debug for Prefs {
             .field("muted", &self.muted)
             .field("show_stats", &self.show_stats)
             .field("hardware_acceleration", &self.hardware_acceleration)
+            // Sealed, and still not for the logs.
+            .field("recent", &self.recent.len())
             .finish()
     }
 }
@@ -137,6 +143,7 @@ struct WatchFile {
     volume: Option<u32>,
     muted: Option<bool>,
     stats: Option<bool>,
+    recent: Option<Vec<String>>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -215,6 +222,7 @@ impl Prefs {
                 .system
                 .hardware_acceleration
                 .unwrap_or(d.hardware_acceleration),
+            recent: file.watch.recent.unwrap_or_default(),
         })
     }
 
@@ -262,6 +270,7 @@ impl Prefs {
                 volume: Some(u32::from(self.volume.min(100))),
                 muted: Some(self.muted),
                 stats: Some(self.show_stats),
+                recent: (!self.recent.is_empty()).then(|| self.recent.clone()),
             },
             system: SystemFile {
                 hardware_acceleration: Some(self.hardware_acceleration),
@@ -335,6 +344,11 @@ impl Store {
         &self.prefs
     }
 
+    /// The file the preferences are saved to; `None` in memory.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
     pub fn get_mut(&mut self) -> &mut Prefs {
         &mut self.prefs
     }
@@ -387,7 +401,7 @@ impl Store {
 }
 
 #[cfg(unix)]
-fn create_private_dir(dir: &Path) -> io::Result<()> {
+pub(crate) fn create_private_dir(dir: &Path) -> io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     fs::DirBuilder::new()
         .recursive(true)
@@ -396,12 +410,12 @@ fn create_private_dir(dir: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn create_private_dir(dir: &Path) -> io::Result<()> {
+pub(crate) fn create_private_dir(dir: &Path) -> io::Result<()> {
     fs::create_dir_all(dir)
 }
 
 #[cfg(unix)]
-fn create_private_file(path: &Path) -> io::Result<fs::File> {
+pub(crate) fn create_private_file(path: &Path) -> io::Result<fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     fs::OpenOptions::new()
         .write(true)
@@ -412,7 +426,7 @@ fn create_private_file(path: &Path) -> io::Result<fs::File> {
 }
 
 #[cfg(not(unix))]
-fn create_private_file(path: &Path) -> io::Result<fs::File> {
+pub(crate) fn create_private_file(path: &Path) -> io::Result<fs::File> {
     fs::File::create(path)
 }
 
@@ -446,6 +460,7 @@ mod tests {
             muted: true,
             show_stats: true,
             hardware_acceleration: false,
+            recent: vec!["00ff".into(), "a1b2".into()],
         }
     }
 
@@ -533,6 +548,15 @@ mod tests {
     #[test]
     fn the_fixed_token_never_shows_in_debug() {
         assert!(!format!("{:?}", sample()).contains("horse"));
+    }
+
+    #[test]
+    fn the_recent_list_is_written_only_when_it_has_entries() {
+        assert!(!Prefs::default().to_toml().contains("recent"));
+        let text = sample().to_toml();
+        assert!(text.contains("recent = ["), "{text}");
+        let debug = format!("{:?}", sample());
+        assert!(!debug.contains("00ff"), "{debug}");
     }
 
     #[test]

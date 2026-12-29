@@ -68,6 +68,9 @@ whether the statistics show are remembered.
 The gear next to the user's name opens the [settings](application.md#settings): **Use hardware
 acceleration** turns the GPU's encoder and decoder off (openh264 on the processor is used).
 
+With **Remember in Recent** ticked on the form, the host's invite is kept, encrypted, in the
+[Recent](application.md#recent) list of the sidebar, to connect again with one click.
+
 Its choices are saved in `~/.config/v6cast/config.toml` (Linux) or `%APPDATA%\v6cast\config.toml`
 (Windows); see [the application](application.md#saved-choices-and-the-invite) for the invite format.
 
