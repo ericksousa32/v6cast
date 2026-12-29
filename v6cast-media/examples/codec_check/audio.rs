@@ -1,12 +1,14 @@
 //! The audio check: a few seconds of the system's audio, as the host takes it
 //! for a monitor, through the Opus encoder; and whether this Windows can take
-//! a window's own audio (process loopback, tried on this program itself).
+//! a window's own audio (process loopback, tried on this program itself with
+//! a quiet tone it plays).
 //!
 //! No device or application name reaches the log.
 
 use std::time::{Duration, Instant};
 
 use v6cast_media::audio::opus::OpusEncoder;
+use v6cast_media::audio::playback::{AudioPlayer, PlayoutSource};
 use v6cast_media::audio::{
     AudioCapture, AudioPlan, SilentReason, WindowIdentity, CHANNELS, SAMPLE_RATE,
 };
@@ -17,6 +19,13 @@ use crate::cases::check;
 /// Average Opus encoding time per 10 ms frame under which audio takes under
 /// a tenth of one core (a 4-core Xeon VM measured 369 us, under 4 %).
 const ENCODE_OK_US: f64 = 1000.0;
+
+/// How long the tone of the window audio check plays.
+const TONE_SECONDS: f64 = 1.5;
+/// The tone's level: quiet (-26 dBFS), a 440 Hz beep.
+const TONE_LEVEL: f32 = 0.05;
+/// The lowest peak that counts as the tone coming back (-40 dBFS).
+const TONE_HEARD: f32 = 0.01;
 
 pub fn run_audio(subject: &str, seconds: f64) {
     let chk = |item: &str, status: &str, note: &str| check(subject, item, status, note);
@@ -116,9 +125,11 @@ fn system_loopback(chk: &impl Fn(&str, &str, &str), seconds: f64) {
     }
 }
 
-/// Tries process loopback on this program: it plays nothing, but whether
-/// Windows opens the stream says whether a shared window's audio can be
-/// taken on this machine.
+/// Tries process loopback on this program, then plays a quiet tone for a
+/// moment: the tone coming back through the loopback shows that a shared
+/// window's own audio arrives, not only that Windows opens the stream. That
+/// matters on Windows 10 before build 20348, the first that Microsoft
+/// documents for process loopback.
 fn process_loopback(chk: &impl Fn(&str, &str, &str)) {
     let me = WindowIdentity {
         process_id: Some(std::process::id()),
@@ -126,17 +137,91 @@ fn process_loopback(chk: &impl Fn(&str, &str, &str)) {
     };
     let audio = AudioCapture::start_with_epoch(CaptureSource::Window, Some(&me), MediaEpoch::now());
     match audio.plan() {
-        AudioPlan::Process { .. } => chk(
-            "window audio",
+        AudioPlan::Process { .. } => chk("window audio", "OK", "process loopback opened"),
+        AudioPlan::Silent(SilentReason::NeedsNewerWindows) => {
+            chk(
+                "window audio",
+                "INFO",
+                "not on this Windows (needs Windows 10 version 2004 or later): a shared window sends the whole system's audio",
+            );
+            return;
+        }
+        AudioPlan::Silent(reason) => {
+            chk("window audio", "FAIL", &reason.to_string());
+            return;
+        }
+        _ => {
+            chk("window audio", "INFO", "taken another way on this system");
+            return;
+        }
+    }
+    let player = match AudioPlayer::start(Box::new(Tone::default())) {
+        Ok(player) => player,
+        Err(e) => {
+            chk(
+                "window audio tone",
+                "INFO",
+                &format!("no tone could play ({e}), so whether a window's own audio arrives is not known"),
+            );
+            return;
+        }
+    };
+    // The tone stops when the player drops, at the end of this block.
+    let (samples, peak) = {
+        let _player = player;
+        let until = Instant::now() + Duration::from_secs_f64(TONE_SECONDS);
+        let (mut samples, mut peak) = (0usize, 0f32);
+        while Instant::now() < until {
+            if let Some(chunk) = audio.recv_timeout(Duration::from_millis(50)) {
+                samples += chunk.samples.len() / CHANNELS as usize;
+                peak = chunk.samples.iter().fold(peak, |p, s| p.max(s.abs()));
+            }
+        }
+        (samples, peak)
+    };
+    let seconds = samples as f64 / f64::from(SAMPLE_RATE);
+    if peak >= TONE_HEARD {
+        chk(
+            "window audio tone",
             "OK",
-            "process loopback available: a shared window sends its own application's audio",
-        ),
-        AudioPlan::Silent(SilentReason::NeedsNewerWindows) => chk(
-            "window audio",
-            "INFO",
-            "not on this Windows (needs Windows 11 or Windows 10 build 20348+): a shared window is sent without audio, or with the whole system's audio if asked",
-        ),
-        AudioPlan::Silent(reason) => chk("window audio", "FAIL", &reason.to_string()),
-        _ => chk("window audio", "INFO", "taken another way on this system"),
+            &format!(
+                "the tone this program played came back: {seconds:.2} s of audio, peak {:.0} dBFS; a shared window sends its own application's audio",
+                20.0 * peak.log10()
+            ),
+        );
+    } else if samples > 0 {
+        chk(
+            "window audio tone",
+            "FAIL",
+            &format!("{seconds:.2} s of audio came back without the tone: a shared window would send silence"),
+        );
+    } else {
+        chk(
+            "window audio tone",
+            "FAIL",
+            "nothing came back while the tone played: a shared window would send silence",
+        );
+    }
+}
+
+/// A quiet 440 Hz tone, faded in and out over 20 ms so it starts and ends
+/// without a click.
+#[derive(Default)]
+struct Tone {
+    frame: u64,
+}
+
+impl PlayoutSource for Tone {
+    fn fill(&mut self, out: &mut [f32]) {
+        let rate = f64::from(SAMPLE_RATE);
+        let fade = rate * 0.020;
+        let length = rate * TONE_SECONDS;
+        for pair in out.as_chunks_mut::<{ CHANNELS as usize }>().0 {
+            let t = self.frame as f64;
+            let envelope = (t / fade).min((length - t) / fade).clamp(0.0, 1.0);
+            let value = (2.0 * std::f64::consts::PI * 440.0 * t / rate).sin() * envelope;
+            pair.fill(value as f32 * TONE_LEVEL);
+            self.frame += 1;
+        }
     }
 }

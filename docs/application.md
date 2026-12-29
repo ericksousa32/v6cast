@@ -25,7 +25,7 @@ games), keeps the drawing. The pictures stay in memory.
 The main area holds the quality (720p, 1080p, 1440p), the frame
 rate (30 or 60 fps), the audio (on or off: when on, a monitor sends the whole system's sound
 and a window its application's, or the system's where that cannot be taken apart, as on Linux
-and on Windows 10 before build 20348; a window whose application plays nothing stays silent)
+and on Windows 10 before version 2004; a window whose application plays nothing stays silent)
 and the invite card: the token is a new one for each session, or a fixed one
 (typed, or made and saved on this computer) so an invite can be used again. The invite is ready
 before the start, masked (only `v6cast://` shows: neither the address nor the token), with Show
