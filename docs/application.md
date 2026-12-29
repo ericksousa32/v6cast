@@ -25,7 +25,7 @@ games), keeps the drawing. The pictures stay in memory.
 The main area holds the quality (720p, 1080p, 1440p), the frame
 rate (30 or 60 fps), the audio (on or off: when on, a monitor sends the whole system's sound
 and a window its application's, or the system's where that cannot be taken apart, as on Linux
-and on Windows 10 before build 20348; a window whose application plays nothing stays silent)
+and on Windows 10 before version 2004; a window whose application plays nothing stays silent)
 and the invite card: the token is a new one for each session, or a fixed one
 (typed, or made and saved on this computer) so an invite can be used again. The invite is ready
 before the start, masked (only `v6cast://` shows: neither the address nor the token), with Show
@@ -92,6 +92,41 @@ shares the system's audio, which carries v6cast's own sound, and comes back as i
 share stops; `M` turns it on anyway. If the session ends (the host stops, the connection drops),
 the window returns to the form and says why.
 
+## Recent
+
+The sidebar of the home and watch screens lists the hosts this computer watched whose invite the
+user chose to keep: **Remember in Recent**, under the name on the watch form, is off by default
+and counts for one connection (it clears once connected). Sessions this computer shared are never
+listed. Each row shows
+the host's name and when it was last watched, newest first, ten at most. A click connects to it
+again under the form's name; the cross that shows on a row under the pointer forgets it.
+
+An invite of a fixed token keeps working from one session to the next. When the host refuses the
+token (without a fixed token each session has a new one, which ends the old invite), the row
+stays, marked **Invite expired**, without the invite, and no longer connects; a new invite of
+the same host (same address, or same name) with the box ticked takes its place. A remembered
+invite used again is brought up to date, its address included, with or without the box.
+
+While this computer watches or shares, the sidebar of the home and watch screens folds away, so
+the list neither shows on a shared screen nor beside the picture. A tab on the main area's left
+edge brings it back and folds it again; on the watch screen the tab shows with the other
+controls over the picture. The sidebar folds again at the next session. The share screen keeps
+its sidebar, the sources.
+
+The list never sits in `config.toml` as it is. Each entry (name, time and invite) is encrypted
+with ChaCha20-Poly1305 under a 256-bit key kept apart, and written as hex under `[watch]`
+`recent`:
+
+- on Linux the key is `~/.local/share/v6cast/recent.key` (`$XDG_DATA_HOME` when set), readable by
+  its owner only: a copy of `config.toml` alone (a backup, a file attached to a bug report)
+  gives nothing away, though whoever can read all of the user's files reads both;
+- on Windows the key is `%LOCALAPPDATA%\v6cast\recent.key`, protected by DPAPI: only this
+  Windows account on this computer opens it.
+
+The key is made with the first remembered invite. An entry that does not open (another key, a
+changed file) is dropped. **Clear the list**, in the settings, empties the list and deletes the
+key, so an older copy of `config.toml` no longer opens either.
+
 ## Sounds
 
 Short sounds mark what happens in a session: one when this computer starts sharing;
@@ -114,13 +149,15 @@ acceleration** (on by default) encodes and decodes the video on the GPU when it 
 Linux, Media Foundation on Windows), and on the processor otherwise. Turned off, both run on the
 processor (openh264): a way out when the GPU's encoder or decoder misbehaves, at the cost of more
 processor time (a host whose encoder cannot keep up lowers the quality by itself, and raises it
-again when it can, as with any encoder). The choice is read when a share or a connection starts: a session that runs keeps what
-it started with. The window itself is drawn on the GPU either way.
+again when it can, as with any encoder). The choice is read when a share or a connection starts:
+a session that runs keeps what it started with. The window itself is drawn on the GPU either way.
+**Clear the list** empties the [Recent](#recent) list and deletes its key.
 
 ## Saved choices and the invite
 
 The application remembers what the user picks (language, name, quality, frame rate, audio, the
-fixed token if one is set, the viewer's volume, mute and statistics, hardware acceleration) in
+fixed token if one is set, the viewer's volume, mute and statistics, hardware acceleration, the
+[Recent](#recent) list, encrypted) in
 `~/.config/v6cast/config.toml` on Linux (`$XDG_CONFIG_HOME` when set) and
 `%APPDATA%\v6cast\config.toml` on Windows. A fixed token is stored there in plain text; on Linux
 the file is readable by its owner only. A file that cannot be read is kept as

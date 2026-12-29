@@ -68,6 +68,9 @@ whether the statistics show are remembered.
 The gear next to the user's name opens the [settings](application.md#settings): **Use hardware
 acceleration** turns the GPU's encoder and decoder off (openh264 on the processor is used).
 
+With **Remember in Recent** ticked on the form, the host's invite is kept, encrypted, in the
+[Recent](application.md#recent) list of the sidebar, to connect again with one click.
+
 Its choices are saved in `~/.config/v6cast/config.toml` (Linux) or `%APPDATA%\v6cast\config.toml`
 (Windows); see [the application](application.md#saved-choices-and-the-invite) for the invite format.
 
@@ -100,7 +103,7 @@ host [--port N] [--token T] [--name NAME] [--monitor|--window] [--source NUMBER|
 | `--fixed-profile` | Keeps the preset and frame rate when the encoder cannot keep up | Lowers the frame rate, then the preset, one step at a time, and raises them back once the encoder has room | Yes | Yes |
 | `--no-audio` | Sends no audio | Audio on | Yes | Yes |
 | `--system-audio` | Sends the whole system's audio for a window too | A monitor: the system's audio; a window: its application's | Yes | Yes |
-| `--audio-app NAME` | The application whose audio goes with a shared window (its PipeWire application name, id or binary, e.g. `firefox`); its streams are looked up when the host starts | - (a window is sent without audio) | Yes | No (Windows finds the window's application itself; Windows 11 or Windows 10 build 20348+) |
+| `--audio-app NAME` | The application whose audio goes with a shared window (its PipeWire application name, id or binary, e.g. `firefox`); its streams are looked up when the host starts | - (a window is sent without audio) | Yes | No (Windows finds the window's application itself; Windows 10 version 2004 or later) |
 | `--udp-buffer KB` | UDP socket buffers to ask for, in KB (0 keeps the system's), to compare | `4096` | Yes | Yes |
 | `--graphics-capture` | Captures a monitor with Windows Graphics Capture instead of Desktop Duplication, to compare the two (Windows 10 draws a yellow border around the monitor) | Desktop Duplication | No | Yes |
 | `--help` | Prints the usage | - | Yes | Yes |
@@ -136,7 +139,7 @@ Type a line in the host's terminal and press Enter:
 | Keyframe every second | `./host --keyframe-interval 1` | `.\host.exe --keyframe-interval 1` |
 | Software encoding at 1080p 60, never lowered or raised | `./host --software --fixed-profile` | `.\host.exe --software --fixed-profile` |
 | Full resolution of the screen | `./host --preset native` | `.\host.exe --preset native` |
-| A window with its application's audio | `./host --window --audio-app firefox` | `.\host.exe --source "firefox"` (Windows 11) |
+| A window with its application's audio | `./host --window --audio-app firefox` | `.\host.exe --source "firefox"` (Windows 10 version 2004 or later) |
 | A window with the whole system's audio | `./host --window --system-audio` | `.\host.exe --source "firefox" --system-audio` |
 | No audio | `./host --no-audio` | `.\host.exe --no-audio` |
 

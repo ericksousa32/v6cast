@@ -4,8 +4,9 @@
 //!   device, which carries everything the speakers or headphones play.
 //! * Process: process loopback (`VAD\Process_Loopback`) of the window's
 //!   process and its child processes, so a browser whose sound comes from a
-//!   helper process still counts. Windows 11, or Windows 10 from build 20348
-//!   (Windows Server 2022); Windows 10 22H2 (build 19045) does not have it.
+//!   helper process still counts. Windows 11, or Windows 10 from version 2004
+//!   (build 19041): Microsoft documents it from build 20348, but OBS Studio
+//!   uses it from 19041 too.
 //!
 //! Both ask Windows for 48 kHz stereo 32-bit float with
 //! `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM`, so Windows converts whatever the

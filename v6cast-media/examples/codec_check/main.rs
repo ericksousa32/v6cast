@@ -884,7 +884,7 @@ fn orchestrate(o: &Options) {
     if cfg!(windows) {
         let subject = "audio";
         log.line(&format!("== {subject} (system audio, {AUDIO_SECONDS} s)"));
-        log.line("  (keep some sound playing meanwhile, a video or music)");
+        log.line("  (keep some sound playing meanwhile, a video or music; a quiet beep follows)");
         let args = vec![
             "audio".to_string(),
             format!("seconds={AUDIO_SECONDS}"),
