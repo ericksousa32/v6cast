@@ -32,8 +32,9 @@
 //!
 //! When the encoder cannot keep up with the frame rate (openh264 at large
 //! sizes), the host lowers the frame rate to 30 fps, then the preset one step
-//! at a time, and says so; it does not raise them again by itself (type the
-//! profile to go back). `--fixed-profile` keeps the profile chosen.
+//! at a time, and says so; once the encoder has room again it raises them
+//! back, a step at a time, up to the profile chosen (type a profile to choose
+//! another). `--fixed-profile` keeps the profile chosen.
 //!
 //! Audio goes with the video, encoded with Opus: the whole system's audio
 //! for a monitor; for a window, only its application's audio where that can
@@ -89,7 +90,7 @@ struct Args {
     bitrate: Option<u32>,
     baseline: bool,
     keyframe_interval: Option<Duration>,
-    /// `--fixed-profile`: never lower the preset or frame rate by itself.
+    /// `--fixed-profile`: never change the preset or frame rate by itself.
     fixed_profile: bool,
     /// `--no-audio`: send no audio.
     no_audio: bool,
@@ -116,7 +117,8 @@ const USAGE: &str = "usage: host [--port N] [--token T] [--name NAME] [--monitor
     --baseline codes H.264 Constrained Baseline instead of Main (CABAC) on a hardware encoder.\n\
     --keyframe-interval sets the periodic IDR (default 2 s, 1 to 10 s).\n\
     --fixed-profile keeps the preset and frame rate when the encoder cannot keep up; by \
-    default the host lowers the frame rate, then the preset, one step at a time.\n\
+    default the host lowers the frame rate, then the preset, one step at a time, and raises \
+    them back once the encoder has room.\n\
     Audio: a monitor sends the whole system's audio; a window only its application's, where \
     it can be taken (Windows 11; on Linux name the application with --audio-app, e.g. \
     firefox), else none. --system-audio sends the whole system's audio for a window too; \
@@ -521,7 +523,7 @@ fn print_viewers(
     host: &HostSession,
     counters: &CaptureCounters,
     method: &str,
-    auto_lower: bool,
+    auto_profile: bool,
     last: &mut Last,
 ) {
     let stats = host.stats();
@@ -629,7 +631,7 @@ fn print_viewers(
     if let Some(target) = target.filter(|&t| frames > 0 && fps < f64::from(t) * 0.9) {
         println!(
             "  the encoder does not keep up with {target} fps{}{}",
-            if auto_lower {
+            if auto_profile {
                 ""
             } else {
                 ": try a smaller preset or 30 fps ('720p 30')"
@@ -711,7 +713,7 @@ fn main() -> ExitCode {
     if let Some(interval) = args.keyframe_interval {
         config.keyframe_interval = interval;
     }
-    config.auto_lower = !args.fixed_profile;
+    config.auto_profile = !args.fixed_profile;
     if let Err(e) = config.validate() {
         eprintln!("{e}");
         return ExitCode::from(2);
@@ -854,7 +856,8 @@ fn main() -> ExitCode {
                 frame_period,
             }) => println!(
                 "the encoder took {:.1} ms a frame, over the {:.1} ms of {} fps: lowered to {} {} fps \
-                 (type '{} {}' to go back, or start with --fixed-profile to keep it)",
+                 (it comes back once the encoder has room; type '{} {}' to go back now, or start \
+                 with --fixed-profile to keep the profile)",
                 encode_time.as_secs_f64() * 1000.0,
                 frame_period.as_secs_f64() * 1000.0,
                 common::fps(from.1),
@@ -862,6 +865,21 @@ fn main() -> ExitCode {
                 common::fps(to.1),
                 common::preset_name(from.0),
                 common::fps(from.1),
+            ),
+            Ok(HostEvent::ProfileRaised {
+                to,
+                encode_time,
+                predicted,
+                frame_period,
+                ..
+            }) => println!(
+                "the encoder has room again ({:.1} ms a new frame, {:.1} ms predicted of {:.1} ms): \
+                 raised to {} {} fps",
+                encode_time.as_secs_f64() * 1000.0,
+                predicted.as_secs_f64() * 1000.0,
+                frame_period.as_secs_f64() * 1000.0,
+                common::preset_name(to.0),
+                common::fps(to.1),
             ),
             Ok(HostEvent::VideoEnded { error }) => {
                 eprintln!(

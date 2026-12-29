@@ -749,7 +749,8 @@ impl App {
         };
         if let Some(from) = lowered_from {
             ui.add_space(8.0);
-            let text = t.lowered.replace("{to}", &profile_text((preset, rate)));
+            let lowered = t.lowered.replace("{to}", &profile_text((preset, rate)));
+            let text = format!("{lowered} {}", t.comes_back);
             let back = t.go_back.replace("{from}", &profile_text(from));
             if warning(ui, &text, Some(&back)) {
                 profile = Some(from);
@@ -1495,6 +1496,7 @@ pub(super) fn activity_text(t: &Strings, what: &Happened) -> String {
             .replace("{name}", name)
             .replace("{profile}", &profile_text((*preset, *rate))),
         Happened::Lowered { to, .. } => t.lowered.replace("{to}", &profile_text(*to)),
+        Happened::Raised { to, .. } => t.raised.replace("{to}", &profile_text(*to)),
         Happened::NoEncoder(size) => t.no_encoder.replace("{size}", &size_text(*size)),
         Happened::Switched(kind, name) => {
             let source = name.as_deref().unwrap_or(match kind {
@@ -1554,6 +1556,12 @@ mod tests {
                 to: (Preset::P1080, FrameRate::Fps60),
             };
             assert!(activity_text(t, &lowered).contains("1080p 60 fps"));
+            let raised = Happened::Raised {
+                from: (Preset::P1080, FrameRate::Fps60),
+                to: (Preset::P1440, FrameRate::Fps60),
+            };
+            assert!(activity_text(t, &raised).contains("1440p 60 fps"));
+            assert_ne!(activity_text(t, &raised), activity_text(t, &lowered));
             let size = Happened::NoEncoder(Resolution::new(3840, 2160));
             assert!(activity_text(t, &size).contains("3840×2160"));
         }

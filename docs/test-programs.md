@@ -59,14 +59,18 @@ Options: `--bitrate MBIT` starts with a fixed bitrate, `--baseline` codes Constr
 instead of Main on a hardware encoder (if a viewer cannot decode Main), `--keyframe-interval
 SECONDS` sets the periodic IDR (2 s by default, 1 to 10 s), `--software` uses openh264 only.
 
-**A slow encoder lowers the profile.** When the encoder takes longer than a frame period on
-average over 5 seconds (openh264 at 1080p60 and above), the host first goes from 60 to 30 fps,
+**A slow encoder lowers the profile.** When the encoder keeps taking longer than a frame period
+(openh264 at 1080p60 and above, or next to a heavy game), for 5 seconds when it is far behind and
+20 when it is a little, the host first goes from 60 to 30 fps,
 keeping the size, which halves the encoder's work and keeps text sharp. Only if the encoder
 still does not keep up at 30 fps does it lower the preset one step at a time (native and 1440p
 to 1080p, then 720p), so 1080p 30 comes before 720p 30. It prints each step with the encode
-time and the command to go back (`1080p 60`); it never raises the profile again by itself, and
-at 720p 30 it only reports that the encoder does not keep up. `--fixed-profile` keeps the preset
-and frame rate chosen.
+time and the command to go back now (`1080p 60`); at 720p 30 it only reports that the encoder
+does not keep up. Once the encoder has room again it raises the steps back, one at a time, up
+to the profile chosen, and prints each with the time a new frame took and the time predicted
+for the step above; see [Media pipeline](media-pipeline.md) for when. Typing a profile makes it
+the one to come back to. `--fixed-profile` keeps the preset and frame rate chosen: nothing is
+lowered or raised.
 
 **Audio.** The host sends audio with the video, encoded with Opus at 128 kbit/s in 10 ms frames;
 the video's bitrate ceiling is lowered by as much. A monitor sends the whole system's audio

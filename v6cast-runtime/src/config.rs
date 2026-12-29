@@ -52,9 +52,10 @@ pub struct HostConfig {
     /// codes it; openh264 only codes Constrained Baseline and uses that.
     pub h264_profile: H264Profile,
     /// Lower the frame rate, then the preset, when the encoder does not
-    /// keep up with the frame rate (see [`crate::encoder_load`]). On by
+    /// keep up with the frame rate, and raise them back toward the profile
+    /// the host chose once it has room (see [`crate::encoder_load`]). On by
     /// default; off keeps the profile the host chose.
-    pub auto_lower: bool,
+    pub auto_profile: bool,
 }
 
 impl HostConfig {
@@ -72,7 +73,7 @@ impl HostConfig {
             keyframe_spacing: DEFAULT_KEYFRAME_SPACING,
             encoder: BackendPreference::Auto,
             h264_profile: H264Profile::Main,
-            auto_lower: true,
+            auto_profile: true,
         }
     }
 

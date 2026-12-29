@@ -252,16 +252,29 @@ pub enum HostEvent {
         bitrate_bps: u32,
         reason: BitrateReason,
     },
-    /// The encoder did not keep up with the frame rate, so the preset (or,
-    /// at the smallest size, the frame rate) went down one step; it is not
-    /// raised again by itself (see [`crate::encoder_load`]). A fixed
-    /// bitrate ends here, as with [`HostSession::set_profile`].
+    /// The encoder did not keep up with the frame rate, so the frame rate
+    /// (or, at 30 fps, the preset) went down one step (see
+    /// [`crate::encoder_load`]). A fixed bitrate ends here, as with
+    /// [`HostSession::set_profile`].
     ProfileLowered {
         from: (Preset, FrameRate),
         to: (Preset, FrameRate),
         /// Average time the encoder took per frame.
         encode_time: Duration,
         /// The frame period it had to fit in.
+        frame_period: Duration,
+    },
+    /// The encoder has room again, so a step lowered earlier came back, on
+    /// the way to the profile last set with [`HostSession::set_profile`]
+    /// (see [`crate::encoder_load`]). A fixed bitrate ends here too.
+    ProfileRaised {
+        from: (Preset, FrameRate),
+        to: (Preset, FrameRate),
+        /// Average time the encoder took per new frame at `from`.
+        encode_time: Duration,
+        /// What a frame was predicted to take at `to`.
+        predicted: Duration,
+        /// The frame period at `to`.
         frame_period: Duration,
     },
 }
@@ -1068,6 +1081,22 @@ async fn pump(shared: Arc<Shared>, mut video: async_mpsc::Receiver<VideoEvent>) 
                     from,
                     to,
                     encode_time,
+                    frame_period,
+                });
+            }
+            VideoEvent::ProfileRaised {
+                from,
+                to,
+                encode_time,
+                predicted,
+                frame_period,
+            } => {
+                *lock(&shared.fixed_bitrate) = None;
+                shared.emit(HostEvent::ProfileRaised {
+                    from,
+                    to,
+                    encode_time,
+                    predicted,
                     frame_period,
                 });
             }

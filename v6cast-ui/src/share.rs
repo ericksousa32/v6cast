@@ -658,6 +658,11 @@ pub enum Happened {
         from: (Preset, FrameRate),
         to: (Preset, FrameRate),
     },
+    /// The encoder had room again: the quality went back up.
+    Raised {
+        from: (Preset, FrameRate),
+        to: (Preset, FrameRate),
+    },
     /// No encoder opens for this size: nothing is sent.
     NoEncoder(Resolution),
     /// The user changed what is shared; the name of a monitor or window
@@ -748,7 +753,8 @@ impl ViewerRow {
 pub struct Feed {
     /// The quality being sent.
     pub profile: (Preset, FrameRate),
-    /// The quality before the encoder lowered it, to go back to.
+    /// The quality before the encoder lowered it, to go back to; `None`
+    /// once it is back.
     pub lowered_from: Option<(Preset, FrameRate)>,
     pub stream: Option<StreamConfig>,
     /// No encoder opens for the current size.
@@ -839,6 +845,13 @@ impl Feed {
                 self.lowered_from.get_or_insert(from);
                 self.profile = to;
                 self.note(now, Happened::Lowered { from, to });
+            }
+            HostEvent::ProfileRaised { from, to, .. } => {
+                if self.lowered_from == Some(to) {
+                    self.lowered_from = None;
+                }
+                self.profile = to;
+                self.note(now, Happened::Raised { from, to });
             }
             HostEvent::BitrateChanged { .. } => {}
             HostEvent::VideoEnded { error } => return Some(error),
@@ -2424,6 +2437,46 @@ mod tests {
             Some(None),
             "the capture ended"
         );
+    }
+
+    #[test]
+    fn the_note_goes_once_the_quality_is_back_where_it_was() {
+        let start = Instant::now();
+        let p1440_60 = (Preset::P1440, FrameRate::Fps60);
+        let p1440_30 = (Preset::P1440, FrameRate::Fps30);
+        let p1080_30 = (Preset::P1080, FrameRate::Fps30);
+        let mut feed = Feed::new(p1440_60, start);
+        let lowered = |from, to| HostEvent::ProfileLowered {
+            from,
+            to,
+            encode_time: Duration::from_millis(20),
+            frame_period: Duration::from_micros(16_667),
+        };
+        let raised = |from, to| HostEvent::ProfileRaised {
+            from,
+            to,
+            encode_time: Duration::from_millis(8),
+            predicted: Duration::from_millis(8),
+            frame_period: Duration::from_micros(16_667),
+        };
+        feed.apply(start, lowered(p1440_60, p1440_30));
+        feed.apply(start, lowered(p1440_30, p1080_30));
+        // A step back up, not all the way: the note stays.
+        assert_eq!(feed.apply(start, raised(p1080_30, p1440_30)), None);
+        assert_eq!(feed.profile, p1440_30);
+        assert_eq!(feed.lowered_from, Some(p1440_60));
+        feed.apply(start, raised(p1440_30, p1440_60));
+        assert_eq!(feed.profile, p1440_60);
+        assert_eq!(feed.lowered_from, None);
+        let lines: Vec<&Happened> = feed.activity.iter().map(|a| &a.what).collect();
+        assert_eq!(
+            lines.last(),
+            Some(&&Happened::Raised {
+                from: p1440_30,
+                to: p1440_60
+            })
+        );
+        assert_eq!(lines.len(), 4);
     }
 
     #[test]
